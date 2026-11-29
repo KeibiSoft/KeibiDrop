@@ -51,8 +51,8 @@ type Config struct {
 	RTC  bool   `toml:"rtc"`
 	STUN string `toml:"stun"`
 	// Compression packs file bytes on the wire for friends that decode them;
-	// off by default. Off advertises no codec and sends raw frames, and still
-	// reads packed ones.
+	// on by default, and the governor decides when packing pays. Off advertises
+	// no codec and sends raw frames, and still reads packed ones.
 	Compression bool `toml:"compression"`
 }
 
@@ -107,6 +107,7 @@ func DefaultConfig() Config {
 		UpdateCheck:         true,
 		InboxPath:           DefaultInboxPath(),
 		RTC:                 true,
+		Compression:         true,
 	}
 	switch {
 	case os.Getenv("KEIBIDROP_CONFIG_DIR") != "":
@@ -454,9 +455,10 @@ stun = %q
 
 # Pack file bytes on the wire for friends whose KeibiDrop unpacks them (zstd
 # per 512 KiB chunk, raw when it does not shrink; one core at most, half on
-# battery). Off: send raw frames and advertise no codec; packed frames from a
-# friend are still read. The environment overrides it: KD_COMPRESSION=on or
-# KEIBIDROP_COMPRESSION=on; KD_COMPRESSION_BUDGET sets the cores it may use.
+# battery). On by default. false: send raw frames and advertise no codec;
+# packed frames from a friend are still read. The environment overrides it:
+# KD_COMPRESSION=off or KEIBIDROP_COMPRESSION=off; KD_COMPRESSION_BUDGET sets
+# the cores it may use.
 compression = %v
 `, cfg.Relay, cfg.SavePath, cfg.MountPath, cfg.LogFile,
 		cfg.InboundPort, cfg.OutboundPort, cfg.BridgeAddr,

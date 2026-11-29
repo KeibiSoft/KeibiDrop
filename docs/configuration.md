@@ -114,7 +114,7 @@ accept, then says "<name> did not answer." (`kd send` answers with the code
 
 | Setting (file key) | Environment | Default | What it does |
 |---|---|---|---|
-| `compression` | `KEIBIDROP_COMPRESSION`, `KD_COMPRESSION` | off | Pack file bytes on the wire for friends that can unpack them. Off still reads packed bytes a friend sends |
+| `compression` | `KEIBIDROP_COMPRESSION`, `KD_COMPRESSION` | on | Pack file bytes on the wire for friends that can unpack them, when that is faster than raw bytes and within the CPU budget below. `false` in the file or `off` in the environment turns it off. Off still reads packed bytes a friend sends |
 | (none) | `KD_COMPRESSION_BUDGET` | about one core | How much CPU compression may use, in cores: `2` is two cores, `0.5` half of one |
 
 ## Command-line flags

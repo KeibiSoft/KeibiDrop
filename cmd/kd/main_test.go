@@ -22,6 +22,7 @@ import (
 
 	"github.com/KeibiSoft/KeibiDrop/internal/fp"
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
+	"github.com/KeibiSoft/KeibiDrop/pkg/codec"
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 	"github.com/KeibiSoft/KeibiDrop/pkg/logic/common"
 	synctracker "github.com/KeibiSoft/KeibiDrop/pkg/sync-tracker"
@@ -239,9 +240,21 @@ func TestDispatch_Status(t *testing.T) {
 	require.True(t, hasMode, "status missing connection_mode")
 	require.Equal(t, false, data["rtc_lane"], "status must carry the WebRTC lane flag")
 	require.Equal(t, []any{}, data["bridges"], "status must carry the relay's bridge list, empty with no connect")
-	comp, ok := data["compression"].(map[string]any)
+	_, ok := data["compression"].(map[string]any)
 	require.True(t, ok, "status must carry the compression line")
-	require.Equal(t, false, comp["enabled"], "the switch is off by default")
+
+	// The line reports the process switch, whichever way it is set.
+	old := codec.Enabled()
+	t.Cleanup(func() { codec.SetEnabled(old) })
+	for _, on := range []bool{true, false} {
+		codec.SetEnabled(on)
+		resp = dispatchTest(kd, "status")
+		require.True(t, resp.OK, "status should succeed: %s", resp.Error)
+		data = map[string]any{}
+		_ = json.Unmarshal(resp.Data, &data)
+		comp, _ := data["compression"].(map[string]any)
+		require.Equal(t, on, comp["enabled"], "compression.enabled with the switch %v", on)
+	}
 }
 
 // kd update-check needs no daemon: it asks the site (here a fake one) with

@@ -1208,6 +1208,10 @@ func (api *API) SetCompression(on bool) {
 	codec.SetEnabled(on)
 }
 
+// A phone keeps compression off until it is measured on one: no codec cap, so
+// no packed frames in either direction. The app turns it on with SetCompression.
+func init() { codec.SetEnabled(false) }
+
 // SetInbox sets the folder sends land in. Empty puts the save folder back.
 func (api *API) SetInbox(path string) error {
 	if api.kd == nil {

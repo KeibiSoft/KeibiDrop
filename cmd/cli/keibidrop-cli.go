@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/KeibiSoft/KeibiDrop/cmd/internal/checkfuse"
+	"github.com/KeibiSoft/KeibiDrop/pkg/codec"
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 	"github.com/KeibiSoft/KeibiDrop/pkg/discovery"
 	"github.com/KeibiSoft/KeibiDrop/pkg/feedback"
@@ -924,6 +925,7 @@ func main() {
 	// with no relay fallback at all.
 	kd.BridgeAddr = cfg.BridgeAddr
 	kd.StrictMode = cfg.StrictMode
+	codec.SetEnabled(cfg.Compression) // packs for friends that decode, advertises the codecs
 	for _, warn := range cfg.Warnings() {
 		logger.Warn("config flag note", "note", warn)
 	}

@@ -13,8 +13,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// swapCodecSwitch sets the process switch for one test and puts the old state
+// back: the default is on, and a test that leaves it off changes the next one.
+func swapCodecSwitch(t *testing.T, on bool) {
+	t.Helper()
+	old := codec.Enabled()
+	codec.SetEnabled(on)
+	t.Cleanup(func() { codec.SetEnabled(old) })
+}
+
 func TestCodecPolicy_FollowsThePeerCapsAndTheSwitch(t *testing.T) {
-	t.Cleanup(func() { codec.SetEnabled(false) })
+	swapCodecSwitch(t, false)
 	kd := &KeibiDrop{logger: quietLogger()}
 	require.Equal(t, codec.Policy{}, kd.CodecPolicy(), "raw before any connect")
 	kd.setCodecPolicy()
@@ -44,8 +53,7 @@ func TestCodecPolicy_FollowsThePeerCapsAndTheSwitch(t *testing.T) {
 // A reconnect re-runs the handshake, which refreshes the peer's caps; the
 // policy follows them, like the lane flag follows the transport.
 func TestSetModeAfterReconnect_RederivesTheCodecPolicy(t *testing.T) {
-	t.Cleanup(func() { codec.SetEnabled(false) })
-	codec.SetEnabled(true)
+	swapCodecSwitch(t, true)
 	kd := &KeibiDrop{logger: quietLogger(), ConnectionMode: "direct"}
 	s := &session.Session{}
 	s.SetPeerInfo(session.ProtocolVersion, []string{codec.CapZstd1}, "Alice", session.KindDesktop)

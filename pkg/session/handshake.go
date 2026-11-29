@@ -84,6 +84,15 @@ func AdvertiseCap(c string) {
 	capsMu.Unlock()
 }
 
+// WithdrawCap removes a capability from every handshake and registration sent
+// from now on. A feature that is switched off calls it, so that a friend does
+// not send what this side no longer asks for.
+func WithdrawCap(c string) {
+	capsMu.Lock()
+	delete(ownCaps, strings.TrimSpace(c))
+	capsMu.Unlock()
+}
+
 // OwnCaps returns the capabilities this build advertises, sorted so the wire
 // form is stable.
 func OwnCaps() []string {

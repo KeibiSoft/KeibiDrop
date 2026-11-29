@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The compatibility matrix, the same locally and in CI: this tree against each
 # tag in COMPAT_VERSIONS in both roles (codes, contact, link, local), the
-# COMPAT_OLD tag refused by name, and the compression rows on this tree.
+# COMPAT_OLD tag refused by name, and the compression rows. Every tree daemon
+# runs with its default config (compression on) unless a row turns it off.
 #
 # Usage: scripts/compat/run.sh [--keep]. Variables: COMPAT_WORK,
 # COMPAT_VERSIONS ("v0.5.0 v0.5.1"), COMPAT_OLD (v0.4.8, "" skips it),
@@ -115,12 +116,20 @@ start_relay() {
 # ---- daemons ------------------------------------------------------------------
 
 # start_daemon <name> <binary> <inbound-port> <outbound-port> [VAR=value ...]
+# A CONFIG_TOML=<text> argument becomes the daemon's config.toml. The caller's
+# compression variables never reach a daemon, so a row sees the default.
 start_daemon() {
   local name=$1 bin=$2 in=$3 out=$4; shift 4
-  local dir="$PEERS/$name"
+  local dir="$PEERS/$name" a envs=()
   rm -rf "$dir"; mkdir -p "$dir/cfg" "$dir/save" "$dir/mount"
   echo "$bin" >"$dir/bin"
-  env "$@" \
+  for a in "$@"; do
+    case "$a" in
+      CONFIG_TOML=*) printf '%s\n' "${a#CONFIG_TOML=}" >"$dir/cfg/config.toml" ;;
+      *) envs+=("$a") ;;
+    esac
+  done
+  env -u KD_COMPRESSION -u KEIBIDROP_COMPRESSION ${envs[@]+"${envs[@]}"} \
     KEIBIDROP_CONFIG_DIR="$dir/cfg" KD_SOCKET="$SOCKDIR/$name.sock" KD_NO_FUSE=1 \
     KD_SAVE_PATH="$dir/save" KD_MOUNT_PATH="$dir/mount" KD_LOG_FILE="$LOGS/$name.log" \
     KD_RELAY="$RELAY_URL" KD_BRIDGE="$BRIDGE_ADDR" \
@@ -451,13 +460,13 @@ connect_local() {
   return 1
 }
 
-# Both sides this tree with the switch on: the peers see each other's codec
-# caps, the log pulls in packed frames, the mp4 in raw ones.
+# Both sides this tree with the default config: the peers see each other's
+# codec caps, the log pulls in packed frames, the mp4 in raw ones.
 pair_codec_on_on() {
   local A="codec-on-on-creator" B="codec-on-on-joiner" out
   make_corpus
-  start_daemon "$A" "$BIN/kd-tree" 26701 26702 KD_LOCAL=1 KD_COMPRESSION=on
-  start_daemon "$B" "$BIN/kd-tree" 26801 26802 KD_LOCAL=1 KD_COMPRESSION=on
+  start_daemon "$A" "$BIN/kd-tree" 26701 26702 KD_LOCAL=1
+  start_daemon "$B" "$BIN/kd-tree" 26801 26802 KD_LOCAL=1
   if ! out="$(connect_local "$A" "$B" 26801 26701 1 1)"; then
     record "codec on-on" FAIL "$out"; stop_daemon "$A"; stop_daemon "$B"; return
   fi
@@ -469,39 +478,50 @@ pair_codec_on_on() {
   stop_daemon "$A"; stop_daemon "$B"
 }
 
-# This tree with the switch on against a tag: the tag advertises no codec,
-# the tree packs nothing for it, the pull is byte-exact both ways.
+# This tree with the default config against a tag, the tree as creator or as
+# joiner: the tag advertises no codec, the tree packs nothing for it, and the
+# pull is byte-exact both ways.
 pair_codec_on_tag() {
-  local tag=$1 out
-  local A="codec-on-$tag-creator" B="codec-on-$tag-joiner"
+  local tag=$1 role=$2 out T G label
   make_corpus
-  start_daemon "$A" "$BIN/kd-tree" 26701 26702 KD_LOCAL=1 KD_COMPRESSION=on
-  start_daemon "$B" "$BIN/kd-$tag" 26801 26802 KD_LOCAL=1
-  if ! out="$(connect_local "$A" "$B" 26801 26701 1 0)"; then
-    record "codec on-$tag" FAIL "$out"; stop_daemon "$A"; stop_daemon "$B"; return
+  if [ "$role" = creator ]; then
+    label="codec on-$tag"; T="$label-creator"; G="$label-joiner"
+    start_daemon "$T" "$BIN/kd-tree" 26701 26702 KD_LOCAL=1
+    start_daemon "$G" "$BIN/kd-$tag" 26801 26802 KD_LOCAL=1
+    out="$(connect_local "$T" "$G" 26801 26701 1 0)" || { record "$label" FAIL "$out"; stop_daemon "$T"; stop_daemon "$G"; return; }
+  else
+    label="codec $tag-on"; G="$label-creator"; T="$label-joiner"
+    start_daemon "$G" "$BIN/kd-$tag" 26701 26702 KD_LOCAL=1
+    start_daemon "$T" "$BIN/kd-tree" 26801 26802 KD_LOCAL=1
+    out="$(connect_local "$G" "$T" 26801 26701 0 1)" || { record "$label" FAIL "$out"; stop_daemon "$T"; stop_daemon "$G"; return; }
   fi
-  if codec_caps "codec on-$tag caps" "$A" 0; then
-    record "codec on-$tag caps" PASS "$tag advertises no codec cap"
-    pull_check "codec on-$tag pull" "$A" "$B" alice.log raw
-    pull_check "codec $tag-on pull" "$B" "$A" alice.log none
+  if codec_caps "$label caps" "$T" 0; then
+    record "$label caps" PASS "$tag advertises no codec cap"
+    pull_check "$label $tag pulls" "$T" "$G" alice.log raw
+    pull_check "$label tree pulls" "$G" "$T" alice.log none
   fi
-  stop_daemon "$A"; stop_daemon "$B"
+  stop_daemon "$T"; stop_daemon "$G"
 }
 
-# The switch on one side only: the other advertises no codec, so no frame is
-# packed in either direction.
+# One side off, by the environment or by its config file: it advertises no
+# codec, so no frame is packed in either direction.
 pair_codec_on_off() {
-  local A="codec-on-off-creator" B="codec-on-off-joiner" out
+  local how=$1 off label A B out
+  case "$how" in
+    env) off="KD_COMPRESSION=off" ;;
+    file) off="CONFIG_TOML=compression = false" ;;
+  esac
+  label="codec on-off($how)"; A="codec-on-off-$how-creator"; B="codec-on-off-$how-joiner"
   make_corpus
-  start_daemon "$A" "$BIN/kd-tree" 26701 26702 KD_LOCAL=1 KD_COMPRESSION=on
-  start_daemon "$B" "$BIN/kd-tree" 26801 26802 KD_LOCAL=1
+  start_daemon "$A" "$BIN/kd-tree" 26701 26702 KD_LOCAL=1
+  start_daemon "$B" "$BIN/kd-tree" 26801 26802 KD_LOCAL=1 "$off"
   if ! out="$(connect_local "$A" "$B" 26801 26701 1 1)"; then
-    record "codec on-off" FAIL "$out"; stop_daemon "$A"; stop_daemon "$B"; return
+    record "$label" FAIL "$out"; stop_daemon "$A"; stop_daemon "$B"; return
   fi
-  if codec_caps "codec on-off caps" "$A" 0 && codec_caps "codec on-off caps" "$B" 1; then
-    record "codec on-off caps" PASS "only the side with the switch on advertises"
-    pull_check "codec on-off pull" "$A" "$B" alice.log raw
-    pull_check "codec off-on pull" "$B" "$A" alice.log raw
+  if codec_caps "$label caps" "$A" 0 && codec_caps "$label caps" "$B" 1; then
+    record "$label caps" PASS "only the side left on advertises"
+    pull_check "$label off pulls" "$A" "$B" alice.log raw
+    pull_check "$label on pulls" "$B" "$A" alice.log raw
   fi
   stop_daemon "$A"; stop_daemon "$B"
 }
@@ -525,11 +545,14 @@ for v in $VERSIONS; do
   pair_local    "tree-$v" "$BIN/kd-tree" "$BIN/kd-$v" 1 0
 done
 
-# compression: the switch on both sides, against the newest tag, on one side
-# only
+# compression: on both sides, against every tag in both roles, off on one side
 pair_codec_on_on
-pair_codec_on_tag "${VERSIONS##* }"
-pair_codec_on_off
+for v in $VERSIONS; do
+  pair_codec_on_tag "$v" creator
+  pair_codec_on_tag "$v" joiner
+done
+pair_codec_on_off env
+pair_codec_on_off file
 
 # the refused tag, both roles
 if [ -n "$OLD" ]; then

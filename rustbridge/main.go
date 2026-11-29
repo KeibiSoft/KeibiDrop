@@ -1132,7 +1132,7 @@ func KD_SetShareReadOnly(v C.int) C.int {
 	return 0
 }
 
-// KD_SetCompression persists the compression switch (off by default) and
+// KD_SetCompression persists the compression switch (on by default) and
 // applies it: on packs for friends that decode and advertises the codecs; off
 // sends raw and still decodes.
 //

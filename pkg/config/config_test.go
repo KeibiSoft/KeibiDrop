@@ -243,34 +243,64 @@ func TestSaveLoad_RTCAndSTUNPersist(t *testing.T) {
 	require.Equal(t, "stun:a.example:3478", loaded.STUN)
 }
 
-// The compression switch: off by default, on with KD_COMPRESSION=on or
-// KEIBIDROP_COMPRESSION=on, the same words as rtc.
+// The compression switch: on by default, off with KD_COMPRESSION=off or
+// KEIBIDROP_COMPRESSION=off, the same words as rtc.
 func TestApplyEnvOverrides_Compression(t *testing.T) {
+	t.Setenv("KD_COMPRESSION", "")
+	t.Setenv("KEIBIDROP_COMPRESSION", "")
 	cfg := DefaultConfig()
-	require.False(t, cfg.Compression, "compression is off by default")
-
-	t.Setenv("KD_COMPRESSION", "on")
+	require.True(t, cfg.Compression, "compression is on by default")
 	applyEnvOverrides(&cfg)
-	require.True(t, cfg.Compression, "KD_COMPRESSION=on must turn it on")
+	require.True(t, cfg.Compression, "no variable keeps the default")
+
+	t.Setenv("KD_COMPRESSION", "off")
+	applyEnvOverrides(&cfg)
+	require.False(t, cfg.Compression, "KD_COMPRESSION=off must turn it off")
 
 	t.Setenv("KD_COMPRESSION", "")
-	t.Setenv("KEIBIDROP_COMPRESSION", "off")
-	cfg.Compression = true
+	t.Setenv("KEIBIDROP_COMPRESSION", "on")
 	applyEnvOverrides(&cfg)
-	require.False(t, cfg.Compression, "KEIBIDROP_COMPRESSION=off must turn it off")
+	require.True(t, cfg.Compression, "KEIBIDROP_COMPRESSION=on must turn it on")
 }
 
-// Save must write compression, not only Load read it.
+// With no variable set, the file decides: a file without the line (every
+// file 0.5.x wrote) gets the default, compression = false stays off.
+func TestLoad_CompressionFromTheFile(t *testing.T) {
+	t.Setenv("KD_COMPRESSION", "")
+	t.Setenv("KEIBIDROP_COMPRESSION", "")
+	for _, c := range []struct {
+		name, line string
+		want       bool
+	}{
+		{"no line", "", true},
+		{"false", "compression = false\n", false},
+		{"true", "compression = true\n", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("KEIBIDROP_CONFIG_DIR", dir)
+			body := "relay = \"https://relay.example\"\n" + c.line
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "config.toml"), []byte(body), 0o600))
+			cfg, err := Load()
+			require.NoError(t, err)
+			require.Equal(t, c.want, cfg.Compression)
+		})
+	}
+}
+
+// Save must write compression, not only Load read it: the override survives.
 func TestSaveLoad_CompressionPersists(t *testing.T) {
 	t.Setenv("KEIBIDROP_CONFIG_DIR", t.TempDir())
 	t.Setenv("KD_COMPRESSION", "")
 	t.Setenv("KEIBIDROP_COMPRESSION", "")
 
-	cfg := DefaultConfig()
-	cfg.Compression = true
-	require.NoError(t, Save(cfg))
+	for _, on := range []bool{false, true} {
+		cfg := DefaultConfig()
+		cfg.Compression = on
+		require.NoError(t, Save(cfg))
 
-	loaded, err := Load()
-	require.NoError(t, err)
-	require.True(t, loaded.Compression, "compression = true must survive Save and Load")
+		loaded, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, on, loaded.Compression, "compression = %v must survive Save and Load", on)
+	}
 }

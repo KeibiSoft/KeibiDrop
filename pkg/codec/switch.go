@@ -2,7 +2,7 @@
 // Copyright (c) 2025 KeibiSoft S.R.L.
 //
 // ABOUTME: The kill switch: whether this process packs frames and advertises
-// ABOUTME: the codec caps. Off until a host or the environment turns it on.
+// ABOUTME: the codec caps. On unless a host or the environment turns it off.
 
 package codec
 
@@ -15,19 +15,21 @@ import (
 )
 
 // The switch is process-wide, like the caps it governs: a host sets it from its
-// config, a process without one from KD_COMPRESSION=on or
-// KEIBIDROP_COMPRESSION=on at start. Default off: no codec cap, nothing packed.
+// config. A process without a config starts with it on, unless KD_COMPRESSION
+// or KEIBIDROP_COMPRESSION says off.
 var enabled atomic.Bool
 
 func init() {
+	on := true
 	for _, name := range []string{"KEIBIDROP_COMPRESSION", "KD_COMPRESSION"} {
 		v := strings.ToLower(strings.TrimSpace(os.Getenv(name)))
 		if v == "" {
 			continue
 		}
-		SetEnabled(v != "0" && v != "false" && v != "no" && v != "off")
-		return
+		on = v != "0" && v != "false" && v != "no" && v != "off"
+		break
 	}
+	SetEnabled(on)
 }
 
 // Enabled reports whether this process packs frames for peers that decode
@@ -36,13 +38,15 @@ func init() {
 func Enabled() bool { return enabled.Load() }
 
 // SetEnabled turns the switch on or off for this process. On advertises the
-// codec caps from then on (AdvertiseCap is sticky); off stops packing but
-// leaves advertised caps until the next start.
+// codec caps, off withdraws them. Both apply from the next connect, where each
+// side derives what it packs for the other.
 func SetEnabled(on bool) {
 	enabled.Store(on)
-	if on {
-		for _, c := range Caps() {
+	for _, c := range Caps() {
+		if on {
 			session.AdvertiseCap(c)
+		} else {
+			session.WithdrawCap(c)
 		}
 	}
 }

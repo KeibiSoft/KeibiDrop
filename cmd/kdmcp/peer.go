@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/KeibiSoft/KeibiDrop/cmd/internal/checkfuse"
+	"github.com/KeibiSoft/KeibiDrop/pkg/codec"
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 	"github.com/KeibiSoft/KeibiDrop/pkg/feedback"
 	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
@@ -134,6 +135,7 @@ func newPeer(ctx context.Context) (*peer, error) {
 	kd.ShareReadOnly = cfg.ShareReadOnly
 	kd.MountReadOnly = cfg.MountReadOnly
 	kd.PreserveMetadata = cfg.PreserveMetadata
+	codec.SetEnabled(cfg.Compression) // packs for friends that decode, advertises the codecs
 	kd.StartThroughputSampler(ctx)
 
 	if !cfg.Incognito {
