@@ -15,11 +15,12 @@ import (
 	"time"
 )
 
-// Memo is what the frames of one file taught the encoder, shared by every
-// stream that serves it; nil-safe. It keeps the sniff, the raw run, and the
-// file's encode rate and ratio as an EWMA.
+// Memo is what the frames of one file taught the encoder on one stream (a
+// Read stream, a StreamFile call, one file of a batch); nil-safe. It keeps the
+// sniff, the raw run, the trial, and the file's encode rate and ratio as an EWMA.
 type Memo struct {
 	skip   atomic.Bool
+	tried  atomic.Bool // the trial is spent; see trial
 	rawRun atomic.Int32
 	rate   ewma // encode bytes per second on this file
 	ratio  ewma // packed over raw on this file, 1 for an attempt that stayed raw
@@ -67,6 +68,13 @@ func (m *Memo) Rate() (encBps, ratio float64, known bool) {
 	encBps, known = m.rate.get()
 	ratio, _ = m.ratio.get()
 	return encBps, ratio, known
+}
+
+// trial claims the one attempt the process prior cannot stop, once per memo.
+// It stays spent when the attempt taught nothing (a clock too coarse to time
+// it), so it never repeats; a nil memo has no file to count it for.
+func (m *Memo) trial() bool {
+	return m != nil && m.tried.CompareAndSwap(false, true)
 }
 
 // learn records one attempt: n raw bytes packed to packed bytes in d. A raw

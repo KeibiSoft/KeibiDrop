@@ -300,6 +300,12 @@ func (g *Governor) hold(p Policy, m *Memo, kind Kind) bool {
 	}
 	encRate, ratio, known := m.Rate()
 	if !known {
+		// A held frame teaches nothing, so a prior that says raw would hold
+		// every later file. A file's first non-probe frame is tried instead;
+		// a probe follows the prior, as a person waits on it.
+		if kind != KindProbe && m.trial() {
+			return false
+		}
 		encRate, known = g.priorRate.get()
 		ratio, _ = g.priorRatio.get()
 	}

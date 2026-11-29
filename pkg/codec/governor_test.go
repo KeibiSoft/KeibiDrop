@@ -257,16 +257,19 @@ func TestGovernor_LatencyGuard_ProbesPackOnlyWhenTheyArriveEarlier(t *testing.T)
 		})
 }
 
-// Before a file taught anything, the guards read what every file so far
-// taught (the process prior); before that, they pack and learn.
+// Before a file taught anything, its probes read what every file so far
+// taught (the process prior) and its first other frame is its trial; before
+// the prior knows anything, they pack and learn.
 func TestGovernor_PriorStandsInForAnUnknownFile(t *testing.T) {
 	c := newFakeClock()
 	g := testGovernor(c, 8, 0, nil, nil)
 	g.ObserveLink(300e6)
-	require.Equal(t, Zstd1, encodeOne(t, g, zstdPeer, NewMemo("first", nil), KindBlock), "nothing known: pack")
+	require.Equal(t, Zstd1, encodeOne(t, g, zstdPeer, NewMemo("first", nil), KindProbe), "nothing known: pack")
 	g.priorRate.add(223e6)
 	g.priorRatio.add(0.489)
-	require.Equal(t, Raw, encodeOne(t, g, zstdPeer, NewMemo("second", nil), KindBlock), "the prior says the link outruns the encoder")
+	second := NewMemo("second", nil)
+	require.Equal(t, Raw, encodeOne(t, g, zstdPeer, second, KindProbe), "the prior says the link outruns the encoder")
+	require.Equal(t, Zstd1, encodeOne(t, g, zstdPeer, second, KindBlock), "the file's first block is its trial")
 	fast := NewMemo("third", nil)
 	fast.rate.add(738e6)
 	fast.ratio.add(0.061)
