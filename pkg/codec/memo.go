@@ -59,8 +59,8 @@ func (m *Memo) note(id ID) {
 }
 
 // Rate returns what the file's attempts taught: encode bytes per second and
-// the packed share of raw. known is false before the first attempt (a sniffed
-// file never attempts) and on a nil memo.
+// the packed share of raw. known is false until an attempt was timed (a
+// sniffed file never attempts) and on a nil memo.
 func (m *Memo) Rate() (encBps, ratio float64, known bool) {
 	if m == nil {
 		return 0, 0, false
@@ -71,20 +71,31 @@ func (m *Memo) Rate() (encBps, ratio float64, known bool) {
 }
 
 // trial claims the one attempt the process prior cannot stop, once per memo.
-// It stays spent when the attempt taught nothing (a clock too coarse to time
-// it), so it never repeats; a nil memo has no file to count it for.
+// It stays spent when the clock could not time the attempt, so it never
+// repeats; a nil memo has no file to count it for.
 func (m *Memo) trial() bool {
 	return m != nil && m.tried.CompareAndSwap(false, true)
 }
 
+// ownRatio is the ratio the file's attempts taught, timed or not: an attempt
+// the clock read as zero time still says how well the file packs.
+func (m *Memo) ownRatio() (float64, bool) {
+	if m == nil {
+		return 0, false
+	}
+	return m.ratio.get()
+}
+
 // learn records one attempt: n raw bytes packed to packed bytes in d. A raw
-// outcome records a ratio of 1.
+// outcome records a ratio of 1. The ratio needs no clock; the rate needs d.
 func (m *Memo) learn(n, packed int, d time.Duration) {
-	if m == nil || n == 0 || d <= 0 {
+	if m == nil || n == 0 {
 		return
 	}
-	m.rate.add(float64(n) / d.Seconds())
 	m.ratio.add(float64(packed) / float64(n))
+	if d > 0 {
+		m.rate.add(float64(n) / d.Seconds())
+	}
 }
 
 // ewmaWeight is the share a new observation gets; four observations move the

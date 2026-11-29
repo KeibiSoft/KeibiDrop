@@ -144,7 +144,7 @@ func newGovernor(c governorConfig) *Governor {
 		c.cpus = runtime.NumCPU()
 	}
 	if c.now == nil {
-		c.now = time.Now
+		c.now = codecClock()
 	}
 	if c.cpu == nil {
 		c.cpu = processCPU
@@ -308,6 +308,11 @@ func (g *Governor) hold(p Policy, m *Memo, kind Kind) bool {
 		}
 		encRate, known = g.priorRate.get()
 		ratio, _ = g.priorRatio.get()
+		// An attempt the clock read as zero time still taught the file its
+		// ratio; only the encode rate comes from the prior then.
+		if own, taught := m.ownRatio(); taught {
+			ratio = own
+		}
 	}
 	if !known || !linkKnown {
 		return false // nothing says raw is faster: pack, and learn

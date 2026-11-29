@@ -311,6 +311,12 @@ jobs:
         if: runner.os == 'macOS' && matrix.cross != true
         run: go test -count=1 -timeout 300s ./pkg/transport/...
 
+      # On Windows the codec times its attempts with a clock of its own, the
+      # performance counter: its tests, that clock's among them, run here.
+      - name: Codec tests (Windows)
+        if: runner.os == 'Windows'
+        run: go test -count=1 -timeout 300s ./pkg/codec/
+
       # The headless Slint UI tests, on the runner that just built the Rust
       # half and libkeibidrop.a they link against (make build-rust).
       - name: Rust UI tests (macOS)
