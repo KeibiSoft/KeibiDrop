@@ -105,7 +105,8 @@ func dialEngine(mc *transport.MigratableConn) string {
 }
 
 func newQUICControlListener(s *session.Session, ln net.Listener, key []byte) net.Listener {
-	return &quicControlListener{Listener: ln, key: key, suite: s.NegotiatedSuite(), keyUpdate: s.UseKeyUpdate()}
+	return &quicControlListener{Listener: ln, key: key, suite: s.NegotiatedSuite(),
+		keyUpdate: s.UseKeyUpdate(), adopt: s.AdoptFoldCustody}
 }
 
 // quicControlListener upgrades every accepted QUIC stream to the inbound control
@@ -115,8 +116,9 @@ type quicControlListener struct {
 	key       []byte
 	suite     kbc.CipherSuite
 	keyUpdate bool
-	onAccept  func()                // Fold trigger on conn-up. Set before Serve.
-	onInbound func(remote net.Addr) // Inbound-half visibility. Set before Serve.
+	adopt     func(*session.SecureConn) // Fold rounds staged before the accept.
+	onAccept  func()                    // Fold trigger on conn-up. Set before Serve.
+	onInbound func(remote net.Addr)     // Inbound-half visibility. Set before Serve.
 
 	accepts atomic.Uint64 // Conns accepted by THIS listener. Zero means the peer never reached it.
 	live    atomic.Int64  // Accepted conns not yet closed. Zero means no peer is on the inbound half.
@@ -144,6 +146,11 @@ func (l *quicControlListener) Accept() (net.Conn, error) {
 	l.mu.Lock()
 	l.last = sc
 	l.mu.Unlock()
+	// Publish, then adopt, before the server reads a byte, as installInbound does.
+	// A round then reaches this reader, by the fold set or by the adopt.
+	if l.adopt != nil {
+		l.adopt(sc)
+	}
 	// Signal the fold trigger so this new wire gets fresh entropy too. Arrivals coalesce
 	// into one deferred round, so a signal per accepted conn is cheap and safe.
 	if l.onAccept != nil {
@@ -584,6 +591,9 @@ func (kd *KeibiDrop) dialQUICControlWithRetry(ctx context.Context, gen uint64, p
 		}
 		cancel()
 		if err == nil {
+			// The peer's end joins its fold set at accept, so this end joins before its
+			// first byte. Else the peer can fold a frame this reader cannot open.
+			untrack := kd.trackQUICDial(s, conn)
 			cc, cErr := grpc.NewClient("passthrough:///quic-control",
 				append([]grpc.DialOption{
 					grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -591,6 +601,7 @@ func (kd *KeibiDrop) dialQUICControlWithRetry(ctx context.Context, gen uint64, p
 				}, kdDialOptions()...)...,
 			)
 			if cErr != nil {
+				untrack()
 				logger.Warn("QUIC control client build failed; staying TCP-only", "error", cErr)
 				_ = conn.Close()
 				if mc != nil { // Nil on the relay path: not migratable.
@@ -604,6 +615,7 @@ func (kd *KeibiDrop) dialQUICControlWithRetry(ctx context.Context, gen uint64, p
 			// against a stale socket. Verify the PEER answers before publishing the lane.
 			t0 := time.Now()
 			if vErr := verifyQUICPeer(ctx, cc); vErr != nil {
+				untrack()
 				logger.Debug("QUIC control verification failed; treating as a failed attempt",
 					"attempt", attempt, "error", vErr)
 				lastErr = vErr
@@ -623,6 +635,7 @@ func (kd *KeibiDrop) dialQUICControlWithRetry(ctx context.Context, gen uint64, p
 			kd.mu.Lock()
 			if kd.quicPeerAddr != peerAddr { // Channel stopped or superseded during the dial.
 				kd.mu.Unlock()
+				untrack()
 				_ = cc.Close()
 				if mc != nil { // Nil on the relay path: not migratable.
 					_ = mc.Close()
@@ -637,6 +650,9 @@ func (kd *KeibiDrop) dialQUICControlWithRetry(ctx context.Context, gen uint64, p
 			kd.quicControlMig = mc
 			kd.quicHBCancel = hbCancel
 			kd.quicControlSC, _ = conn.(*session.SecureConn) // Epoch observability handle.
+			if kd.quicDialSC == kd.quicControlSC {
+				kd.quicDialSC = nil // Same lock: the conn never leaves the fold set.
+			}
 			kd.quicLastDialErr = ""
 			kd.mu.Unlock()
 			if oldHB != nil {
@@ -810,17 +826,42 @@ func (kd *KeibiDrop) QUICKeibiClient() bindings.KeibiServiceClient {
 // QUICMetadataSent reports how many metadata RPCs rode the QUIC channel.
 func (kd *KeibiDrop) QUICMetadataSent() uint64 { return kd.quicMetaSent.Load() }
 
-// quicFoldConns returns the live QUIC control SecureConns, dial-side plus last accepted,
-// so a fold round can stage its secret on them. Wired as session.ExtraFoldConns.
-// An empty result means the fold covers TCP alone.
+// trackQUICDial puts a dialed lane conn in the fold set, then adopts the rounds staged
+// before it, as installOutbound does for TCP. The caller runs it before the first byte
+// and calls the returned func when the attempt fails.
+func (kd *KeibiDrop) trackQUICDial(s *session.Session, conn net.Conn) (untrack func()) {
+	sc, _ := conn.(*session.SecureConn)
+	if sc == nil {
+		return func() {}
+	}
+	kd.mu.Lock()
+	kd.quicDialSC = sc
+	kd.mu.Unlock()
+	s.AdoptFoldCustody(sc)
+	return func() {
+		kd.mu.Lock()
+		if kd.quicDialSC == sc {
+			kd.quicDialSC = nil
+		}
+		kd.mu.Unlock()
+	}
+}
+
+// quicFoldConns returns the QUIC control SecureConns a fold round stages its secret on:
+// dial-side (live or still verifying) plus last accepted. Wired as
+// session.ExtraFoldConns. An empty result means the fold covers TCP alone.
 func (kd *KeibiDrop) quicFoldConns() []*session.SecureConn {
 	kd.mu.Lock()
 	sc := kd.quicControlSC
+	dialing := kd.quicDialSC
 	ln, _ := kd.quicControlLn.(*quicControlListener)
 	kd.mu.Unlock()
-	conns := make([]*session.SecureConn, 0, 2)
+	conns := make([]*session.SecureConn, 0, 3)
 	if sc != nil {
 		conns = append(conns, sc)
+	}
+	if dialing != nil {
+		conns = append(conns, dialing)
 	}
 	if ln != nil {
 		if a := ln.LastAccepted(); a != nil {

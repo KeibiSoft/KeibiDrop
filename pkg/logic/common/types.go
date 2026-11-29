@@ -154,6 +154,7 @@ type KeibiDrop struct {
 	quicControlLn       net.Listener              // Generation marker: serveQUICControl only attaches to the current one.
 	quicControlMig      *transport.MigratableConn // Migration handle: MigrateQUICControl moves the path, and gRPC never notices.
 	quicControlSC       *session.SecureConn       // Dial-side conn: epoch observability for QUICWriterEpoch.
+	quicDialSC          *session.SecureConn       // Dial-side conn still verifying. In the fold set. Guarded by kd.mu.
 	quicPeerAddr        string                    // Peer's UDP control endpoint, kept for the self-heal redial.
 	quicRedialing       atomic.Bool               // Single-flight guard: at most one background redial.
 	quicArming          atomic.Bool               // Single-flight guard for the arming loop that waits out a stale maintainer.
