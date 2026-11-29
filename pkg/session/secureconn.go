@@ -10,6 +10,7 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"fmt"
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 	"io"
 	"net"
 	"sync"
@@ -38,8 +39,8 @@ const (
 // Re-keying thresholds for forward secrecy. Vars, not consts, so tests can shrink them to
 // exercise the rekey path; production uses these unless the debug override is applied.
 var (
-	RekeyBytesThreshold = defaultRekeyBytes
-	RekeyMsgsThreshold  = defaultRekeyMsgs
+	RekeyBytesThreshold = seam.New(defaultRekeyBytes)
+	RekeyMsgsThreshold  = seam.New(defaultRekeyMsgs)
 )
 
 // ApplyRekeyThresholdOverride lowers the rekey thresholds for testing and benchmarking.
@@ -48,12 +49,12 @@ var (
 // values. Call once at startup before the HealthMonitor goroutine reads the thresholds.
 func ApplyRekeyThresholdOverride(bytes, msgs uint64) (uint64, uint64) {
 	if bytes != 0 {
-		RekeyBytesThreshold = clampUint64(bytes, minRekeyBytes, defaultRekeyBytes)
+		RekeyBytesThreshold.Store(clampUint64(bytes, minRekeyBytes, defaultRekeyBytes))
 	}
 	if msgs != 0 {
-		RekeyMsgsThreshold = clampUint64(msgs, minRekeyMsgs, defaultRekeyMsgs)
+		RekeyMsgsThreshold.Store(clampUint64(msgs, minRekeyMsgs, defaultRekeyMsgs))
 	}
-	return RekeyBytesThreshold, RekeyMsgsThreshold
+	return RekeyBytesThreshold.Load(), RekeyMsgsThreshold.Load()
 }
 
 func clampUint64(v, lo, hi uint64) uint64 {
@@ -599,8 +600,8 @@ func (s *SecureConn) writerShouldRatchet() bool {
 	if s.w.epoch >= epochWrapGuard {
 		return false
 	}
-	if s.bytesSent.Load()-s.writerBytesMark >= RekeyBytesThreshold ||
-		s.msgsSent.Load()-s.writerMsgsMark >= RekeyMsgsThreshold {
+	if s.bytesSent.Load()-s.writerBytesMark >= RekeyBytesThreshold.Load() ||
+		s.msgsSent.Load()-s.writerMsgsMark >= RekeyMsgsThreshold.Load() {
 		return true
 	}
 	return nowNano()-s.lastRatchetNano.Load() >= int64(RekeyTimeCadence)
@@ -707,10 +708,10 @@ func (l *SecureConn) Addr() net.Addr {
 // bulk transfer bumps the sender's bytesSent and the receiver's bytesRecv, and either peer may
 // drive the rekey, so both must observe that the threshold was crossed.
 func (s *SecureConn) ShouldRekey() bool {
-	return s.bytesSent.Load() >= RekeyBytesThreshold ||
-		s.bytesRecv.Load() >= RekeyBytesThreshold ||
-		s.msgsSent.Load() >= RekeyMsgsThreshold ||
-		s.msgsRecv.Load() >= RekeyMsgsThreshold
+	return s.bytesSent.Load() >= RekeyBytesThreshold.Load() ||
+		s.bytesRecv.Load() >= RekeyBytesThreshold.Load() ||
+		s.msgsSent.Load() >= RekeyMsgsThreshold.Load() ||
+		s.msgsRecv.Load() >= RekeyMsgsThreshold.Load()
 }
 
 // WriterEpoch returns the outbound key epoch. It advances each time the in-band ratchet

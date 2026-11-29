@@ -104,9 +104,7 @@ func rendezvousKD(t *testing.T, creator *session.Session, bridge string) (*Keibi
 // its handshake bytes; the next round takes it, acknowledges the leg and
 // finishes as direct-in. The listener is never closed on the way.
 func TestRendezvousRound_DialInTheGapLandsNextRound(t *testing.T) {
-	origWait := bridgeRoundWait
-	bridgeRoundWait = 300 * time.Millisecond
-	defer func() { bridgeRoundWait = origWait }()
+	testkit.Swap(t, bridgeRoundWait, 300*time.Millisecond)
 
 	creator, joiner := rendezvousPair(t)
 	joiner.OwnMixedLegs = true      // keeps its leg, so it waits for the acknowledgement
@@ -142,9 +140,7 @@ func TestRendezvousRound_DialInTheGapLandsNextRound(t *testing.T) {
 // closed before the acknowledgement) is dialed again, and the next attempt
 // completes the handshake.
 func TestDialPeerDirect_RetriesAFastFailure(t *testing.T) {
-	origWait := directDialRetryWait
-	directDialRetryWait = 20 * time.Millisecond
-	defer func() { directDialRetryWait = origWait }()
+	testkit.Swap(t, directDialRetryWait, 20*time.Millisecond)
 
 	creator, joiner := rendezvousPair(t)
 	joiner.OwnMixedLegs = true
@@ -179,9 +175,7 @@ func TestDialPeerDirect_RetriesAFastFailure(t *testing.T) {
 // Fast failures are bounded: after the attempts are spent the error stands,
 // and a refused port costs the same bounded number of attempts.
 func TestDialPeerDirect_FastFailuresAreBounded(t *testing.T) {
-	origWait := directDialRetryWait
-	directDialRetryWait = 10 * time.Millisecond
-	defer func() { directDialRetryWait = origWait }()
+	testkit.Swap(t, directDialRetryWait, 10*time.Millisecond)
 
 	_, joiner := rendezvousPair(t)
 	joiner.OwnMixedLegs = true

@@ -139,7 +139,7 @@ A NAS or a home server stays online, so it can serve a folder to your computer a
 3. Run `docker compose up -d`, then `docker compose logs -f`. The log prints the box's code.
 4. On your computer, turn on **Teleport**, paste the box's code and press **Connect**.
 5. Press **Save contact** and turn on **Auto** on the contact's row. From then on both sides reconnect by themselves.
-6. The box's files now show in your Teleport Folder, `~/KeibiDrop/Mount` by default. Open the files from there in any app. For DaVinci Resolve, follow the [Resolve setup](https://keibidrop.com/docs/how-to/edit-from-a-nas-in-davinci-resolve.html).
+6. The box's files now show in the Teleport folder: `~/KeibiDrop/Mount/Teleport` by default on macOS and Linux, `T:\Teleport` on Windows (or the next free drive letter). **Open Folder** in the app goes there. Open the files from there in any app. For DaVinci Resolve, follow the [Resolve setup](https://keibidrop.com/docs/how-to/edit-from-a-nas-in-davinci-resolve.html).
 
 The image is on Docker Hub as `keibisoft/keibidrop` and on GHCR as `ghcr.io/keibisoft/keibidrop`, for amd64 and arm64, and Unraid installs it from Community Applications. The container's settings and the limits are in [docker/README.md](docker/README.md), and the full guide is [Run KeibiDrop on a NAS](https://keibidrop.com/docs/how-to/run-on-a-nas.html).
 
@@ -194,9 +194,11 @@ KeibiDrop reads `~/.config/keibidrop/config.toml`. Environment variables overrid
 | Relay server | `KD_RELAY` | `https://keibidroprelay.keibisoft.com/` |
 | Bridge relay | `KD_BRIDGE` | `bridge.keibisoft.com:26600` |
 | Save folder | `KD_SAVE_PATH` | `~/KeibiDrop/Received/` |
-| Teleport Folder | `KD_MOUNT_PATH` | `~/KeibiDrop/Mount/` |
+| Teleport Folder | `KD_MOUNT_PATH` | `~/KeibiDrop/Mount/` (Windows: `T:`, or the next free drive letter); the files are in its `Teleport` folder |
 | Inbound port | `KD_INBOUND_PORT` | 26431 |
 | Teleport off | `KD_NO_FUSE` | false |
+
+Every setting, every flag, and the settings that cancel each other: [docs/configuration.md](./docs/configuration.md).
 
 </details>
 

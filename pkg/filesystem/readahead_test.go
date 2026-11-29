@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 // countingProvider serves a content buffer and counts on-demand fetches so a

@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/KeibiSoft/KeibiDrop/pkg/logic/common"
 )
 
 // newTestPeer builds a peer with only the fields the containment checks read.
@@ -183,6 +185,8 @@ func TestInsideRoot(t *testing.T) {
 }
 
 func TestSafeName(t *testing.T) {
+	// The same rule on every OS: a friend on Windows can send a Unix path and
+	// the other way round.
 	refused := []string{
 		"",
 		"../escape.txt",
@@ -190,6 +194,12 @@ func TestSafeName(t *testing.T) {
 		"a/../../b",
 		"/etc/passwd",
 		"/absolute.txt",
+		`\evil.txt`,
+		`C:\evil.txt`,
+		"C:evil.txt",
+		"c:/evil.txt",
+		`\\server\share\evil.txt`,
+		`a\..\..\b`,
 	}
 	for _, n := range refused {
 		if terr := safeName(n); terr == nil {
@@ -223,6 +233,8 @@ func TestClassifyText(t *testing.T) {
 		"fingerprint mismatch":             codeRefused,
 		"invalid length":                   codeInvalidArgument,
 		"something nobody has seen before": codeInternal,
+		// An incomplete pull: internal, never "not found".
+		common.ErrIncompleteTransfer.Error(): codeInternal,
 	}
 	for msg, want := range cases {
 		if got := classifyText(msg); got != want {

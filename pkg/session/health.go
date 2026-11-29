@@ -10,6 +10,7 @@ import (
 	"time"
 
 	bindings "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
+	"github.com/KeibiSoft/KeibiDrop/internal/wallclock"
 )
 
 // ConnectionHealth represents the health state of the P2P connection.
@@ -43,6 +44,14 @@ type HealthMonitor struct {
 	activeTransfers  atomic.Int32
 	rekeyBytesMark   uint64 // session byte total at the previous tick; detects serving activity for the rekey idle gate
 
+	// clockWin holds the last clockWindow answered heartbeats as clock
+	// samples. Only the monitor goroutine writes it. The estimate (this clock
+	// minus the peer's) can be read from any goroutine.
+	clockWin   [clockWindow]clockSample
+	clockN     int
+	clockSkew  atomic.Int64 // nanoseconds
+	clockKnown atomic.Bool
+
 	// Configuration
 	Interval    time.Duration // heartbeat interval (default 3s)
 	Timeout     time.Duration // per-heartbeat timeout (default 5s)
@@ -52,6 +61,10 @@ type HealthMonitor struct {
 	// Callbacks
 	OnHealthChange func(old, new ConnectionHealth)
 	OnDisconnect   func()
+	// OnClockSkew receives the clock estimate (this clock minus the peer's)
+	// after each answered heartbeat, from the third one on. It runs on the
+	// monitor goroutine.
+	OnClockSkew func(skew time.Duration)
 	// OnRekeyNeeded fires on an idle heartbeat tick when the session has passed its rekey
 	// threshold, so the resilience layer can rotate keys via a re-handshake. Returns true only
 	// when it actually initiated a rotation; on false the tick falls through to a normal
@@ -142,6 +155,47 @@ func (m *HealthMonitor) LastRTT() time.Duration {
 // AvgRTT returns the exponential moving average of RTT.
 func (m *HealthMonitor) AvgRTT() time.Duration {
 	return time.Duration(m.avgRTT.Load())
+}
+
+// clockWindow is how many answered heartbeats the clock estimate uses. The
+// sample with the lowest RTT wins, because its error is at most RTT/2.
+const clockWindow = 3
+
+// clockSample is one answered heartbeat: this clock minus the peer's, and the
+// RTT that limits its error.
+type clockSample struct {
+	skew time.Duration
+	rtt  time.Duration
+}
+
+// ClockSkew returns this clock minus the peer's: the sample with the lowest
+// RTT among the last clockWindow answered heartbeats. It returns false until
+// clockWindow heartbeats have answered.
+func (m *HealthMonitor) ClockSkew() (time.Duration, bool) {
+	return time.Duration(m.clockSkew.Load()), m.clockKnown.Load()
+}
+
+// noteClockSample records one answered heartbeat: sent and recv bracket the
+// call on this clock, peerNs is the peer's clock at the answer. The skew is the
+// midpoint minus peerNs, within RTT/2.
+func (m *HealthMonitor) noteClockSample(sent, recv time.Time, peerNs int64, rtt time.Duration) {
+	mid := sent.UnixNano() + (recv.UnixNano()-sent.UnixNano())/2
+	m.clockWin[m.clockN%clockWindow] = clockSample{skew: time.Duration(mid - peerNs), rtt: rtt}
+	m.clockN++
+	if m.clockN < clockWindow {
+		return
+	}
+	best := m.clockWin[0]
+	for _, s := range m.clockWin[1:] {
+		if s.rtt < best.rtt {
+			best = s
+		}
+	}
+	m.clockSkew.Store(int64(best.skew))
+	m.clockKnown.Store(true)
+	if m.OnClockSkew != nil {
+		m.OnClockSkew(best.skew)
+	}
 }
 
 // MaxWriterEpoch returns the higher key epoch across both captured conns, or 0 if none. It
@@ -264,9 +318,12 @@ func (m *HealthMonitor) sendHeartbeat() error {
 
 	seqNum := m.seq.Add(1)
 	start := time.Now()
+	// The stamps are wall clock (a debug build can run it ahead); the RTT
+	// uses the system clock.
+	off := wallclock.Offset()
 
 	req := &bindings.HeartbeatRequest{
-		Timestamp: uint64(start.UnixNano()), //nolint:gosec // G115: UnixNano is positive after 1970
+		Timestamp: uint64(start.Add(off).UnixNano()), //nolint:gosec // G115: UnixNano is positive after 1970
 		Seq:       seqNum,
 	}
 
@@ -275,7 +332,8 @@ func (m *HealthMonitor) sendHeartbeat() error {
 		return err
 	}
 
-	rtt := time.Since(start)
+	recv := time.Now()
+	rtt := recv.Sub(start)
 	m.lastRTT.Store(int64(rtt))
 	m.updateAvgRTT(rtt)
 	m.consecutiveFails.Store(0)
@@ -302,13 +360,10 @@ func (m *HealthMonitor) sendHeartbeat() error {
 		m.logger.Debug("Health changed", "from", oldHealth, "to", newHealth, "rtt", rtt)
 	}
 
-	// Log clock skew if significant (>5 seconds; mobile clocks drift more)
+	// The answer carries the peer's clock: one clock sample. The owner
+	// reports the estimate and logs when it moves, not on every heartbeat.
 	if resp.Timestamp > 0 {
-		peerTime := time.Unix(0, int64(resp.Timestamp)) //nolint:gosec // G115: timestamp fits int64 until year 2262
-		skew := time.Since(peerTime) - rtt/2
-		if skew.Abs() > 5*time.Second {
-			m.logger.Warn("Clock skew detected", "skew", skew)
-		}
+		m.noteClockSample(start.Add(off), recv.Add(off), int64(resp.Timestamp), rtt) //nolint:gosec // G115: timestamp fits int64 until year 2262
 	}
 
 	return nil

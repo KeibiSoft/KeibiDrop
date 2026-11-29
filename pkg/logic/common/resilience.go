@@ -25,6 +25,7 @@ func (kd *KeibiDrop) newConfiguredHealthMonitor(sess *session.Session, client bi
 	hm := session.NewHealthMonitor(sess, client, kd.logger)
 	hm.OnDisconnect = kd.onDisconnect
 	hm.OnRekeyNeeded = kd.onRekeyNeeded
+	hm.OnClockSkew = kd.noteClockSkew
 	// Near-wrap rescue watches the QUIC lane too. The lane ratchets independently of the
 	// TCP pair, and the rescue re-handshake re-derives the QUIC keys.
 	hm.ExtraEpoch = kd.QUICWriterEpoch
@@ -51,6 +52,9 @@ func (kd *KeibiDrop) InitConnectionResilience() error {
 
 	// RekeyEnabled defaults on in NewHealthMonitor, so reconnect rebuilds cannot drop it.
 	// onRekeyNeeded decides whether a proposed rotation fires.
+	// A new session measures the friend's clock again; a reconnect keeps the
+	// estimate.
+	kd.resetClockSkew()
 	kd.HealthMonitor = kd.newConfiguredHealthMonitor(kd.session, kd.KDClient, logger)
 
 	kd.ReconnectManager = session.NewReconnectManager(kd.session, kd.logger)
@@ -99,6 +103,12 @@ func (kd *KeibiDrop) InitConnectionResilience() error {
 	// timeout. The made shape, not the live mode: a session that fell back to the
 	// bridge in one outage retries its shape in the next.
 	kd.connectMode = kd.ConnectionMode
+	if kd.rtcLane.Load() {
+		// The lane has no address to redial and no leg to accept on; a
+		// reconnect of a WebRTC session takes the bridge, and the next connect
+		// offers again.
+		kd.connectMode = "bridge"
+	}
 	kd.ReconnectManager.PreferDirect = func() bool {
 		if kd.connectMode == "bridge" {
 			return false
@@ -125,6 +135,7 @@ func (kd *KeibiDrop) InitConnectionResilience() error {
 		kd.RelayKeepalive = NewRelayKeepalive(kd, kd.logger)
 		kd.RelayKeepalive.Start()
 	}
+	kd.startNetWatch()
 
 	// Restore shared files when the same peer reconnects.
 	if kd.lastSharedFiles != nil && kd.lastSharedPeerFP != "" &&
@@ -219,6 +230,7 @@ func (kd *KeibiDrop) StopConnectionResilience() {
 	if rk != nil {
 		rk.Stop()
 	}
+	kd.stopNetWatch()
 }
 
 // hasActiveTransfers reports whether any download is in progress. Callers use it to
@@ -314,8 +326,17 @@ func (kd *KeibiDrop) onRekeyNeeded() bool {
 }
 
 // onDisconnect runs when the health monitor loses the connection.
-func (kd *KeibiDrop) onDisconnect() {
-	logger := kd.logger.With("event", "disconnect")
+func (kd *KeibiDrop) onDisconnect() { kd.disconnect("health_timeout", false) }
+
+// onNetworkLost starts the reconnect at once when the loss is certain: this
+// machine moved to another network, or the friend announced that it moved.
+// The old connections are dead, so a transfer in flight is no reason to wait.
+func (kd *KeibiDrop) onNetworkLost(reason string) { kd.disconnect(reason, true) }
+
+// disconnect hands the session to the reconnect manager. reason names the
+// cause in the reconnecting event; certain skips the deferral for transfers.
+func (kd *KeibiDrop) disconnect(reason string, certain bool) {
+	logger := kd.logger.With("event", "disconnect", "reason", reason)
 
 	// A re-fired verdict (see HealthMonitor.handleFailure) after the reconnect
 	// manager took over would restart its loop: leave it alone.
@@ -329,7 +350,7 @@ func (kd *KeibiDrop) onDisconnect() {
 	// Do not tear down during transfers: file data starves heartbeat RPCs, so failures
 	// are normal then. A stuck transfer holds the count forever, and an unbounded
 	// deferral starves the reconnect it waits on. After the cap, reconnect anyway.
-	if kd.hasActiveTransfers() {
+	if !certain && kd.hasActiveTransfers() {
 		n := kd.disconnectDeferrals.Add(1)
 		if n < maxDisconnectDeferrals {
 			logger.Warn("Heartbeat failed but active transfers in progress, deferring disconnect",
@@ -348,7 +369,7 @@ func (kd *KeibiDrop) onDisconnect() {
 	// manager below is about to retry, and a surface that reads this as the
 	// end of the session tears down the reconnect it is waiting for.
 	if kd.OnEvent != nil {
-		kd.OnEvent("reconnecting:health_timeout")
+		kd.OnEvent("reconnecting:" + reason)
 	}
 
 	// Snapshot the resilience handles under kd.mu. Teardown nils them. Call their
@@ -464,6 +485,10 @@ func (kd *KeibiDrop) onReconnected() {
 	// Auto-resume this peer's partial downloads. The receiver initiates.
 	go kd.resumePartialDownloads(logger)
 
+	// A friend that restarted during the session came back through a fresh
+	// connect and knows nothing this side sent it: send it again.
+	kd.checkFriendRestart(logger, false)
+
 	// Re-announce save folder files whose announce died with the old
 	// connection. The scan skips tracked files, so this is idempotent;
 	// without it a failed announce stays silent until the next session.
@@ -538,31 +563,50 @@ func (kd *KeibiDrop) notifyRestoredFiles(logger *slog.Logger) {
 		return
 	}
 	kd.SyncTracker.LocalFilesMu.RLock()
-	files := make(map[string]*synctracker.File, len(kd.SyncTracker.LocalFiles))
-	for k, v := range kd.SyncTracker.LocalFiles {
-		files[k] = v
+	// Copies, taken under the lock: the watcher moves the entries forward
+	// under it while this goroutine builds the announces.
+	files := make([]synctracker.File, 0, len(kd.SyncTracker.LocalFiles))
+	for _, v := range kd.SyncTracker.LocalFiles {
+		if v != nil {
+			files = append(files, *v)
+		}
 	}
 	kd.SyncTracker.LocalFilesMu.RUnlock()
 
 	reqs := make([]*bindings.NotifyRequest, 0, len(files))
+	stamped := make([]restoredAnnounce, 0, len(files))
 	for _, file := range files {
 		info, err := os.Stat(filepath.Clean(file.RealPathOfFile))
 		if err != nil {
 			continue
 		}
 		atime, btime := statTimes(info)
+		// An edit made while kd was down goes out above the last announce and
+		// the friend's version (shareAnnounceStamp). The disk takes a raised
+		// stamp.
+		a := shareAnnounceStamp(info.ModTime().UnixNano(), int64(file.LastEditTime), friendVersion(kd.SyncTracker, file.RelativePath))
+		if a.raised {
+			if err := settleShareStamp(file.RealPathOfFile, a.stamp); err != nil {
+				logger.Debug("Could not give a shared file its announced stamp", "path", file.RelativePath, "error", err)
+			}
+		}
+		now := file
+		now.Size = uint64(info.Size())
+		now.LastEditTime = uint64(a.stamp)
+		stamped = append(stamped, restoredAnnounce{file: now, prev: file.LastEditTime})
 		// Base = our last announce watermark, not the disk mtime: an offline
 		// edit above it becomes provable and is preserved, not overwritten.
+		// The friend's own version, landed here, carries its own stamp.
 		reqs = append(reqs, &bindings.NotifyRequest{
 			Type:        bindings.NotifyType(types.AddFile),
 			Path:        file.RelativePath,
-			BaseMtimeNs: int64(file.LastEditTime),
+			BaseMtimeNs: a.base,
 			Attr: &bindings.Attr{
 				Mode:             uint32(info.Mode().Perm()) | 0100000,
 				Size:             info.Size(),
 				AccessTime:       atime,
-				ModificationTime: uint64(info.ModTime().UnixNano()),
-				ChangeTime:       uint64(info.ModTime().UnixNano()),
+				ModificationTime: uint64(a.stamp),
+				ChangeTime:       uint64(a.stamp),
 				BirthTime:        btime,
 			},
 		})
@@ -578,12 +622,54 @@ func (kd *KeibiDrop) notifyRestoredFiles(logger *slog.Logger) {
 			Timestamp:     uint64(time.Now().UnixNano()),
 		})
 		if err != nil {
+			kd.advanceRestoredStamps(stamped[:sent])
 			logger.Warn("Re-notifying peer about restored files stopped", "sent", sent, "of", len(reqs), "error", err)
 			return
 		}
 		sent = end
 	}
-	logger.Info("Re-notified peer about restored files", "count", sent)
+	kd.advanceRestoredStamps(stamped[:sent])
+	if sent > 0 {
+		logger.Info("Re-notified peer about restored files", "count", sent)
+	}
+}
+
+// restoredAnnounce is a restored shared file as it went out again: the entry
+// with the size and stamp announced, and the watermark the announce was based
+// on.
+type restoredAnnounce struct {
+	file synctracker.File
+	prev uint64
+}
+
+// advanceRestoredStamps moves the announce watermark of re-announced files to
+// their sent stamp, in the tracker and the store, and seeds the watcher. An
+// entry the watcher announced since the snapshot stays as it is.
+func (kd *KeibiDrop) advanceRestoredStamps(sent []restoredAnnounce) {
+	if len(sent) == 0 || kd.SyncTracker == nil {
+		return
+	}
+	var moved, seeds []*synctracker.File
+	kd.SyncTracker.LocalFilesMu.Lock()
+	for i := range sent {
+		r := &sent[i]
+		f, ok := kd.SyncTracker.LocalFiles[r.file.RelativePath]
+		if !ok || f == nil || f.RealPathOfFile != r.file.RealPathOfFile || f.LastEditTime != r.prev {
+			continue
+		}
+		seeds = append(seeds, &r.file)
+		if r.file.LastEditTime == r.prev {
+			continue
+		}
+		f.Size, f.LastEditTime = r.file.Size, r.file.LastEditTime
+		moved = append(moved, &r.file)
+	}
+	kd.SyncTracker.LocalFilesMu.Unlock()
+	kd.mu.Lock()
+	sess := kd.session
+	kd.mu.Unlock()
+	kd.updateSharedEntries(sess, moved)
+	kd.seedShareWatch(seeds...)
 }
 
 // resumePartialDownloads finds this peer's bitmaps in the registry and resumes them.
@@ -610,12 +696,17 @@ func (kd *KeibiDrop) resumePartialDownloads(logger *slog.Logger) {
 
 	for _, bitmapPath := range paths {
 		localPath := strings.TrimSuffix(bitmapPath, ".kdbitmap")
-		remoteName := strings.TrimPrefix(localPath, kd.ToSave+"/")
-		if remoteName == localPath {
-			remoteName = strings.TrimPrefix(localPath, kd.ToSave)
+		remoteName, under := partialRemoteName(filepath.Clean(kd.ToSave), localPath, string(filepath.Separator))
+		if !under {
+			// An inbox entry has no name this side can derive: the offer that
+			// pulled it resumes it on the next accept.
+			logger.Debug("Partial download outside the save folder, left to its offer", "path", localPath)
+			continue
 		}
-		remoteName = strings.TrimPrefix(remoteName, "/")
-		if remoteName == "" {
+
+		// A download the person paused stays paused until they resume it.
+		if kd.dlRegistry.Paused(bitmapPath) {
+			logger.Debug("Partial download paused by the person, not resumed", "path", localPath)
 			continue
 		}
 
@@ -650,16 +741,30 @@ func (kd *KeibiDrop) resumePartialDownloads(logger *slog.Logger) {
 		logger.Info("Auto-resuming download", "remoteName", remoteName)
 		err := kd.pullFile(remoteName, localPath)
 		if err != nil {
-			logger.Warn("Resume failed, peer may have deleted file", "remoteName", remoteName, "err", err)
-			// The peer no longer has the file. Clean up.
-			if strings.Contains(err.Error(), "not found") || strings.Contains(err.Error(), "NotFound") {
-				kd.dlRegistry.Unregister(bitmapPath)
-				os.Remove(bitmapPath)
-				os.Remove(localPath)
-			}
+			// The partial file and its sidecar stay whatever the error says. A
+			// Save resumes the file; a delete also drops it from the registry.
+			logger.Warn("Resume failed, the partial file and its sidecar are kept", "remoteName", remoteName, "path", localPath, "err", err)
 		}
 		kd.releasePull(localPath)
 	}
+}
+
+// partialRemoteName turns a partial download's local path back into the peer's
+// name for it, relative to the save folder with forward slashes. sep is the
+// join separator. False for a path outside the save folder.
+func partialRemoteName(save, local, sep string) (string, bool) {
+	save = strings.TrimRight(save, sep)
+	if save == "" || !strings.HasPrefix(local, save+sep) {
+		return "", false
+	}
+	name := strings.TrimLeft(strings.TrimPrefix(local, save), sep)
+	if name == "" {
+		return "", false
+	}
+	if sep != "/" {
+		name = strings.ReplaceAll(name, sep, "/")
+	}
+	return name, true
 }
 
 func (kd *KeibiDrop) wireReconnectEvents() {

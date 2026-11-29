@@ -7,6 +7,8 @@
 !cmd/
 !pkg/
 !grpc_bindings/
+!internal/
+!keibifs/
 !docker/
 **/*_test.go
 **/testdata/

@@ -15,12 +15,50 @@ import (
 	"strings"
 
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
+	"github.com/KeibiSoft/KeibiDrop/pkg/identity"
 )
 
 // preferredLANIfaces lists interface-name prefixes for LAN address choice, physical
 // Wi-Fi/Ethernet first. GetLinkLocalAddress, GetGlobalIPv6, and GetDiscoveryLANAddress
-// must share this order.
-var preferredLANIfaces = []string{"en0", "eth0", "wlan0", "en1", "wlp", "enp"}
+// must share this order. "Ethernet", "Wi-Fi" and "WLAN" are the names Windows
+// gives its physical adapters ("Ethernet 2" for a second one; "WLAN" in some
+// languages).
+var preferredLANIfaces = []string{"en0", "eth0", "wlan0", "en1", "wlp", "enp", "Ethernet", "Wi-Fi", "WLAN"}
+
+// chooseLANIface returns the index of the LAN interface in names: the first
+// with a preferredLANIfaces prefix, else the first non-virtual one, else the
+// first. It returns -1 for no names.
+func chooseLANIface(names []string) int {
+	for _, pref := range preferredLANIfaces {
+		for i, n := range names {
+			if strings.HasPrefix(n, pref) {
+				return i
+			}
+		}
+	}
+	for i, n := range names {
+		if !isVirtualIface(n) {
+			return i
+		}
+	}
+	if len(names) > 0 {
+		return 0
+	}
+	return -1
+}
+
+// ShareableLANAddress returns the address a friend dials for a direct LAN
+// connect: the private IPv4 with port, else the link-local address.
+func ShareableLANAddress(port int) (string, error) {
+	return shareableLANAddress(GetDiscoveryLANAddress(), port, GetLinkLocalAddress)
+}
+
+func shareableLANAddress(ipv4 string, port int, linkLocal func(int) (string, error)) (string, error) {
+	if ipv4 != "" {
+		return net.JoinHostPort(ipv4, strconv.Itoa(port)), nil
+	}
+	return linkLocal(port)
+}
 
 // GetLinkLocalAddress returns a link-local IPv6 address as "ip%zone:port" for direct
 // LAN peer connections. It falls back to loopback when no link-local interface exists.
@@ -53,27 +91,14 @@ func GetLinkLocalAddress(port int) (string, error) {
 	}
 
 	if len(candidates) > 0 {
-		// Prefer common LAN interfaces: en0 (macOS Wi-Fi), eth0/wlan0 (Linux).
-		// Avoid utun*, awdl*, llw*, ap*: VPN, AirDrop, low-latency WLAN, access point.
-		preferred := preferredLANIfaces
-		for _, pref := range preferred {
-			for _, c := range candidates {
-				if strings.HasPrefix(c.iface, pref) {
-					return fmt.Sprintf("%s%%%s:%d", c.ip.String(), c.iface, port), nil
-				}
-			}
+		// Prefer common LAN interfaces (en0, eth0, Windows' Ethernet and
+		// Wi-Fi); avoid virtual ones (VPN, AirDrop, containers, Hyper-V
+		// switches).
+		names := make([]string, len(candidates))
+		for i, c := range candidates {
+			names[i] = c.iface
 		}
-		// No preferred match. Pick the first non-virtual candidate.
-		for _, c := range candidates {
-			skip := strings.HasPrefix(c.iface, "utun") ||
-				strings.HasPrefix(c.iface, "awdl") ||
-				strings.HasPrefix(c.iface, "llw")
-			if !skip {
-				return fmt.Sprintf("%s%%%s:%d", c.ip.String(), c.iface, port), nil
-			}
-		}
-		// All candidates are virtual. Use the first one.
-		c := candidates[0]
+		c := candidates[chooseLANIface(names)]
 		return fmt.Sprintf("%s%%%s:%d", c.ip.String(), c.iface, port), nil
 	}
 
@@ -95,8 +120,10 @@ func GetLinkLocalAddress(port int) (string, error) {
 }
 
 // virtualIfacePrefixes lists interface kinds whose addresses LAN peers never see.
-// The discovery-address scan skips them.
-var virtualIfacePrefixes = []string{"docker", "veth", "br-", "br0", "tun", "tap", "utun", "virbr", "wg", "awdl", "llw"}
+// The discovery scan and the link-local choice skip them. br0 is no prefix: on
+// a NAS it is the LAN bridge. vEthernet is a Hyper-V switch on a private 172.x.
+var virtualIfacePrefixes = []string{"docker", "veth", "br-", "tun", "tap", "utun", "virbr", "wg", "awdl", "llw",
+	"vEthernet", "VirtualBox", "VMware", "Bluetooth"}
 
 func isVirtualIface(name string) bool {
 	for _, p := range virtualIfacePrefixes {
@@ -383,36 +410,59 @@ func InviteLink(code, base string) string {
 	return base + code
 }
 
-// NormalizePeerCode takes a peer code as it arrives from a chat message: the
-// bare code, or the invite link that carries it in a fragment
-// (https://keibidrop.com/join#<code>) or in the path. A string that is neither
-// comes back trimmed, so ValidateFingerprint reports the real error.
-// The code alphabet is base64 RawURL, which has no "#" and no "/".
-func NormalizePeerCode(s string) string {
+// peerCodeLen is a peer code's length: 64 bytes as base64 RawURL, 86
+// characters.
+var peerCodeLen = base64.RawURLEncoding.EncodedLen(64)
+
+// isPeerCodeByte reports whether b belongs to the base64 RawURL alphabet a
+// peer code is written in. It has no "#" and no "/", so a code never contains
+// the delimiters the link forms use.
+func isPeerCodeByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+// inviteFragment returns what a link or pasted line carries after its
+// delimiter, as the web peer reads it: trimmed, percent-decoded, after the last
+// "#" or "join/", without a leading "/". NormalizePeerCode starts here.
+func inviteFragment(s string) string {
 	s = strings.TrimSpace(s)
+	if strings.Contains(s, "%") {
+		if decoded, err := url.PathUnescape(s); err == nil {
+			s = decoded
+		}
+	}
 	if i := strings.LastIndex(s, "#"); i >= 0 {
 		s = s[i+1:]
 	} else if i := strings.Index(s, invitePathMarker); i >= 0 {
 		s = s[i+len(invitePathMarker):]
 	}
+	s = strings.TrimPrefix(s, "/")
 	return strings.TrimSpace(s)
 }
 
+// NormalizePeerCode takes a peer code as it arrives from a chat: the bare code
+// or an invite link that carries it, with what apps add on the way. Anything
+// else comes back whole, so ValidateFingerprint reports the real error.
+func NormalizePeerCode(s string) string {
+	s = inviteFragment(s)
+	n := 0
+	for n < len(s) && isPeerCodeByte(s[n]) {
+		n++
+	}
+	if n == peerCodeLen {
+		return s[:n]
+	}
+	return s
+}
+
+// ValidateFingerprint checks a peer code as identity.ValidateCode does and
+// answers with sentences that every surface shows as they are. An empty code
+// keeps ErrEmptyFingerprint.
 func ValidateFingerprint(fp string) error {
-	if fp == "" {
+	if strings.TrimSpace(fp) == "" {
 		return ErrEmptyFingerprint
 	}
-
-	data, err := base64.RawURLEncoding.DecodeString(fp)
-	if err != nil {
-		return err
-	}
-
-	if len(data) != 64 {
-		return ErrInvalidLength
-	}
-
-	return nil
+	return identity.ValidateCode(fp)
 }
 
 func PostJSONWithURL(client *http.Client, endpoint *url.URL, headers map[string]string, payload interface{}, mapError ErrorMapperFunc) (*http.Response, error) {

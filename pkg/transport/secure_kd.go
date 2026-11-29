@@ -233,9 +233,6 @@ func verifyFP(peer *kbc.PeerKeys, expected string) error {
 	if err != nil {
 		return err
 	}
-	if expected == "TOFU" {
-		return nil
-	}
 	if subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
 		return fmt.Errorf("fingerprint mismatch: got %s want %s", got, expected)
 	}

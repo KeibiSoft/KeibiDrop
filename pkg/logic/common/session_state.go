@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/codec"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 )
 
@@ -38,6 +39,10 @@ type SessionState struct {
 	// Bytes per second over the last sample interval; see StartThroughputSampler.
 	RecvBps uint64 `json:"recv_bps"`
 	SentBps uint64 `json:"sent_bps"`
+	// ClockSkewMs is this clock minus the friend's in milliseconds (positive:
+	// this clock is ahead), from the session's heartbeats. Nil until three
+	// heartbeats have answered.
+	ClockSkewMs *int64 `json:"clock_skew_ms,omitempty"`
 }
 
 // Session states, as scripts see them.
@@ -62,6 +67,10 @@ func (kd *KeibiDrop) SessionState() SessionState {
 
 	st := SessionState{Mode: kd.ConnectionMode, DiskLow: kd.diskLow.Load()}
 	st.SentBps, st.RecvBps = kd.throughput()
+	if skew, ok := kd.ClockSkew(); ok {
+		ms := skew.Milliseconds()
+		st.ClockSkewMs = &ms
+	}
 	if rm != nil {
 		st.Attempt = rm.Attempts()
 		st.MaxAttempts = rm.MaxAttempts
@@ -231,12 +240,65 @@ func (kd *KeibiDrop) throughput() (sentBps, recvBps uint64) {
 	}
 	if elapsed > 15*time.Second {
 		kd.tpRateSent, kd.tpRateRecv = 0, 0
+		kd.tpHist = kd.tpHist[:0]
 	} else {
 		kd.tpRateSent = bytesPerSecond(sent, kd.tpSent, elapsed)
 		kd.tpRateRecv = bytesPerSecond(recv, kd.tpRecv, elapsed)
 	}
 	kd.tpAt, kd.tpSent, kd.tpRecv = now, sent, recv
+	kd.tpHist = keepSample(kd.tpHist, tpSample{at: now, sent: sent, recv: recv})
+	// The codec's rate guard reads what this side sends.
+	codec.Default().ObserveLink(kd.tpRateSent)
 	return kd.tpRateSent, kd.tpRateRecv
+}
+
+// tpWindow is the span the tray's speed is a mean over. A pull's rate swings
+// from one second to the next; the mean over a few seconds is a steady line
+// that changes, and is redrawn, less often.
+const tpWindow = 5 * time.Second
+
+// tpSample is the wire counters at one throughput sample.
+type tpSample struct {
+	at         time.Time
+	sent, recv uint64
+}
+
+// keepSample adds s to the samples and drops those older than 2*tpWindow. A
+// counter that went back (a new session) starts the history again.
+func keepSample(h []tpSample, s tpSample) []tpSample {
+	if n := len(h); n > 0 && (s.sent < h[n-1].sent || s.recv < h[n-1].recv) {
+		h = h[:0]
+	}
+	h = append(h, s)
+	drop := 0
+	for drop < len(h)-1 && s.at.Sub(h[drop].at) > 2*tpWindow {
+		drop++
+	}
+	return append(h[:0], h[drop:]...)
+}
+
+// windowRates is the mean speed from the oldest sample at most window before
+// the newest one, to the newest one. With no such pair yet it is zero.
+func windowRates(h []tpSample, window time.Duration) (sentBps, recvBps uint64) {
+	if len(h) < 2 {
+		return 0, 0
+	}
+	last := h[len(h)-1]
+	first := last
+	for i := len(h) - 2; i >= 0 && last.at.Sub(h[i].at) <= window; i-- {
+		first = h[i]
+	}
+	span := last.at.Sub(first.at)
+	return bytesPerSecond(last.sent, first.sent, span), bytesPerSecond(last.recv, first.recv, span)
+}
+
+// averageThroughput is the speed over the last tpWindow: the tray's figure.
+// It takes a sample first when one is due, as throughput does.
+func (kd *KeibiDrop) averageThroughput() (sentBps, recvBps uint64) {
+	kd.throughput()
+	kd.tpMu.Lock()
+	defer kd.tpMu.Unlock()
+	return windowRates(kd.tpHist, tpWindow)
 }
 
 func bytesPerSecond(now, prev uint64, elapsed time.Duration) uint64 {
@@ -263,4 +325,20 @@ func (kd *KeibiDrop) StartThroughputSampler(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+// linkRTT is the session's mean round trip from its heartbeats; until the first
+// answers, 3 s in, the QUIC lane's handshake estimate stands in. Zero when
+// neither is known. The mount sizes the warm batch's heads with it.
+func (kd *KeibiDrop) linkRTT() time.Duration {
+	kd.mu.Lock()
+	hm := kd.HealthMonitor
+	mig := kd.quicControlMig
+	kd.mu.Unlock()
+	if hm != nil {
+		if rtt := hm.AvgRTT(); rtt > 0 {
+			return rtt
+		}
+	}
+	return mig.SmoothedRTT()
 }

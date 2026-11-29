@@ -201,3 +201,76 @@ func TestUseAgentPorts_EnvironmentWins(t *testing.T) {
 	require.Equal(t, InboundPort, cfg.InboundPort)
 	require.Equal(t, OutboundPort, cfg.OutboundPort)
 }
+
+// The WebRTC lane's two knobs (0.6.0): on by default with the built-in STUN
+// server, off with KD_RTC=0, another server list or none with KD_STUN.
+func TestApplyEnvOverrides_RTCAndSTUN(t *testing.T) {
+	cfg := DefaultConfig()
+	require.True(t, cfg.RTC, "the WebRTC lane is on by default")
+	require.Empty(t, cfg.STUN, "an empty stun means the built-in server")
+
+	t.Setenv("KD_RTC", "0")
+	t.Setenv("KD_STUN", "off")
+	applyEnvOverrides(&cfg)
+	require.False(t, cfg.RTC, "KD_RTC=0 must turn the lane off")
+	require.Equal(t, "off", cfg.STUN)
+
+	t.Setenv("KD_RTC", "")
+	t.Setenv("KD_STUN", "")
+	t.Setenv("KEIBIDROP_RTC", "false")
+	t.Setenv("KEIBIDROP_STUN", "stun:a.example:3478,stun:b.example:3478")
+	cfg = DefaultConfig()
+	applyEnvOverrides(&cfg)
+	require.False(t, cfg.RTC, "KEIBIDROP_RTC=false must turn the lane off")
+	require.Equal(t, "stun:a.example:3478,stun:b.example:3478", cfg.STUN)
+}
+
+// Save must write rtc and stun, not only Load read them, or a choice made in
+// the file is lost the next time the app saves another setting.
+func TestSaveLoad_RTCAndSTUNPersist(t *testing.T) {
+	t.Setenv("KEIBIDROP_CONFIG_DIR", t.TempDir())
+	t.Setenv("KD_RTC", "")
+	t.Setenv("KD_STUN", "")
+
+	cfg := DefaultConfig()
+	cfg.RTC = false
+	cfg.STUN = "stun:a.example:3478"
+	require.NoError(t, Save(cfg))
+
+	loaded, err := Load()
+	require.NoError(t, err)
+	require.False(t, loaded.RTC, "rtc = false must survive Save and Load")
+	require.Equal(t, "stun:a.example:3478", loaded.STUN)
+}
+
+// The compression switch: off by default, on with KD_COMPRESSION=on or
+// KEIBIDROP_COMPRESSION=on, the same words as rtc.
+func TestApplyEnvOverrides_Compression(t *testing.T) {
+	cfg := DefaultConfig()
+	require.False(t, cfg.Compression, "compression is off by default")
+
+	t.Setenv("KD_COMPRESSION", "on")
+	applyEnvOverrides(&cfg)
+	require.True(t, cfg.Compression, "KD_COMPRESSION=on must turn it on")
+
+	t.Setenv("KD_COMPRESSION", "")
+	t.Setenv("KEIBIDROP_COMPRESSION", "off")
+	cfg.Compression = true
+	applyEnvOverrides(&cfg)
+	require.False(t, cfg.Compression, "KEIBIDROP_COMPRESSION=off must turn it off")
+}
+
+// Save must write compression, not only Load read it.
+func TestSaveLoad_CompressionPersists(t *testing.T) {
+	t.Setenv("KEIBIDROP_CONFIG_DIR", t.TempDir())
+	t.Setenv("KD_COMPRESSION", "")
+	t.Setenv("KEIBIDROP_COMPRESSION", "")
+
+	cfg := DefaultConfig()
+	cfg.Compression = true
+	require.NoError(t, Save(cfg))
+
+	loaded, err := Load()
+	require.NoError(t, err)
+	require.True(t, loaded.Compression, "compression = true must survive Save and Load")
+}

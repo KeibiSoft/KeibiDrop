@@ -2,13 +2,15 @@
 # Contact mode, the day-2 path: two peers with persistent identities save each other
 # as contacts (which arms auto-connect), the laptop side restarts and comes back on
 # its own, then the always-on side restarts and the session comes back again.
-#   contact_mode_check.sh <mac kd binary> <kd path on timisoara> <work dir>
-# A is this Mac, B is timisoara as a transient systemd unit. Sockets live under /tmp
+#   contact_mode_check.sh <local kd binary> <kd path on the server> <work dir>
+# A is this machine, B is the WAN_SERVER host as a transient systemd unit. Sockets live under /tmp
 # (the 104-byte rule). One PASS or FAIL line per check; exit 1 if anything failed.
 set -u
 KD=$1; TZKD=$2; W=$3
-TZ="ssh -o BatchMode=yes -o ConnectTimeout=15 -i $HOME/.ssh/id_rsa_rent root@185.104.181.40"
-SKA=/private/tmp/claude-501/kdx/contact-a.sock; mkdir -p "$(dirname "$SKA")" "$W/a/cfg" "$W/a/save"
+: "${WAN_SSH_KEY:?set WAN_SSH_KEY to the SSH key file for the WAN server}"
+: "${WAN_SERVER:?set WAN_SERVER to user@host of the WAN server}"
+TZ="ssh -o BatchMode=yes -o ConnectTimeout=15 -i $WAN_SSH_KEY $WAN_SERVER"
+SKA=/tmp/kd-contact-a.sock; mkdir -p "$W/a/cfg" "$W/a/save"
 B=/root/kd-bench/contact/b; SKB=/tmp/kd-contact-b.sock
 FAILED=0
 say() { printf '%s\n' "$*"; }

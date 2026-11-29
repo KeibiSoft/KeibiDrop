@@ -38,24 +38,19 @@ const (
 	uxlatMinBumps = 10
 )
 
-// uxlatPattern builds size bytes of deterministic seed-dependent content (never zero, so a
-// sparse-hole read is distinguishable).
+// uxlatPattern builds size bytes of deterministic seed-dependent content,
+// incompressible so the forced ratchet sees the whole payload on the wire (a
+// sparse-hole read, all zeros, is still told apart).
 func uxlatPattern(seed, size int) []byte {
-	b := make([]byte, size)
-	for j := range b {
-		b[j] = byte((seed*7+j)%251 + 1)
-	}
-	return b
+	return incompressibleBytes(uint64(seed), size) //nolint:gosec // G115: seed is a small non-negative counter
 }
 
 // uxlatRevision builds a same-size file body whose first 8 bytes encode rev, so a peer can
-// tell which in-place revision it fetched (the hard same-size in-place-edit case).
+// tell which in-place revision it fetched (the hard same-size in-place-edit
+// case); the rest is incompressible, as in uxlatPattern.
 func uxlatRevision(rev, size int) []byte {
-	b := make([]byte, size)
-	binary.BigEndian.PutUint64(b, uint64(rev)) //nolint:gosec // G115: rev is a small non-negative counter
-	for j := 8; j < len(b); j++ {
-		b[j] = byte((rev*7+j)%251 + 1)
-	}
+	b := incompressibleBytes(uint64(rev)+1<<32, size) //nolint:gosec // G115: rev is a small non-negative counter
+	binary.BigEndian.PutUint64(b, uint64(rev))        //nolint:gosec // G115: rev is a small non-negative counter
 	return b
 }
 

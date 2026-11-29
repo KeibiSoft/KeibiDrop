@@ -62,7 +62,7 @@ func (r *ReconnectManager) reconnectMixed(logger *slog.Logger, initiator bool) e
 	if err != nil {
 		return fmt.Errorf("bridge dial (inbound): %w", err)
 	}
-	if err := PerformInboundHandshakeWait(r.session, inConn, inboundHandshakeTimeout); err != nil {
+	if err := PerformInboundHandshakeWait(r.session, inConn, inboundHandshakeTimeout.Load()); err != nil {
 		_ = inConn.Close()
 		return fmt.Errorf("bridge inbound handshake: %w", err)
 	}

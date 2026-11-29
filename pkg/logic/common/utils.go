@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 	"io"
 	"log/slog"
 	"net"
@@ -27,6 +28,7 @@ import (
 	"github.com/KeibiSoft/KeibiDrop/pkg/crypto"
 	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/KeibiSoft/KeibiDrop/pkg/logic/service"
+	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -109,6 +111,12 @@ func (kd *KeibiDrop) registerRoomToRelay() error {
 		Timestamp:  time.Now().UnixNano(),
 		MixedLegs:  true,
 		Listen4:    kd.listen4Hint(),
+		// The same self-description the handshake carries; cleaned the same
+		// way.
+		Version: session.ProtocolVersion,
+		Caps:    session.OwnCaps(),
+		Name:    session.CleanPeerName(s.OwnName),
+		Kind:    session.CleanPeerKind(s.OwnKind),
 	}
 
 	// Serialize and encrypt the registration.
@@ -155,7 +163,7 @@ func (kd *KeibiDrop) registerRoomToRelay() error {
 	// The relay may return metadata (bridge hint, tier, load) in the register response.
 	var regResp EncryptedRegistration
 	if err := json.NewDecoder(resp.Body).Decode(&regResp); err == nil {
-		kd.acceptBridgeHint(regResp.Bridge, logger)
+		kd.acceptBridgeHint(regResp.Bridge, regResp.Bridges, logger)
 		kd.noteBusySignal(regResp.Busy, regResp.Notice)
 	}
 	_ = resp.Body.Close()
@@ -218,7 +226,7 @@ func (kd *KeibiDrop) getRoomFromRelay(outOfBandFingerPrint string) error {
 	_ = resp.Body.Close()
 
 	// The relay sends both peers the same bridge suggestion.
-	kd.acceptBridgeHint(encResp.Bridge, logger)
+	kd.acceptBridgeHint(encResp.Bridge, encResp.Bridges, logger)
 	kd.noteBusySignal(encResp.Busy, encResp.Notice)
 
 	encryptedBlob, err := base64.RawURLEncoding.DecodeString(encResp.Blob)
@@ -284,6 +292,14 @@ func (kd *KeibiDrop) getRoomFromRelay(outOfBandFingerPrint string) error {
 
 	s.PeerPubKeys = peerKeys
 
+	// What the creator says about itself, known before any leg is dialed so a
+	// prompt can name it. A registration without a version (0.5.0, 0.5.1) says
+	// nothing new and leaves what an earlier handshake learned in place.
+	if peerReg.Version > 0 {
+		s.SetPeerInfo(peerReg.Version, peerReg.Caps, peerReg.Name, peerReg.Kind)
+		logger.Info("Peer registration carries its protocol and name", "version", peerReg.Version, "caps", peerReg.Caps, "kind", session.CleanPeerKind(peerReg.Kind))
+	}
+
 	// Identity confirmed: emit it. The reactor (the FUSE cache scoper, wired in
 	// setupFilesystem) is decoupled from this verifier.
 	if kd.OnPeerVerified != nil {
@@ -326,6 +342,19 @@ func (kd *KeibiDrop) getRoomFromRelay(outOfBandFingerPrint string) error {
 	logger.Info("Success")
 
 	return nil
+}
+
+// PeerProtocol reports what the peer declared in its registration or handshake:
+// protocol version (1 for 0.5.0 and 0.5.1), caps, name and kind. All are zero
+// before either was read.
+func (kd *KeibiDrop) PeerProtocol() (version int, caps []string, name, kind string) {
+	kd.mu.Lock()
+	s := kd.session
+	kd.mu.Unlock()
+	if s == nil {
+		return 0, nil, "", ""
+	}
+	return s.PeerInfo()
 }
 
 // dialablePeerIPv6 reports whether ipStr is a peer IPv6 address this host can
@@ -407,12 +436,13 @@ func isDebouncedNotify(t bindings.NotifyType) bool {
 	return t == bindings.NotifyType_ADD_FILE || t == bindings.NotifyType_EDIT_FILE
 }
 
-// skipPeerSync reports whether a local change is macOS metadata that is never sent to the peer: .DS_Store,
-// AppleDouble "._" files, and the .fseventsd folder with the files fseventsd writes inside it.
+// skipPeerSync reports whether a local change is never sent: macOS metadata
+// (.DS_Store, AppleDouble "._" files, .fseventsd) and host-local files
+// (service.IsHostLocal).
 func skipPeerSync(path string) bool {
 	base := filepath.Base(path)
 	return base == ".DS_Store" || base == ".fseventsd" || strings.HasPrefix(base, "._") ||
-		strings.Contains("/"+path, "/.fseventsd/")
+		strings.Contains("/"+path, "/.fseventsd/") || service.IsHostLocal(path)
 }
 
 // countImmediateNotifies returns how many entries in a flush batch are the immediate
@@ -455,7 +485,9 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 		fs = filesystem.NewFS(logger)
 		fs.OnRootReady = kd.BackfillRemoteFilesIntoFS // Announces that beat the mount sit in the tracker.
 		fs.OnSlowFetch = kd.noteSlowFetch
+		fs.LinkRTT = kd.linkRTT
 		fs.OnLowDisk = kd.noteLowDisk
+		fs.OnCaseClash = kd.noteCaseClash
 		kd.FS = fs
 	}
 
@@ -505,10 +537,17 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 		type pendingNotify struct {
 			req      *bindings.NotifyRequest
 			deadline time.Time // send after this time
+			// fresh: the entry began with an event of a file the friend
+			// cannot know (types.FileEvent.Fresh), and nothing of the path
+			// has left since.
+			fresh bool
 		}
 		pending := make(map[string]*pendingNotify)          // path → latest ADD_FILE
 		immediate := make([]*bindings.NotifyRequest, 0, 64) // RENAME/REMOVE/ADD_DIR
-		ticker := time.NewTicker(100 * time.Millisecond)    // check deadlines
+		// unsentDirs: the fresh ADD_DIRs still in immediate (a folder made here
+		// from nothing), so that its removal before the flush drops both.
+		unsentDirs := make(map[string]*bindings.NotifyRequest)
+		ticker := time.NewTicker(100 * time.Millisecond) // check deadlines
 		defer ticker.Stop()
 
 		flush := func(batch []*bindings.NotifyRequest) {
@@ -568,6 +607,9 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 					cancel2()
 				}
 			}
+			// What went out is what the friend heard; a friend that restarts
+			// during the session hears it again (friend_restart.go).
+			kd.noteSentLocalChanges(batch)
 		}
 
 		for {
@@ -609,6 +651,10 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 					return
 				}
 
+				// The worker-local marks: what the friend can know of the path.
+				fresh, unsent := req.Type&markFresh != 0, req.Type&markUnsent != 0
+				req.Type &^= markFresh | markUnsent
+
 				if skipPeerSync(req.Path) {
 					continue
 				}
@@ -627,10 +673,16 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 					continue
 				case bindings.NotifyType_ADD_FILE, bindings.NotifyType_EDIT_FILE:
 					// Per-path debounce: update pending and reset deadline.
-					// Only send when the path is stable for 200ms.
+					// Only send when the path is stable for 200ms. An entry
+					// keeps the freshness its first event gave it: nothing of
+					// the path leaves before its flush.
+					if p := pending[req.Path]; p != nil {
+						fresh = p.fresh
+					}
 					pending[req.Path] = &pendingNotify{
 						req:      req,
 						deadline: time.Now().Add(200 * time.Millisecond),
+						fresh:    fresh,
 					}
 				case bindings.NotifyType_RENAME_FILE, bindings.NotifyType_RENAME_DIR:
 					// RENAME: send at the next tick. Re-target any pending ADD_FILE for the old
@@ -638,10 +690,38 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 					if old, exists := pending[req.OldPath]; exists {
 						delete(pending, req.OldPath)
 						retargetPendingAdd(old.req, req)
+						old.fresh = false // the new name can be one the friend knows
 						pending[req.Path] = old
 					}
+					delete(unsentDirs, req.OldPath) // the rename needs its source folder
 					immediate = append(immediate, req)
 				default:
+					// A file the friend never heard of, created (and maybe
+					// changed) and deleted inside the window: nothing goes out,
+					// the delete included.
+					if req.Type == bindings.NotifyType_REMOVE_FILE && fresh {
+						if p := pending[req.Path]; (p != nil && p.fresh) || (p == nil && unsent) {
+							delete(pending, req.Path)
+							kd.pendingNotifies.Add(-1) // counted on accept above
+							logger.Debug("Unsent file deleted: nothing sent", "path", req.Path)
+							continue
+						}
+					}
+					// The same for a folder made here and removed before its
+					// ADD_DIR left.
+					if req.Type == bindings.NotifyType_REMOVE_DIR {
+						if add := unsentDirs[req.Path]; add != nil && fresh {
+							immediate = dropRequest(immediate, add)
+							delete(unsentDirs, req.Path)
+							kd.pendingNotifies.Add(-2) // the ADD_DIR and this, counted on accept
+							logger.Debug("Unsent folder removed: nothing sent", "path", req.Path)
+							continue
+						}
+						delete(unsentDirs, req.Path)
+					}
+					if req.Type == bindings.NotifyType_ADD_DIR && fresh {
+						unsentDirs[req.Path] = req
+					}
 					// REMOVE, ADD_DIR, REMOVE_DIR, DISCONNECT: send immediately. On
 					// create-then-delete in the debounce window, drop the pending ADD.
 					if req.Type == bindings.NotifyType_REMOVE_FILE || req.Type == bindings.NotifyType_REMOVE_DIR {
@@ -654,6 +734,7 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 				if len(immediate) >= 32 {
 					flush(immediate)
 					immediate = immediate[:0]
+					clear(unsentDirs)
 				}
 
 			case <-ticker.C:
@@ -684,6 +765,7 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 				if len(immediate) > 0 {
 					ready = append(ready, immediate...)
 					immediate = immediate[:0]
+					clear(unsentDirs)
 				}
 				flush(ready)
 			}
@@ -710,6 +792,12 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 		}
 		if event.Action == types.CancelPendingNotify {
 			req.Type = cancelPendingSentinel
+		}
+		if event.Fresh {
+			req.Type |= markFresh
+		}
+		if event.Unannounced {
+			req.Type |= markUnsent
 		}
 
 		// Attr may be nil for removal events.
@@ -758,6 +846,20 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 // quicReadsOff keeps on-demand reads on TCP with a direct QUIC lane up (see openStreamProvider).
 var quicReadsOff = os.Getenv("KEIBIDROP_QUIC_READS") == "0"
 
+// quicReadsMinRTT is the round trip from which a cache miss rides the QUIC
+// lane. Nearer, quic-go's cost per packet on macOS and Windows dominates;
+// farther, a miss on TCP waits behind read-ahead bytes.
+const quicReadsMinRTT = 15 * time.Millisecond
+
+// missesOnQUIC reports whether cache misses ride the QUIC lane: a direct lane
+// is up and not switched off, and the link is far or its round trip unknown.
+func missesOnQUIC(laneUp, relayed, off bool, rtt time.Duration) bool {
+	if !laneUp || relayed || off {
+		return false
+	}
+	return rtt == 0 || rtt >= quicReadsMinRTT
+}
+
 // openStreamProvider is the FUSE OpenStreamProvider callback. It snapshots the session under
 // kd.mu and returns nil if the session (or its gRPC client) is gone, so a goroutine waking from
 // PrefetchSem during teardown can't deref a nil session. Callers handle the nil return.
@@ -781,7 +883,7 @@ func (kd *KeibiDrop) openStreamProvider() types.FileStreamProvider {
 	// (2026-09-06). KEIBIDROP_QUIC_READS=0 keeps every read on TCP with the lane up,
 	// for A/B: on an uncongested direct leg from an Intel Mac the lane moved bulk
 	// bytes slower than TCP (BUGS 28), which is why the window no longer rides it.
-	if qcc != nil && !relayed && !quicReadsOff {
+	if missesOnQUIC(qcc != nil, relayed, quicReadsOff, kd.linkRTT()) {
 		return NewImplStreamProviderDual(s.GRPCClient, bindings.NewKeibiServiceClient(qcc)).WithFetchHook(kd.noteFetch)
 	}
 	return NewImplStreamProvider(s.GRPCClient).WithFetchHook(kd.noteFetch)
@@ -820,15 +922,17 @@ func (kd *KeibiDrop) connectGRPCClientWithRetry(timeout time.Duration) error {
 				logger.Debug("grpc dial attempt failed, retrying", "err", err)
 			} else {
 				newClient := bindings.NewKeibiServiceClient(conn)
-				s.GRPCClient = newClient
 				// Publish the client stack under kd.mu, gated on tearingDown: a reconnect
-				// finishing after teardown must not resurrect it.
+				// finishing after teardown must not resurrect it. The session's
+				// copy too: rpcSession reads it under kd.mu from the watcher
+				// goroutines.
 				kd.mu.Lock()
 				if kd.tearingDown.Load() {
 					kd.mu.Unlock()
 					_ = conn.Close()
 					return fmt.Errorf("connect grpc client: shutting down")
 				}
+				s.GRPCClient = newClient
 				kd.grpcClientConn = conn
 				kd.KDClient = newClient
 				kd.mu.Unlock()
@@ -845,11 +949,29 @@ func (kd *KeibiDrop) connectGRPCClientWithRetry(timeout time.Duration) error {
 // context cancellation. The DISCONNECT handler returns a response on the same gRPC server we
 // then tear down; without this wait the teardown races the response write and crashes the
 // server or leaks the Serve()/ClientConn goroutines. Declared as var so tests can shrink it.
-var grpcDisconnectGraceDelay = 250 * time.Millisecond
+var grpcDisconnectGraceDelay = seam.New(250 * time.Millisecond)
+
+// dropRequest removes r (by identity) from list and keeps the order.
+func dropRequest(list []*bindings.NotifyRequest, r *bindings.NotifyRequest) []*bindings.NotifyRequest {
+	for i, x := range list {
+		if x == r {
+			return append(list[:i], list[i+1:]...)
+		}
+	}
+	return list
+}
 
 // cancelPendingSentinel marks a worker-local request (drop the queued
 // ADD/EDIT for the path). Outside every proto value; never serialized.
 const cancelPendingSentinel bindings.NotifyType = 999
+
+// markFresh and markUnsent carry types.FileEvent.Fresh and Unannounced on a
+// queued request's Type, from OnLocalChange to the notify worker. Outside every
+// proto value; the worker strips them before it stores or sends the request.
+const (
+	markFresh  bindings.NotifyType = 1 << 16
+	markUnsent bindings.NotifyType = 1 << 17
+)
 
 // handleNotifyDisconnect runs the post-DISCONNECT teardown: clear the FUSE view (keeping the
 // mount alive for reconnect), then sleep the grace window so the in-flight DISCONNECT response
@@ -864,7 +986,7 @@ func (kd *KeibiDrop) handleNotifyDisconnect() {
 		// re-fetch; a different peer drops them at its next handshake. Full Unmount is on app exit.
 		kd.FS.CancelInFlight()
 	}
-	time.Sleep(grpcDisconnectGraceDelay)
+	time.Sleep(grpcDisconnectGraceDelay.Load())
 	kd.cancelContext()
 }
 
@@ -873,7 +995,7 @@ func (kd *KeibiDrop) handleNotifyDisconnect() {
 // that reaps silent conns after 120 s. A ping goes out only after Time with
 // nothing read, so a transfer never pings. Timeout stays above the browser's
 // 20 s, so a stalled link is not cut here first. A var: tests shrink Time.
-var kdServerKeepalive = keepalive.ServerParameters{Time: 45 * time.Second, Timeout: 60 * time.Second}
+var kdServerKeepalive = seam.New(keepalive.ServerParameters{Time: 45 * time.Second, Timeout: 60 * time.Second})
 
 // kdServerKeepalivePolicy accepts a client that pings every 30 s or slower with
 // no stream open, so a browser that adds client pings is not sent GOAWAY.
@@ -889,7 +1011,7 @@ func kdServerOptions() []grpc.ServerOption {
 		grpc.InitialConnWindowSize(config.GRPCWindowSize),
 		grpc.WriteBufferSize(config.GRPCIOBufferSize),
 		grpc.ReadBufferSize(config.GRPCIOBufferSize),
-		grpc.KeepaliveParams(kdServerKeepalive),
+		grpc.KeepaliveParams(kdServerKeepalive.Load()),
 		grpc.KeepaliveEnforcementPolicy(kdServerKeepalivePolicy),
 	}
 }
@@ -925,6 +1047,8 @@ func (kd *KeibiDrop) startGRPCServer() error {
 
 	ln := NewSingleConnListener(inboundConn)
 
+	// The shared-file watcher reads this connection's tracker.
+	kd.shareTracker.Store(kd.SyncTracker)
 	svc := &service.KeibidropServiceImpl{
 		Session:       s,
 		Logger:        kd.logger.With("component", "keibidrop-server"),
@@ -932,6 +1056,13 @@ func (kd *KeibiDrop) startGRPCServer() error {
 		OnEvent:       kd.OnEvent,
 		OnDisconnect:  kd.handleNotifyDisconnect,
 		ShareReadOnly: kd.ShareReadOnly,
+		// A friend's transfer offer (0.6.0): the engine applies the trust
+		// policy.
+		OnTransferOffer: kd.onTransferOffer,
+		// The friend opened a no-FUSE shared file: check it for edits.
+		OnSharedFileRead: kd.KickShareCheck,
+		// What the handlers may pack for the peer.
+		PeerCodec: kd.CodecPolicy,
 	}
 	// Re-wire the FUSE tree here: a reconnect rebuilds KDSvc but the post-mount wiring in
 	// Run() is not re-run, so without this a reconnected FUSE peer would never show

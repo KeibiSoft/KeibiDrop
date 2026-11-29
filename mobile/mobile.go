@@ -13,6 +13,8 @@ package mobile
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -24,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/codec"
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 	"github.com/KeibiSoft/KeibiDrop/pkg/discovery"
 	"github.com/KeibiSoft/KeibiDrop/pkg/identity"
@@ -55,6 +58,10 @@ type API struct {
 	contactSnap contactSnapshot
 
 	disc *discovery.Service
+
+	// 0.6.0: the invite wait and the LAN listen in progress.
+	invites      *common.InviteWaiter
+	listenCancel context.CancelFunc
 
 	mu sync.Mutex
 }
@@ -105,10 +112,25 @@ func (api *API) Initialize(logFilePath string, relayURL string, inboundPort int,
 	// Carrier-grade NAT blocks most direct P2P on mobile.
 	// The bridge relay is the primary path, so set a default.
 	kd.BridgeAddr = "bridge.keibisoft.com:26600"
+	// 0.6.0: a phone, and sends land in the save folder unless SetInbox says
+	// otherwise.
+	kd.DeviceKind = session.KindPhone
+	if savePath != "" {
+		kd.Inbox = savePath
+	}
 
 	api.mu.Lock()
 	api.ctxCancel = cancel
 	api.kd = kd
+	api.invites = common.NewInviteWaiter(kdctx, kd, func(ans *common.InviteAnswer) {
+		auto := "0"
+		if ans.Auto {
+			auto = "1"
+		}
+		api.emit("invite_answered:" + ans.Fingerprint + ":" + ans.Name + ":" + auto)
+	}, func(err error) {
+		api.emit("connect_status:" + err.Error())
+	})
 	api.logger = logger
 	api.running = false
 	api.savePath = savePath
@@ -204,7 +226,18 @@ func (api *API) Fingerprint() (string, error) {
 }
 
 // RegisterPeer registers the peer's fingerprint code.
+// RegisterPeer sets the expected peer fingerprint. An invite link is not a
+// code (open it with InviteJoin), and your own code is not a peer.
 func (api *API) RegisterPeer(fingerprint string) error {
+	if api.kd != nil {
+		switch common.ParsePeerInput(fingerprint).Kind {
+		case common.PeerInputLink, common.PeerInputTyped:
+			return fmt.Errorf("this is an invite, not a code: open it with InviteJoin")
+		}
+		if api.kd.IsOwnCode(fingerprint) {
+			return common.ErrOwnCode
+		}
+	}
 	if api.kd == nil {
 		return fmt.Errorf("not initialized")
 	}
@@ -416,12 +449,11 @@ func (api *API) SaveFile(remoteName string) (string, error) {
 	}
 	api.kd.SyncTracker.RemoteFilesMu.RUnlock()
 
+	// A file at the announced size is saved only when this install finished
+	// downloading it and nothing changed since. The size alone read a killed
+	// pull's pre-allocated file of zeros as saved.
 	if info, statErr := os.Stat(localPath); statErr == nil {
-		bitmapExists := false
-		if _, bmErr := os.Stat(localPath + ".kdbitmap"); bmErr == nil {
-			bitmapExists = true
-		}
-		if expectedSize > 0 && uint64(info.Size()) == expectedSize && !bitmapExists {
+		if expectedSize > 0 && uint64(info.Size()) == expectedSize && api.kd.CompletedDownload(localPath) {
 			return localPath, nil
 		}
 	}
@@ -718,14 +750,15 @@ func (api *API) HasResumableDownload(remoteName string) bool {
 	return err == nil
 }
 
-// GetLocalAddress returns the link-local IPv6 address for local mode connections.
-// Format: "fe80::1234:5678%en0:26431"
+// GetLocalAddress returns the address a friend types for a local mode
+// connection: the private IPv4 with the port ("192.168.1.20:26431"), else the
+// link-local IPv6 with its zone.
 func (api *API) GetLocalAddress() string {
 	port := 26431 // default inbound port
 	if api.kd != nil {
 		port = api.kd.InboundPort()
 	}
-	addr, err := common.GetLinkLocalAddress(port)
+	addr, err := common.ShareableLANAddress(port)
 	if err != nil {
 		return ""
 	}
@@ -754,6 +787,16 @@ func (api *API) GetConnectionMode() string {
 		return ""
 	}
 	return api.kd.ConnectionMode
+}
+
+// RTCLane reports whether the session runs on the WebRTC lane. Phone builds
+// carry no lane, so it is false there; it exists so every surface reads the
+// same engine fact.
+func (api *API) RTCLane() bool {
+	if api.kd == nil {
+		return false
+	}
+	return api.kd.RTCLane()
 }
 
 // SetStrictMode toggles strict mode, which blocks the data relay fallback.
@@ -886,9 +929,17 @@ func (api *API) EnablePersistentIdentity(configDir string, masterKeyHex string) 
 	api.mu.Lock()
 	api.configDir = configDir
 	api.mu.Unlock()
-	return api.kd.EnablePersistentIdentity(configDir, common.EnableOpts{
+	if err := api.kd.EnablePersistentIdentity(configDir, common.EnableOpts{
 		ExternalMaster: keyBytes,
-	})
+	}); err != nil {
+		return err
+	}
+	if len(api.kd.OpenInvites()) > 0 {
+		// An earlier run left invites waiting (a link lives seven days):
+		// keep waiting for their answers, as if this run had made them.
+		api.startInviteAwait()
+	}
+	return nil
 }
 
 // ToggleIncognito switches between persistent and ephemeral identity.
@@ -1099,4 +1150,460 @@ func FileTypeFromName(name string) string {
 	default:
 		return "other"
 	}
+}
+
+// ========== 0.6.0: NAMES, INVITES, TRUST, SEND, NEARBY ==========
+// gomobile-safe forms of the engine calls: strings, ints, bools and errors,
+// with lists as JSON strings. PollEvent carries the desktop's events.
+
+// SetName stores the display name friends see next to the safety words.
+func (api *API) SetName(name string) error {
+	if api.kd == nil {
+		return fmt.Errorf("not initialized")
+	}
+	if err := api.kd.SetName(name); err != nil {
+		return err
+	}
+	api.mu.Lock()
+	if api.disc != nil {
+		api.disc.SetIdentity(api.kd.Name(), api.kd.Kind())
+	}
+	api.mu.Unlock()
+	return nil
+}
+
+// GetName returns the display name, "" incognito or before one was set.
+func (api *API) GetName() string {
+	if api.kd == nil {
+		return ""
+	}
+	return api.kd.Name()
+}
+
+// GetKind returns what this device says it is ("phone").
+func (api *API) GetKind() string {
+	if api.kd == nil {
+		return ""
+	}
+	return api.kd.Kind()
+}
+
+// SafetyWords returns the four words of a code, space separated, or "".
+func SafetyWords(code string) string {
+	return common.SafetyWordsString(code)
+}
+
+// SetUsage stores the wizard's answer: mine, friends or work.
+func (api *API) SetUsage(usage string) error {
+	if api.kd == nil {
+		return fmt.Errorf("not initialized")
+	}
+	return api.kd.SetUsage(usage)
+}
+
+// SetCompression turns stream compression on or off for this process; a phone
+// stays off by default. On packs for friends that decode and advertises the
+// codecs; off sends raw and still decodes.
+func (api *API) SetCompression(on bool) {
+	codec.SetEnabled(on)
+}
+
+// SetInbox sets the folder sends land in. Empty puts the save folder back.
+func (api *API) SetInbox(path string) error {
+	if api.kd == nil {
+		return fmt.Errorf("not initialized")
+	}
+	if path == "" {
+		path = api.savePath
+	}
+	if err := os.MkdirAll(path, 0750); err != nil {
+		return err
+	}
+	api.kd.Inbox = path
+	return nil
+}
+
+// GetInbox returns the folder sends land in.
+func (api *API) GetInbox() string {
+	if api.kd == nil {
+		return ""
+	}
+	return api.kd.Inbox
+}
+
+// InviteCreate makes an invite (form "link" or "code"; trust "mine", "friend"
+// or "" for the default) and returns it as JSON. The answer arrives as
+// invite_answered, then connect_request or connect_status.
+func (api *API) InviteCreate(form, trust string) (string, error) {
+	if api.kd == nil {
+		return "", fmt.Errorf("not initialized")
+	}
+	inv, err := api.kd.InviteCreate(form, trust)
+	if err != nil {
+		return "", err
+	}
+	api.startInviteAwait()
+	return toJSON(inv)
+}
+
+// startInviteAwait keeps one InviteAwait running while invites are open.
+func (api *API) startInviteAwait() {
+	api.mu.Lock()
+	w := api.invites
+	api.mu.Unlock()
+	if w != nil {
+		w.Start()
+	}
+}
+
+// emit pushes an event the way the engine's OnEvent does.
+func (api *API) emit(event string) {
+	if api.kd != nil && api.kd.OnEvent != nil {
+		api.kd.OnEvent(event)
+	}
+}
+
+// InviteCancel forgets the invite with that id, or every open one when id is
+// empty.
+func (api *API) InviteCancel(id string) {
+	if api.kd == nil {
+		return
+	}
+	for _, open := range api.kd.OpenInvites() {
+		if id == "" || id == open {
+			api.kd.InviteCancel(open)
+		}
+	}
+	api.mu.Lock()
+	w := api.invites
+	api.mu.Unlock()
+	if w != nil {
+		w.StopIfIdle()
+	}
+}
+
+// OpenInvitesJSON returns the open invites this app created, the first to
+// expire in front. EnablePersistentIdentity resumes their wait after a restart.
+func (api *API) OpenInvitesJSON() (string, error) {
+	if api.kd == nil {
+		return "[]", nil
+	}
+	return toJSON(api.kd.OpenInviteList())
+}
+
+// InviteJoin opens a link, a scanned QR, a typed code or a full code and
+// returns the card as JSON. Connect is AcceptInviteAsync(fingerprint,
+// ownDevice).
+func (api *API) InviteJoin(secret string) (string, error) {
+	if api.kd == nil {
+		return "", fmt.Errorf("not initialized")
+	}
+	offer, err := api.kd.InviteJoin(secret)
+	if err != nil {
+		return "", err
+	}
+	return toJSON(offer)
+}
+
+// RequestsJSON lists the requests waiting for an answer ([]common.Request).
+func (api *API) RequestsJSON() string {
+	if api.kd == nil {
+		return "[]"
+	}
+	s, _ := toJSON(api.kd.Requests())
+	return s
+}
+
+// AcceptRequestAsync answers yes to the request from fp (the oldest when
+// empty) and connects in the background; poll GetOpStatus.
+func (api *API) AcceptRequestAsync(fp string) error {
+	if api.kd == nil {
+		return fmt.Errorf("not initialized")
+	}
+	if api.op == nil {
+		api.op = newOpState()
+	}
+	if status, _ := api.op.get(); status == OpStatusRunning {
+		return fmt.Errorf("operation already in progress")
+	}
+	api.op.set(OpStatusRunning, "accepting")
+	go func() {
+		if err := api.kd.AcceptRequest(fp); err != nil {
+			api.op.set(OpStatusFailed, err.Error())
+			return
+		}
+		api.op.set(OpStatusSucceeded, "connected")
+	}()
+	return nil
+}
+
+// AcceptInviteAsync is AcceptRequestAsync for an invite this device opened,
+// with the person's answer to "this is my own device"; poll GetOpStatus.
+func (api *API) AcceptInviteAsync(fp string, ownDevice bool) error {
+	if api.kd == nil {
+		return fmt.Errorf("not initialized")
+	}
+	if api.op == nil {
+		api.op = newOpState()
+	}
+	if status, _ := api.op.get(); status == OpStatusRunning {
+		return fmt.Errorf("operation already in progress")
+	}
+	api.op.set(OpStatusRunning, "accepting")
+	go func() {
+		if err := api.kd.AcceptInvite(fp, ownDevice); err != nil {
+			api.op.set(OpStatusFailed, err.Error())
+			return
+		}
+		api.op.set(OpStatusSucceeded, "connected")
+	}()
+	return nil
+}
+
+// DeclineRequest answers no to the request from fp (the oldest when empty).
+func (api *API) DeclineRequest(fp string) error {
+	if api.kd == nil {
+		return fmt.Errorf("not initialized")
+	}
+	return api.kd.DeclineRequest(fp)
+}
+
+// SetContactTrust sets "mine" or "friend" on a saved contact.
+func (api *API) SetContactTrust(fp, level string) error {
+	if api.kd == nil {
+		return fmt.Errorf("not initialized")
+	}
+	return api.kd.SetContactTrust(fp, level)
+}
+
+// SetContactAlwaysAccept sets whether a friend's connects and sends skip the
+// prompt.
+func (api *API) SetContactAlwaysAccept(fp string, on bool) error {
+	if api.kd == nil {
+		return fmt.Errorf("not initialized")
+	}
+	return api.kd.SetContactAlwaysAccept(fp, on)
+}
+
+// SetContactBlocked blocks or unblocks a contact.
+func (api *API) SetContactBlocked(fp string, on bool) error {
+	if api.kd == nil {
+		return fmt.Errorf("not initialized")
+	}
+	return api.kd.SetContactBlocked(fp, on)
+}
+
+// ContactInfoJSON returns the contact at index i of the last RefreshContacts
+// snapshot with its 0.6.0 fields, or "" past the end.
+func (api *API) ContactInfoJSON(i int) string {
+	api.mu.Lock()
+	fp := ""
+	if i >= 0 && i < len(api.contactSnap.fingerprints) {
+		fp = api.contactSnap.fingerprints[i]
+	}
+	online := i >= 0 && i < len(api.contactSnap.online) && api.contactSnap.online[i]
+	api.mu.Unlock()
+	if fp == "" || api.kd == nil || api.kd.AddressBook == nil {
+		return ""
+	}
+	c := api.kd.AddressBook.Lookup(fp)
+	if c == nil {
+		return ""
+	}
+	s, _ := toJSON(map[string]any{
+		"name": c.Label(), "fingerprint": c.Fingerprint, "trust": c.Trust, "kind": c.Kind, "their_name": c.TheirName,
+		"always_accept": c.AlwaysAccept, "blocked": c.Blocked(), "safety_words": common.SafetyWordsString(c.Fingerprint),
+		"online": online,
+	})
+	return s
+}
+
+// SendAsync sends files (pathsJSON: a JSON array of paths) to a saved contact
+// as one offer, in the background; poll GetOpStatus.
+func (api *API) SendAsync(contact, pathsJSON, note string) error {
+	if api.kd == nil {
+		return fmt.Errorf("not initialized")
+	}
+	var paths []string
+	if err := json.Unmarshal([]byte(pathsJSON), &paths); err != nil || len(paths) == 0 {
+		return fmt.Errorf("paths must be a JSON array of file paths")
+	}
+	if api.op == nil {
+		api.op = newOpState()
+	}
+	if status, _ := api.op.get(); status == OpStatusRunning {
+		return fmt.Errorf("operation already in progress")
+	}
+	api.op.set(OpStatusRunning, "sending")
+	go func() {
+		if err := api.kd.Send(contact, paths, note); err != nil {
+			api.op.set(OpStatusFailed, err.Error())
+			api.emit("send_failed:" + err.Error())
+			return
+		}
+		api.op.set(OpStatusSucceeded, "offered")
+		api.emit(fmt.Sprintf("send_offered:%d", len(paths)))
+	}()
+	return nil
+}
+
+// OfferJSON returns the offer waiting or in progress (common.TransferOffer), or
+// "".
+func (api *API) OfferJSON() string {
+	if api.kd == nil {
+		return ""
+	}
+	offer := api.kd.Offer()
+	if offer == nil {
+		return ""
+	}
+	s, _ := toJSON(offer)
+	return s
+}
+
+// AcceptOffer pulls the offer into the inbox in the background.
+func (api *API) AcceptOffer() error {
+	if api.kd == nil {
+		return fmt.Errorf("not initialized")
+	}
+	return api.kd.AcceptOffer()
+}
+
+// DeclineOffer drops the offer.
+func (api *API) DeclineOffer() error {
+	if api.kd == nil {
+		return fmt.Errorf("not initialized")
+	}
+	return api.kd.DeclineOffer()
+}
+
+// AcceptOfferID is AcceptOffer for the offer id only, for a button that shows
+// one offer: an id that no longer waits returns common.ErrOfferGone.
+func (api *API) AcceptOfferID(id string) error {
+	if api.kd == nil {
+		return fmt.Errorf("not initialized")
+	}
+	return api.kd.AcceptOfferID(id)
+}
+
+// DeclineOfferID is DeclineOffer for the offer id only.
+func (api *API) DeclineOfferID(id string) error {
+	if api.kd == nil {
+		return fmt.Errorf("not initialized")
+	}
+	return api.kd.DeclineOfferID(id)
+}
+
+// StartNearby starts discovery for the nearby list without switching the
+// engine to local mode (StartDiscovery does both). Our name rides the beacon.
+func (api *API) StartNearby() {
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if api.disc != nil {
+		return
+	}
+	port := 26431
+	if api.kd != nil {
+		port = api.kd.InboundPort()
+	}
+	logger := api.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	api.disc = discovery.New(port, logger)
+	if api.kd != nil {
+		api.disc.SetIdentity(api.kd.Name(), api.kd.Kind())
+	}
+	_ = api.disc.Start()
+}
+
+// NearbyJSON lists the devices discovery sees: name, addr, display_name, kind,
+// label.
+func (api *API) NearbyJSON() string {
+	api.mu.Lock()
+	d := api.disc
+	api.mu.Unlock()
+	out := []map[string]string{}
+	if d != nil {
+		for _, p := range d.Peers() {
+			out = append(out, map[string]string{"name": p.Name, "addr": p.Addr, "display_name": p.DisplayName, "kind": p.Kind, "label": p.Label()})
+		}
+	}
+	s, _ := toJSON(out)
+	return s
+}
+
+// SetPeerHint tells the engine the nearby name and kind of the device it is
+// about to connect to, so a connect_request names it.
+func (api *API) SetPeerHint(name, kind string) {
+	if api.kd != nil {
+		api.kd.SetPeerHint(name, kind)
+	}
+}
+
+// ListenLANAsync waits in the background for a nearby device to tap this one.
+func (api *API) ListenLANAsync() error {
+	if api.kd == nil {
+		return fmt.Errorf("not initialized")
+	}
+	api.mu.Lock()
+	if api.listenCancel != nil {
+		api.mu.Unlock()
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	api.listenCancel = cancel
+	api.mu.Unlock()
+	go func() {
+		err := api.kd.ListenLAN(ctx)
+		api.mu.Lock()
+		api.listenCancel = nil
+		api.mu.Unlock()
+		if err != nil && ctx.Err() == nil && !errors.Is(err, common.ErrConnectCancelled) && !errors.Is(err, common.ErrConnectInProgress) {
+			api.emit("connect_status:" + err.Error())
+		}
+	}()
+	return nil
+}
+
+// StopListenLAN ends ListenLANAsync.
+func (api *API) StopListenLAN() {
+	api.mu.Lock()
+	cancel := api.listenCancel
+	api.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// PeerInfoJSON returns what the connected (or registered) peer said about
+// itself: fingerprint, name, kind, version, caps, safety_words, is_contact.
+func (api *API) PeerInfoJSON() string {
+	if api.kd == nil {
+		return ""
+	}
+	fp, _ := api.kd.GetPeerFingerprint()
+	ver, caps, name, kind := api.kd.PeerProtocol()
+	isContact := false
+	if api.kd.AddressBook != nil && fp != "" && fp != "TOFU" {
+		if c := api.kd.AddressBook.Lookup(fp); c != nil {
+			isContact = true
+			if name == "" {
+				name = c.Label()
+			}
+		}
+	}
+	s, _ := toJSON(map[string]any{
+		"fingerprint": fp, "name": name, "kind": kind, "version": ver, "caps": caps,
+		"safety_words": common.SafetyWordsString(fp), "is_contact": isContact, "persistent": api.kd.IsPeerPersistent(),
+	})
+	return s
+}
+
+func toJSON(v any) (string, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }

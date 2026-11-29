@@ -42,6 +42,28 @@ on it, `web_link` opens the browser peer, `app_link` opens an installed app.
 ./kd register "https://keibidrop.com/join.html#<their-code>"
 ```
 
+### Invite a friend with one link (0.6.0)
+
+From 0.6.0 one side makes the invite and the other side opens it; nobody
+pastes a second code. A link works for seven days and takes one answer, also
+after the daemon was stopped and started again. A typed code (`K7F3-Q9ZD`)
+works for ten minutes and is single use.
+
+```bash
+./kd set-name "Alice's MacBook"               # once; friends see it next to your safety words
+./kd invite --link --friend | jq -r .data.invite_link   # send the link in any chat
+./kd invite-wait                               # waits for the answer (--timeout)
+./kd accept                                    # a friend's answer raises a request; a device of yours (--mine) connects by itself
+```
+
+The other side:
+
+```bash
+./kd join "https://keibidrop.com/join.html#i=<22 characters>"   # or the typed code
+```
+
+`kd register` refuses an invite link ("use kd join") and your own code.
+
 ### Reconnect with a saved contact
 
 ```bash
@@ -67,6 +89,10 @@ on it, `web_link` opens the browser peer, `app_link` opens an installed app.
 ./kd progress report.pdf             # check download progress (0-100)
 ./kd cancel-download report.pdf      # pause download (resume later with pull)
 ```
+
+A relative path starts from the folder where you run `kd`, not from the folder where the daemon
+started: `kd` sends it to the daemon as an absolute path. Without a path, `kd pull` saves the file
+in the folder where you run it, under its own name.
 
 **FUSE mode:**
 ```bash
@@ -106,7 +132,9 @@ All set before `kd start`:
 | `KD_LOG_FILE` | Log file path | stderr |
 | `KD_INCOGNITO` | Force ephemeral mode, no identity saved | |
 | `KD_PASSPHRASE_PROTECT` | Prompt for passphrase to encrypt identity | |
-| `KD_SOCKET` | Unix socket path | `/tmp/kd.sock` |
+| `KD_SOCKET` | Unix socket path | a folder only you can open: `$XDG_RUNTIME_DIR/keibidrop/kd.sock`, else `$TMPDIR/keibidrop-<uid>/kd.sock` on Linux; `$TMPDIR/kd.sock` on macOS; `%TEMP%\kd.sock` on Windows |
+| `KD_RTC` | `0` turns off the WebRTC lane offered to a friend in a browser (config key `rtc`, default `true`) | on |
+| `KD_STUN` | STUN servers for that lane, comma separated; `off` for none (config key `stun`) | empty: the built-in `stun.keibidrop.com` |
 
 ## Running Two Instances (same machine)
 
@@ -142,7 +170,7 @@ Every command returns a single JSON line:
 
 ```json
 {"ok":true,"data":{"fingerprint":"abc123..."}}
-{"ok":false,"error":"daemon not running (socket: /tmp/kd.sock)","code":"not_connected"}
+{"ok":false,"error":"daemon not running (socket: /run/user/1000/keibidrop/kd.sock)","code":"not_connected"}
 ```
 
 - `ok: true` — command succeeded, result in `data`
@@ -163,7 +191,7 @@ can branch on `$?` without parsing the JSON. Only success exits 0.
 | 3 | `timeout` | A command with a timeout did not finish in time |
 | 4 | `not_found` | The file or target does not exist |
 | 5 | `invalid_argument` | A missing or malformed argument |
-| 6 | `busy` | Already running, or already mounted |
+| 6 | `busy` | Already running, already mounted, or the friend is connected with someone else |
 | 7 | `refused` | Fingerprint mismatch, or the listener is closed |
 | 8 | `unsupported` | Unknown command or unknown show target |
 
@@ -196,11 +224,11 @@ it, so the numbers do not change.
 | `kd disconnect` | Disconnect | `{"ok":true,"data":{"status":"disconnected","new_fingerprint":"..."}}` |
 | `kd peer-info` | Peer details and connection mode | `{"ok":true,"data":{"peer_fingerprint":"...","connection_mode":"lan"}}` |
 | **File Operations** | | |
-| `kd add <path>` | Share a file | `{"ok":true,"data":{"added":"./file.txt"}}` |
-| `kd add-as <path> <name>` | Share with custom remote name | `{"ok":true,"data":{"added":"./f.txt","remote_name":"report.txt"}}` |
+| `kd add <path>` | Share a file | `{"ok":true,"data":{"added":"/home/you/file.txt"}}` |
+| `kd add-as <path> <name>` | Share with custom remote name | `{"ok":true,"data":{"added":"/home/you/f.txt","remote_name":"report.txt"}}` |
 | `kd unshare <name>` | Stop sharing a file (keeps on disk) | `{"ok":true,"data":{"unshared":"file.txt"}}` |
 | `kd list` | List all files | `{"ok":true,"data":{"files":[{"name":"...","size":123,"source":"remote"}]}}` |
-| `kd pull <name> [path]` | Download remote file | `{"ok":true,"data":{"pulled":"file.txt","to":"./file.txt"}}` |
+| `kd pull <name> [path]` | Download remote file | `{"ok":true,"data":{"pulled":"file.txt","to":"/home/you/file.txt"}}` |
 | `kd cancel-download <name>` | Pause/cancel active download | `{"ok":true,"data":{"cancelled":"file.txt"}}` |
 | `kd progress <name>` | Download progress 0-100 | `{"ok":true,"data":{"name":"file.txt","progress":42}}` |
 | `kd file-size <name>` | Get remote file size in bytes | `{"ok":true,"data":{"name":"file.txt","size":1048576}}` |
@@ -222,6 +250,58 @@ it, so the numbers do not change.
 | `kd config-path` | Show config file path | `{"ok":true,"data":{"path":"~/.config/keibidrop/config.toml"}}` |
 | `kd log-path` | Show log file path | `{"ok":true,"data":{"path":"~/Library/Logs/KeibiDrop/keibidrop.log"}}` |
 | `kd help` | Show help text | (plain text) |
+
+### 0.6.0 verbs (additive; the old ones are unchanged)
+
+| Verb | Does | Answers |
+|---|---|---|
+| `kd set-name <name>` | The name friends see next to your safety words | `{name, kind}` |
+| `kd set-usage <mine|friends|work>` | The first-run answer: what new contacts default to | `{usage, new_contacts}` |
+| `kd invite --link|--code|--qr [--mine]` | A one-sided invite: the other person opens it and nobody pastes a second code; `--mine` is a device of yours, no prompt (links only) | `common.Invite`: `{id, form, secret, code, invite_link, web_link, app_link, qr, trust, expires_at}` |
+| `kd invite-wait` | Wait for the next answer to an open invite (`--timeout`); the other invites stay open | `common.InviteAnswer`: `{fingerprint, name, kind, safety_words, trust, form, auto}` |
+| `kd invites` | The invites still waiting, with their links and codes; they survive a restart of the daemon | `{invites: [common.Invite]}` |
+| `kd join <link-or-code>` | Open an invite and connect; a full code works too | `{status: "connected", peer_ip}` plus `offer` (the card: `common.InviteOffer`) |
+| `kd requests` | Requests waiting for an answer | `{requests: [{fingerprint, name, kind, intent, source, safety_words, files{count,bytes,note}, at}]}` |
+| `kd accept [fp]` / `kd decline [fp]` | Answer one (the oldest without fp) | `{status: accepting|declined, fingerprint}` |
+| `kd set-trust <contact> <mine|friend>` | Devices of yours skip the prompts | `{fingerprint, trust}` |
+| `kd always-accept <contact> on|off` | A friend who never prompts | `{fingerprint, "always-accept": bool}` |
+| `kd block <contact> on|off` | Drop everything from a contact | `{fingerprint, block: bool}` |
+| `kd send <contact> <paths...> [--note <text>]` | Send files as one offer | `{status: "offered", files}`; `transfer_*` events follow on the receiver |
+| `kd offers` | The offer waiting, and what the inbox holds | `{offer: common.TransferOffer {id, from, from_name, count, bytes, note, names, at, accepted, done, saved{}, failed{}}, inbox, received: [...]}` |
+| `kd accept-offer` / `kd decline-offer` | Pull the offer into the inbox, or not | `{status: "pulling", inbox}` / `{status: "declined"}` |
+| `kd listen-lan` | Wait for a nearby device to tap this one (`--timeout`) | `{status: "connected", peer_ip, mode}` |
+| `kd update-check [--force]` | Ask keibidrop.com once a day for the newest version (`--force` asks now); works without the daemon | `{current, latest, newer, channel, download_url, hint, page, checked_at, cached}` |
+
+`kd invite` also takes `--friend` (the trust the invite proposes: a friend prompts
+you once per session, a device of yours never does); no flag keeps the usage
+default from `kd set-usage`.
+
+Keys that grew on the old verbs:
+
+- `kd contacts` rows carry `trust`, `kind`, `their_name`, `always_accept`,
+  `blocked` and `safety_words` beside `name`, `fingerprint`, `online`,
+  `last_seen`.
+- `kd peer-info` carries `peer_version`, `peer_caps`, `peer_name`,
+  `peer_kind`, `safety_words`, `peer_is_contact` and `rtc_lane`; `kd status`
+  carries `rtc_lane` too: `true` while a friend in a browser is connected over
+  WebRTC data channels, with `connection_mode` still `direct`.
+
+Events (`kd poll-event`), all additive:
+
+| Event | When |
+|---|---|
+| `connect_request:<fp>:<name>` | A friend wants to connect, or an invite was answered by a friend; answer with `kd accept` or `kd decline` |
+| `invite_answered` | An invite of yours got its answer |
+| `transfer_offer:<fp>:<count>:<bytes>` | A friend offers files; `kd offers` shows them, `kd accept-offer` pulls them |
+| `transfer_saved:<name>:<path>` | One file of the offer landed in the inbox |
+| `transfer_failed:<name>:<why>` | One file of the offer did not land |
+| `transfer_done:<count>` | The offer is finished |
+
+Two config keys (`config.toml`, also the environment): `rtc = true` offers the
+WebRTC lane to a friend in a browser (`KD_RTC=0` turns it off); `stun` names
+the lane's STUN servers, comma separated, empty for the built-in
+`stun.keibidrop.com`, `off` for none (`KD_STUN`). The daemon's start line
+prints both.
 
 ## LAN / Local Mode
 
@@ -264,7 +344,7 @@ How to stay ahead of it:
 3. **Top up non-interactively.** `kd tokens add <code>` pastes a purchased code. `kd tokens buy` returns a payment URL; the code adds itself while the daemon runs and a `tokens_added` event fires.
 4. **Check what a session used.** `kd status` includes `bridge.session_gb`, `bridge.paid`, and `bridge.busy`.
 
-Codes are bearer instruments: anyone holding a code can spend it, and it cannot be recovered if lost.
+Codes are bearer instruments: anyone holding a code can spend it, and it cannot be recovered if lost. So `kd tokens list`, `kd tokens balance` and the kdmcp `credit` tool show each code masked (`KDT1.…x7Qa`). Only `kd tokens codes` prints the full codes, for a backup your operator asks for. Do not run it in a transcript that other people read.
 
 ## For Agent Developers
 
@@ -275,7 +355,7 @@ When building an agent tool that uses `kd`:
 3. **`kd connect` is the preferred connection method** — auto-determines creator/joiner role via fingerprint tiebreak. Both peers just run `kd connect`.
 4. **`kd create` and `kd join` are blocking** — they wait for the peer. Use them if you need explicit role control.
 5. **LAN mode**: use `kd discover` to find peers on the same network, then `kd register <addr>` and `kd connect`. No relay needed.
-6. **Monitor events**: `kd poll-event` returns health changes, disconnects, and reconnect events. Poll it periodically to react to connection state changes.
+6. **Monitor events**: `kd poll-event` returns health changes, disconnects, reconnect events, and from 0.6.0 `connect_request`, `transfer_offer` and the `transfer_*` events (the events table in the command reference). Poll it periodically to react to connection state changes.
 7. **Track downloads**: `kd progress <name>` returns 0-100. `kd cancel-download <name>` pauses (partial data preserved for resume).
 8. **Benchmark**: `kd bench-pull <name>` measures real transfer throughput and reports MB/s — useful for agents that need to estimate transfer time.
 9. Each daemon instance needs unique ports and a unique `KD_SOCKET`.

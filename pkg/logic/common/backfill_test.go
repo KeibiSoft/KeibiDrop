@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	synctracker "github.com/KeibiSoft/KeibiDrop/pkg/sync-tracker"
 	"github.com/stretchr/testify/require"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 // A laptop restart loses the tree; the box re-announces its files in the first

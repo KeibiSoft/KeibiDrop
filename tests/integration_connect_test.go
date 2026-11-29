@@ -95,8 +95,8 @@ func SetupPeerPairViaConnect(t *testing.T, isFuse bool) *TestPair {
 		Cancel:        cancel,
 		AliceSaveDir:  aliceSave,
 		BobSaveDir:    bobSave,
-		AliceMountDir: aliceMount,
-		BobMountDir:   bobMount,
+		AliceMountDir: shareDir(isFuse, aliceMount),
+		BobMountDir:   shareDir(isFuse, bobMount),
 		runWg:         &runWg,
 	}
 

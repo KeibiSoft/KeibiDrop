@@ -53,8 +53,13 @@ func TestClassifyErrorSentinels(t *testing.T) {
 		{common.ErrSessionNotEstablished, codeNotConnected},
 		{common.ErrNilPointer, codeNotConnected},
 		{common.ErrTimeoutReached, codeTimeout},
+		{fmt.Errorf("send: %w", common.ErrNoAnswer), codeTimeout},
+		{common.ErrRelayNoInvites, codeUnsupported},
 		{common.ErrNotFound, codeNotFound},
+		{common.ErrNoLocalTiebreak, codeNotFound},
 		{common.ErrAlreadyRunning, codeBusy},
+		{common.ErrConnectedElsewhere, codeBusy},
+		{fmt.Errorf("connect: %w", common.ErrFriendBusy), codeBusy},
 		{common.ErrFingerprintMismatch, codeRefused},
 		{common.ErrIdenticalFingerprints, codeRefused},
 		{common.ErrInvalidLength, codeInvalidArgument},
@@ -89,6 +94,10 @@ func TestClassifyMessage(t *testing.T) {
 		"fingerprint mismatch":              codeRefused,
 		"daemon not running":                codeNotConnected,
 		"something entirely new":            codeInternal,
+		// An incomplete pull: internal, exit 1, never "not found".
+		common.ErrIncompleteTransfer.Error(): codeInternal,
+		// cmdConnect reports it by text: the same code as the sentinel.
+		common.ErrNoLocalTiebreak.Error(): codeNotFound,
 	}
 	for msg, want := range cases {
 		if got := classifyMessage(msg); got != want {
@@ -181,6 +190,26 @@ func TestExtractTimeoutFlag(t *testing.T) {
 	}
 }
 
+// kd join --mine is the person's own answer; the rest is the link or the typed
+// code, which may come split in groups.
+func TestMineFlag(t *testing.T) {
+	cases := []struct {
+		in       []string
+		wantOwn  bool
+		wantRest []string
+	}{
+		{[]string{"ABCD", "EFGH"}, false, []string{"ABCD", "EFGH"}},
+		{[]string{"--mine", "https://keibidrop.com/join.html#i=x"}, true, []string{"https://keibidrop.com/join.html#i=x"}},
+		{[]string{"ABCD", "--mine", "EFGH"}, true, []string{"ABCD", "EFGH"}},
+	}
+	for _, tc := range cases {
+		own, rest := mineFlag(tc.in)
+		if own != tc.wantOwn || !reflect.DeepEqual(rest, tc.wantRest) {
+			t.Errorf("mineFlag(%v) = %v %v, want %v %v", tc.in, own, rest, tc.wantOwn, tc.wantRest)
+		}
+	}
+}
+
 func TestTimeoutOrDefault(t *testing.T) {
 	if got := timeoutOrDefault(Request{}, defaultConnectTimeout); got != defaultConnectTimeout {
 		t.Errorf("zero timeout should fall back to the default, got %s", got)
@@ -213,5 +242,27 @@ func TestNewTransferIDIsUnique(t *testing.T) {
 			t.Fatalf("duplicate transfer id %s", id)
 		}
 		seen[id] = true
+	}
+}
+
+// register keeps an explicit name over a discovered one, which can be a
+// friend's name from before its restart; the name decides the connect role.
+// Nothing known means no name.
+func TestPeerNameFor(t *testing.T) {
+	discovered := map[string]string{"192.168.1.89:26451": "Zippy Wolf"}
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"192.168.1.89:26451", "Hasty Lynx"}, "Hasty Lynx"},
+		{[]string{"192.168.1.89:26451"}, "Zippy Wolf"},
+		{[]string{"192.168.1.89:26451", "  "}, "Zippy Wolf"},
+		{[]string{"192.168.1.37:26471"}, ""},
+		{nil, ""},
+	}
+	for _, c := range cases {
+		if got := peerNameFor(c.args, discovered); got != c.want {
+			t.Errorf("peerNameFor(%q) = %q, want %q", c.args, got, c.want)
+		}
 	}
 }

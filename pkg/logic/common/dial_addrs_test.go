@@ -4,6 +4,7 @@
 package common
 
 import (
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -35,9 +36,7 @@ func TestPeerDialAddrs_IPv6ThenIPv4_SkippingBlockedFamilies(t *testing.T) {
 }
 
 func TestPeerDialAddrs_PreferIPv4Switch(t *testing.T) {
-	orig := preferIPv4
-	preferIPv4 = true
-	defer func() { preferIPv4 = orig }()
+	testkit.Swap(t, preferIPv4, true)
 	kd := newBareKD()
 	kd.PeerIPv6IP = "2001:db8::2"
 	kd.PeerIPv4IP = "203.0.113.9"

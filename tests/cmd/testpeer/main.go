@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
+	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/KeibiSoft/KeibiDrop/pkg/logic/common"
 )
 
@@ -73,6 +74,9 @@ func main() {
 	if err != nil {
 		fmt.Println("ERR:init failed: " + err.Error())
 		os.Exit(1)
+	}
+	if useFUSE {
+		mountDir = filesystem.SharePath(mountDir) // the commands below work in the share
 	}
 	// BRIDGE_ADDR enables the relay-bridge fallback when a direct accept
 	// cannot succeed (NAT on one side).

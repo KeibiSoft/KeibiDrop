@@ -9,6 +9,7 @@ package tests
 import (
 	"bytes"
 	"fmt"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"io"
 	"os"
 	"path/filepath"
@@ -205,9 +206,7 @@ func TestRekeyRotation_NoFUSE_RotatesAndDataFlows(t *testing.T) {
 func TestRekeyRotation_NoFUSE_RatchetRotatesInBand(t *testing.T) {
 	// Ratchet ON (default). Drop the byte threshold to 1 MiB to force ratchets on small
 	// transfers; restore it so no later test inherits it.
-	origBytes, origMsgs := session.RekeyBytesThreshold, session.RekeyMsgsThreshold
-	session.RekeyBytesThreshold = 1 << 20
-	t.Cleanup(func() { session.RekeyBytesThreshold, session.RekeyMsgsThreshold = origBytes, origMsgs })
+	testkit.Swap(t, session.RekeyBytesThreshold, 1<<20)
 
 	tp := SetupPeerPair(t, false)
 	require := require.New(t)

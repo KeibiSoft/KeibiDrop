@@ -12,7 +12,7 @@ import (
 	"time"
 
 	keibidrop "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
-	"github.com/winfsp/cgofuse/fuse"
+	"github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 )
 
 // timespecToNano converts a fuse.Timespec to total nanoseconds since Unix epoch.

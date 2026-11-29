@@ -124,6 +124,13 @@ type keychainSource struct {
 	cache []byte
 }
 
+// keychainGet and keychainSet are the keychain calls Master makes; tests
+// replace them.
+var (
+	keychainGet = KeychainGet
+	keychainSet = KeychainSet
+)
+
 func (s *keychainSource) Tier() Tier   { return TierKeychain }
 func (s *keychainSource) KDFID() uint8 { return KDFKeychain }
 
@@ -135,8 +142,14 @@ func (s *keychainSource) Master() ([]byte, error) {
 		return s.cache, nil
 	}
 
-	key, err := KeychainGet(keychainAccountIdentityMasterV1)
+	key, err := keychainGet(keychainAccountIdentityMasterV1)
 	if err != nil {
+		if !keychainMissing(err) {
+			// The entry may be there: a locked keychain, access refused to a
+			// background process, a stopped service. A new key now would
+			// replace the one that sealed this device's identity and contacts.
+			return nil, fmt.Errorf("identity keychain: read master key: %w", err)
+		}
 		// Not present, generate and store.
 		newKey, genErr := kbc.RandomBytes(32)
 		if genErr != nil {
@@ -144,7 +157,7 @@ func (s *keychainSource) Master() ([]byte, error) {
 				"identity keychain: generate master key: %w", genErr,
 			)
 		}
-		if setErr := KeychainSet(keychainAccountIdentityMasterV1, newKey); setErr != nil {
+		if setErr := keychainSet(keychainAccountIdentityMasterV1, newKey); setErr != nil {
 			return nil, fmt.Errorf(
 				"identity keychain: store master key: %w", setErr,
 			)
@@ -208,6 +221,11 @@ func (s *fileSource) Master() ([]byte, error) {
 
 	if len(data) != 32 {
 		return nil, fmt.Errorf("master key %s: wrong length %d, want 32", path, len(data))
+	}
+	// A key that an older version wrote on Windows has the folder's ACL
+	// (restrictToOwner). It is written once, so make it private here.
+	if err := restrictToOwner(path, 0o600); err != nil {
+		return nil, fmt.Errorf("identity file source: %w", err)
 	}
 
 	s.cache = data

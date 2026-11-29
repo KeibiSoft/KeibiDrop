@@ -57,9 +57,10 @@ Both registries carry the same image for linux/amd64 and linux/arm64.
 5. When it connects, press **Save contact** and turn on **Auto** on the
    contact's row. From then on both sides reconnect by themselves after a
    drop.
-6. The box's files now show in your Teleport Folder, `~/KeibiDrop/Mount`
-   unless you changed it. Settings shows the path. Open the files from there in any
-   app.
+6. The box's files now show in the Teleport folder: `~/KeibiDrop/Mount/Teleport`
+   on macOS and Linux, `T:\Teleport` on Windows (or the next free drive letter),
+   unless you changed it. **Open Folder** in the app goes there. Open the files
+   from there in any app.
 
 If the box started with `KD_PEER` empty, give it your computer's code while it
 runs:

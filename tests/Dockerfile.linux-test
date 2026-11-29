@@ -1,4 +1,6 @@
-FROM golang:1.26.9-bookworm
+# The base image by digest (the multi-arch index); Dependabot moves the tag
+# and the digest together.
+FROM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52
 
 # Install FUSE3 dev libraries for cgofuse compilation
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -6,7 +8,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
+# go.mod replaces keibifs with the local folder, so its go.mod is needed
+# before the download.
 COPY go.mod go.sum ./
+COPY keibifs/go.mod ./keibifs/
 RUN go mod download
 COPY . .
 

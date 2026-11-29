@@ -16,13 +16,19 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Every job only reads the tree.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: 'go.mod'
           cache: true
@@ -47,6 +53,37 @@ jobs:
       - name: Bench-tagged transport harness
         run: make test-bench
 
+  # keibifs is a module of its own and the Nautilus extension is Python, so both
+  # run in this job, on a runner set up for FUSE like the test job's.
+  keibifs-nautilus:
+    name: keibifs and the Nautilus extension
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: 'keibifs/go.mod'
+          # keibifs has no dependencies, so there is no go.sum to key a cache on.
+          cache: false
+
+      - name: Install FUSE dev headers
+        run: sudo apt-get install -y libfuse-dev libfuse3-dev
+
+      - name: Enable user_allow_other for FUSE mounts
+        run: |
+          sudo sh -c 'echo user_allow_other >> /etc/fuse.conf'
+
+      - name: keibifs tests
+        working-directory: keibifs
+        run: go test -count=1 -timeout 300s ./...
+
+      - name: Nautilus extension tests (Python)
+        working-directory: integrations/linux/nautilus
+        run: python3 -m unittest -v test_keibidrop
+
   android:
     # The mobile engine is built by gomobile outside CI, so a FUSE-only symbol that
     # loses its build tag breaks the Android build unnoticed (four did between
@@ -54,9 +91,11 @@ jobs:
     # cgofuse compiles its glue for Android too and needs the libfuse headers.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: 'go.mod'
           cache: true
@@ -73,12 +112,38 @@ jobs:
           CC="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" \
             go build -o /dev/null ./mobile
 
+  # A build without cgo cannot mount, so it runs without a mount (keibifs's
+  # no-cgo host). This keeps the static and cross-arch builds compiling.
+  nocgo:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Build kd, kdmcp, kdlink and the CLI without cgo, for Linux and macOS
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for os in linux darwin; do
+            for cmd in kd kdmcp kdlink cli; do
+              GOOS=$os go build -o /dev/null ./cmd/$cmd
+            done
+          done
+
   lint:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: 'go.mod'
           cache: true
@@ -87,13 +152,15 @@ jobs:
         run: sudo apt-get install -y libfuse-dev libfuse3-dev
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.11.4
           args: --timeout=3m
 
   build:
     strategy:
+      # A failed build does not cancel the others, so every system reports.
+      fail-fast: false
       matrix:
         include:
           - os: macos-15
@@ -114,17 +181,23 @@ jobs:
     name: Build (${{ matrix.name }})
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: 'go.mod'
           cache: true
 
-      - uses: dtolnay/rust-toolchain@stable
+      # The commit of the action's master branch; its "stable" branch is that
+      # commit plus a default of toolchain: stable, given here instead.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: stable
 
       - name: Cache Rust
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             rust/target
@@ -135,20 +208,30 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get install -y libfuse-dev libfuse3-dev protobuf-compiler
 
+      # The dmg is checked against the SHA-256 that macFUSE publishes for the
+      # release (macfuse-5.1.3.sha256 on the release page) before it installs.
       - name: Install macFUSE and protoc (macOS)
         if: runner.os == 'macOS'
         run: |
           curl -L -o /tmp/macfuse.dmg "https://github.com/macfuse/macfuse/releases/download/macfuse-5.1.3/macfuse-5.1.3.dmg"
+          echo "e5f80ff8c3df826e997fb786b35125a0c6a672f4bba2770b0def6ba63ca4ef81  /tmp/macfuse.dmg" | shasum -a 256 -c -
           hdiutil attach /tmp/macfuse.dmg -nobrowse -quiet
           sudo installer -pkg "/Volumes/macFUSE/Install macFUSE.pkg" -target /
           hdiutil detach "/Volumes/macFUSE" -quiet
           brew install protobuf
 
+      # Pinned versions, each checked against its package's checksum;
+      # --allow-downgrade keeps the pin over a newer runner copy. WinFsp is the
+      # release the installer bundles.
       - name: Install WinFsp and protoc (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          choco install winfsp protoc -y
+          $pkgs = [ordered]@{ winfsp = '2.2.26323'; protoc = '36.2.0' }
+          foreach ($p in $pkgs.GetEnumerator()) {
+            choco install $p.Key --version $p.Value --allow-downgrade -y
+            if ($LASTEXITCODE -ne 0) { throw "choco install $($p.Key) $($p.Value) failed" }
+          }
           $winfspDir = "C:\Program Files (x86)\WinFsp"
           echo "CPATH=$winfspDir\inc\fuse" >> $env:GITHUB_ENV
           echo "CGO_LDFLAGS=-L$winfspDir\lib" >> $env:GITHUB_ENV
@@ -176,6 +259,16 @@ jobs:
         shell: bash
         run: make build-rust-windows
 
+      # Windows 11's first-level Explorer entry (rust/explorer-command): the DLL
+      # builds, and its tests pass, the one that holds the package manifest to
+      # the DLL's class included.
+      - name: Build and test the Explorer menu DLL (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          make build-explorer-command
+          cd rust/explorer-command && cargo test --target x86_64-pc-windows-gnu
+
       - name: Build Rust UI (cross-compile x86_64)
         if: matrix.cross == true && runner.os == 'macOS'
         run: |
@@ -187,9 +280,11 @@ jobs:
       - name: Set cross-compile env (macOS x86_64 from arm64)
         if: matrix.cross == true && runner.os == 'macOS'
         run: |
-          echo "CGO_ENABLED=1" >> $GITHUB_ENV
-          echo "CGO_CFLAGS=-arch x86_64" >> $GITHUB_ENV
-          echo "CGO_LDFLAGS=-arch x86_64" >> $GITHUB_ENV
+          {
+            echo "CGO_ENABLED=1"
+            echo "CGO_CFLAGS=-arch x86_64"
+            echo "CGO_LDFLAGS=-arch x86_64"
+          } >> "$GITHUB_ENV"
 
       - name: Build CLI
         shell: bash
@@ -200,7 +295,7 @@ jobs:
         run: GOARCH=${{ matrix.goarch }} make build-kd
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: keibidrop-${{ matrix.name }}
           path: |
@@ -208,3 +303,16 @@ jobs:
             keibidrop-cli*
             kd*
             !kd.exe.manifest
+
+      # The Network.framework QUIC lane (pkg/transport/nwquic) builds and runs
+      # only on macOS, so this is its one lane in CI. The native runner only:
+      # the cross entry's test binaries would be x86_64.
+      - name: Transport tests (macOS)
+        if: runner.os == 'macOS' && matrix.cross != true
+        run: go test -count=1 -timeout 300s ./pkg/transport/...
+
+      # The headless Slint UI tests, on the runner that just built the Rust
+      # half and libkeibidrop.a they link against (make build-rust).
+      - name: Rust UI tests (macOS)
+        if: runner.os == 'macOS' && matrix.cross != true
+        run: make test-ui

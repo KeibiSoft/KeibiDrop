@@ -50,6 +50,9 @@ func buildHandshakeFixture(t *testing.T) (*Session, PeerHandshakeMessage) {
 		},
 		OutboundPort:     26004,
 		SupportedCiphers: []string{"chacha20-poly1305"},
+		// The shape of a 0.5.0 flight: the committed suite is named, no version
+		// field. A flight without the cipher is refused (ErrPeerTooOld).
+		Cipher: "chacha20-poly1305",
 	}
 
 	return alice, msg
@@ -76,7 +79,10 @@ func pipeWithMessage(t *testing.T, msg PeerHandshakeMessage) net.Conn {
 	return client
 }
 
-func TestPerformInboundHandshake_TOFU_AcceptsAnyFingerprint(t *testing.T) {
+// Local mode pins the peer's code at the gated key exchange, before the PQC
+// handshake. A handshake that still finds the "TOFU" marker had no gate, and
+// accepting it would trust whoever dialed first: it is refused.
+func TestPerformInboundHandshake_TOFUMarkerIsRefused(t *testing.T) {
 	alice, msg := buildHandshakeFixture(t)
 	alice.ExpectedPeerFingerprint = "TOFU"
 
@@ -84,23 +90,8 @@ func TestPerformInboundHandshake_TOFU_AcceptsAnyFingerprint(t *testing.T) {
 	defer conn.Close()
 
 	err := PerformInboundHandshake(alice, conn)
-	require.NoError(t, err, "TOFU handshake should succeed with any valid peer")
-}
-
-func TestPerformInboundHandshake_TOFU_StoresActualFingerprint(t *testing.T) {
-	alice, msg := buildHandshakeFixture(t)
-	alice.ExpectedPeerFingerprint = "TOFU"
-
-	conn := pipeWithMessage(t, msg)
-	defer conn.Close()
-
-	err := PerformInboundHandshake(alice, conn)
-	require.NoError(t, err)
-
-	require.NotEqual(t, "TOFU", alice.ExpectedPeerFingerprint,
-		"After TOFU handshake, ExpectedPeerFingerprint must be replaced with the actual fingerprint")
-	require.NotEmpty(t, alice.ExpectedPeerFingerprint,
-		"After TOFU handshake, ExpectedPeerFingerprint must not be empty")
+	require.ErrorContains(t, err, "fingerprint mismatch")
+	require.Equal(t, "TOFU", alice.ExpectedPeerFingerprint, "nothing is pinned from an ungated handshake")
 }
 
 func TestPerformInboundHandshake_RelayMode_RejectsMismatch(t *testing.T) {
@@ -182,7 +173,7 @@ func TestHandshakeDerivesQUICChannelKeys(t *testing.T) {
 // Backward compat: a peer that sends no "*_quic" seeds still completes the handshake, with no QUIC key.
 func TestHandshakeQUICSeedsOptional(t *testing.T) {
 	alice, msg := buildHandshakeFixture(t) // fixture builds a payload WITHOUT quic seeds
-	alice.ExpectedPeerFingerprint = "TOFU"
+	alice.ExpectedPeerFingerprint = msg.Fingerprint
 
 	conn := pipeWithMessage(t, msg)
 	defer conn.Close()

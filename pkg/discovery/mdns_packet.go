@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -20,6 +21,7 @@ const (
 
 	dnsTypePTR  = 12
 	dnsTypeSRV  = 33
+	dnsTypeTXT  = 16
 	dnsTypeA    = 1
 	dnsTypeAAAA = 28
 	dnsClassIN  = 1
@@ -76,6 +78,8 @@ type dnsRecord struct {
 	SrvPort   uint16
 	SrvTarget string
 	AAddr     net.IP
+	// Txt holds a TXT record's key=value strings (0.6.0: name and kind).
+	Txt map[string]string
 }
 
 type dnsMessage struct {
@@ -261,6 +265,8 @@ func dnsMessageParse(buf []byte) (*dnsMessage, error) {
 				if rdLen == 4 {
 					r.AAddr = net.IP(buf[offset : offset+4])
 				}
+			case dnsTypeTXT:
+				r.Txt = parseTXTRData(buf[offset : offset+rdLen])
 			case dnsTypeAAAA:
 				if rdLen == 16 {
 					r.AAddr = net.IP(buf[offset : offset+16])
@@ -296,6 +302,13 @@ func buildPTRQuery(service string) ([]byte, error) {
 }
 
 func buildServiceResponse(instanceName, hostname string, port uint16, ip net.IP, ttl uint32) ([]byte, error) {
+	return buildServiceResponseTXT(instanceName, hostname, port, ip, ttl, nil)
+}
+
+// buildServiceResponseTXT is buildServiceResponse with a TXT record (RFC 6763
+// section 6) carrying txt's key=value pairs, when txt is not empty. 0.6.0
+// sends name and kind in it, so a nearby device shows by its name.
+func buildServiceResponseTXT(instanceName, hostname string, port uint16, ip net.IP, ttl uint32, txt map[string]string) ([]byte, error) {
 	fullInstance := instanceName + "." + mdnsService
 
 	ptrRData := dnsNameEncode(fullInstance)
@@ -315,7 +328,76 @@ func buildServiceResponse(instanceName, hostname string, port uint16, ip net.IP,
 			{Name: hostname + "." + mdnsDomain, Type: dnsTypeA, Class: dnsClassIN, TTL: ttl, RData: aRData},
 		},
 	}
+	if txtRData := makeTXTRData(txt); txtRData != nil {
+		msg.Additional = append(msg.Additional, dnsRecord{Name: fullInstance, Type: dnsTypeTXT, Class: dnsClassIN, TTL: ttl, RData: txtRData})
+	}
 	return dnsMessageMarshal(msg)
+}
+
+// txtKeys is the order TXT pairs are written in, so the record is stable.
+var txtKeys = []string{"name", "kind"}
+
+// makeTXTRData encodes key=value pairs as length-prefixed strings (RFC 6763
+// section 6.1), each at most 255 bytes. Nil when there is nothing to say.
+func makeTXTRData(txt map[string]string) []byte {
+	var buf []byte
+	for _, k := range txtKeys {
+		v := cleanTXTValue(txt[k])
+		if v == "" {
+			continue
+		}
+		pair := k + "=" + v
+		if len(pair) > 255 {
+			pair = pair[:255]
+		}
+		buf = append(buf, byte(len(pair)))
+		buf = append(buf, pair...)
+	}
+	return buf
+}
+
+// parseTXTRData decodes a TXT record's strings into key=value pairs. A string
+// without "=" is kept with an empty value.
+func parseTXTRData(rdata []byte) map[string]string {
+	out := make(map[string]string)
+	for off := 0; off < len(rdata); {
+		n := int(rdata[off])
+		off++
+		if n == 0 || off+n > len(rdata) {
+			break
+		}
+		k, v, _ := strings.Cut(string(rdata[off:off+n]), "=")
+		if k != "" {
+			out[strings.ToLower(k)] = v
+		}
+		off += n
+	}
+	return out
+}
+
+// cleanTXTValue keeps a TXT value printable and short: control characters
+// dropped, white space folded, 64 bytes at most.
+func cleanTXTValue(v string) string {
+	var b strings.Builder
+	space := false
+	for _, r := range v {
+		switch {
+		case unicode.IsSpace(r):
+			space = b.Len() > 0
+			continue
+		case unicode.IsControl(r):
+			continue
+		}
+		if space {
+			b.WriteByte(' ')
+			space = false
+		}
+		b.WriteRune(r)
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	return b.String()
 }
 
 func makeSRVRData(priority, weight, port uint16, target string) []byte {

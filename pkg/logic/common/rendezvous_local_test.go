@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"math/rand"
 	"net"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/identity"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 )
 
@@ -69,6 +71,8 @@ func localModePair(t *testing.T, bridge string) (kd *KeibiDrop, creator, joiner 
 	kd.IsLocalMode = true
 	kd.PeerIPv6IP = "127.0.0.1"
 	kd.PeerLocalAddrs = []string{"127.0.0.1"}
+	// A contact the person picked: its dial goes through without a prompt.
+	require.NoError(t, testAddressBook(t, kd).AddContact(identity.Contact{Name: "joiner", Fingerprint: joiner.s.OwnFingerprint, Trust: identity.TrustFriend}))
 
 	joinerDone := make(chan error, 1)
 	go func() {
@@ -164,9 +168,7 @@ func TestLocalKeyExchange_PinsThePeerFingerprintForTheBridgeToken(t *testing.T) 
 // probe found its public address blocked. That verdict is about the internet;
 // the joiner is on the same subnet and reached the listener in the same second.
 func TestRendezvousRound_LocalModeTakesTheLANDialDespiteTheProbeVerdict(t *testing.T) {
-	origWait := bridgeRoundWait
-	bridgeRoundWait = 2 * time.Second
-	defer func() { bridgeRoundWait = origWait }()
+	testkit.Swap(t, bridgeRoundWait, 2*time.Second)
 
 	kd, creator, joiner := localModePair(t, silentBridge(t))
 	closeSessionConns(t, creator.s, joiner.s)
@@ -188,9 +190,7 @@ func TestRendezvousRound_LocalModeTakesTheLANDialDespiteTheProbeVerdict(t *testi
 // in the backlog), during a round, on a round boundary, rounds later, and at
 // random offsets.
 func TestRendezvousRound_LocalModeJoinerTiming(t *testing.T) {
-	origWait := bridgeRoundWait
-	bridgeRoundWait = 400 * time.Millisecond
-	defer func() { bridgeRoundWait = origWait }()
+	testkit.Swap(t, bridgeRoundWait, 400*time.Millisecond)
 
 	type timing struct {
 		name     string
@@ -201,13 +201,13 @@ func TestRendezvousRound_LocalModeJoinerTiming(t *testing.T) {
 		{"both at once", 0},
 		{"joiner 50 ms in", 50 * time.Millisecond},
 		{"joiner mid round", 250 * time.Millisecond},
-		{"joiner on the round boundary", bridgeRoundWait},
-		{"joiner in the second round", bridgeRoundWait + 200*time.Millisecond},
-		{"joiner in the fourth round", 3*bridgeRoundWait + 100*time.Millisecond},
+		{"joiner on the round boundary", bridgeRoundWait.Load()},
+		{"joiner in the second round", bridgeRoundWait.Load() + 200*time.Millisecond},
+		{"joiner in the fourth round", 3*bridgeRoundWait.Load() + 100*time.Millisecond},
 	}
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 	for i := 0; i < 5; i++ {
-		d := time.Duration(rng.Int63n(int64(3 * bridgeRoundWait)))
+		d := time.Duration(rng.Int63n(int64(3 * bridgeRoundWait.Load())))
 		cases = append(cases, timing{fmt.Sprintf("jitter %d, joiner %s in", i, d.Round(time.Millisecond)), d})
 	}
 	for _, tc := range cases {
@@ -238,9 +238,7 @@ func TestRendezvousRound_LocalModeJoinerTiming(t *testing.T) {
 // bridge here pairs by the creator's tokens; the joiner computes its own from its
 // session, as JoinRoom's fallback does, and they must be the same.
 func TestRendezvousRound_LocalModeBridgeFallbackPairsOneRoom(t *testing.T) {
-	origWait := bridgeRoundWait
-	bridgeRoundWait = 5 * time.Second
-	defer func() { bridgeRoundWait = origWait }()
+	testkit.Swap(t, bridgeRoundWait, 5*time.Second)
 
 	kd, creator, joiner := localModePair(t, "")
 	closeSessionConns(t, creator.s, joiner.s)
@@ -286,9 +284,7 @@ func TestRendezvousRound_LocalModeBridgeFallbackPairsOneRoom(t *testing.T) {
 // "invalid character '\x00'" that failed the create on 2026-09-15), and a
 // connection that never speaks.
 func TestAcceptLocalKeyExchange_SkipsWhatTheBacklogHolds(t *testing.T) {
-	origWait := localKeyExchangeWait
-	localKeyExchangeWait = 300 * time.Millisecond
-	defer func() { localKeyExchangeWait = origWait }()
+	testkit.Swap(t, localKeyExchangeWait, 300*time.Millisecond)
 
 	creator := newLocalModePeer(t)
 	joiner := newLocalModePeer(t)
@@ -297,6 +293,11 @@ func TestAcceptLocalKeyExchange_SkipsWhatTheBacklogHolds(t *testing.T) {
 	kd.session = creator.s
 	kd.listener = creator.ln
 	kd.IsLocalMode = true
+	// The person picked the joiner, a contact, on the nearby list
+	// (SetPeerDirectAddress), so the trust gate lets its dial through without
+	// a prompt.
+	kd.PeerIPv6IP = "127.0.0.1"
+	require.NoError(t, testAddressBook(t, kd).AddContact(identity.Contact{Name: "joiner", Fingerprint: joiner.s.OwnFingerprint, Trust: identity.TrustFriend}))
 
 	// A handshake dial nobody accepted: a length prefix, part of a payload, closed.
 	stale, err := net.Dial("tcp", creator.addr())
@@ -429,4 +430,120 @@ func TestEndConnectInFlight_EndsAWaitParkedOnTheListener(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("endConnectInFlight returned while the connect still ran")
 	}
+}
+
+// The creator reads the joiner's keys and learns its code before it answers. An
+// unknown device waits for the person's accept; a device of mine goes on at
+// once; a decline ends the create.
+func TestLAN_AcceptPromptReplacesTOFU(t *testing.T) {
+	type run struct {
+		kd     *KeibiDrop
+		joiner *localModePeer
+		events chan string
+		done   chan error
+	}
+	start := func(t *testing.T, setup func(kd *KeibiDrop, joinerFP string)) *run {
+		t.Helper()
+		creator := newLocalModePeer(t)
+		joiner := newLocalModePeer(t)
+		kd := newBareKD()
+		kd.logger = roundTestLogger()
+		kd.session = creator.s
+		kd.listener = creator.ln
+		kd.inboundPort = creator.port
+		kd.IsLocalMode = true
+		events := make(chan string, 8)
+		kd.OnEvent = func(e string) { events <- e }
+		if setup != nil {
+			setup(kd, joiner.s.OwnFingerprint)
+		}
+		done := make(chan error, 1)
+		go func() { done <- kd.acceptLocalKeyExchange(kd.logger) }()
+		go func() {
+			c, err := session.DialWithStableAddr("tcp", creator.addr(), 15*time.Second, kd.logger)
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			_ = session.ExchangePublicKeysLocal(joiner.s, c, true)
+		}()
+		return &run{kd: kd, joiner: joiner, events: events, done: done}
+	}
+	waitEvent := func(t *testing.T, r *run) string {
+		t.Helper()
+		select {
+		case e := <-r.events:
+			return e
+		case <-time.After(10 * time.Second):
+			t.Fatal("no connect_request event")
+			return ""
+		}
+	}
+
+	t.Run("a stranger waits for the accept", func(t *testing.T) {
+		r := start(t, nil)
+		e := waitEvent(t, r)
+		require.Equal(t, "connect_request:"+r.joiner.s.OwnFingerprint+":"+SafetyWordsString(r.joiner.s.OwnFingerprint), e,
+			"the request names the stranger by its safety words")
+		select {
+		case err := <-r.done:
+			t.Fatalf("the exchange finished before the person answered: %v", err)
+		case <-time.After(300 * time.Millisecond):
+		}
+		require.Equal(t, "TOFU", r.kd.session.ExpectedPeerFingerprint, "nothing pinned before the accept")
+		require.Len(t, r.kd.Requests(), 1)
+
+		require.NoError(t, r.kd.AcceptRequest(r.joiner.s.OwnFingerprint))
+		select {
+		case err := <-r.done:
+			require.NoError(t, err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the exchange did not finish after the accept")
+		}
+		require.Equal(t, r.joiner.s.OwnFingerprint, r.kd.session.ExpectedPeerFingerprint, "accepted: the real code is pinned")
+		require.Equal(t, r.joiner.port, r.kd.session.PeerPort)
+		require.Empty(t, r.kd.Requests())
+	})
+
+	t.Run("a decline ends the create", func(t *testing.T) {
+		r := start(t, nil)
+		_ = waitEvent(t, r)
+		require.NoError(t, r.kd.DeclineRequest(""), "an empty code declines the oldest request")
+		select {
+		case err := <-r.done:
+			require.ErrorIs(t, err, ErrRequestDeclined)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the create did not end after the decline")
+		}
+		require.Equal(t, "TOFU", r.kd.session.ExpectedPeerFingerprint, "declined: nothing pinned")
+	})
+
+	t.Run("a device of mine goes on without a prompt", func(t *testing.T) {
+		r := start(t, func(kd *KeibiDrop, joinerFP string) {
+			ab, err := identity.LoadAddressBook(t.TempDir(), nil)
+			require.NoError(t, err)
+			require.NoError(t, ab.AddContact(identity.Contact{Name: "Laptop", Fingerprint: joinerFP, Trust: identity.TrustMine}))
+			kd.AddressBook = ab
+		})
+		select {
+		case err := <-r.done:
+			require.NoError(t, err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the exchange did not finish by itself")
+		}
+		require.Equal(t, r.joiner.s.OwnFingerprint, r.kd.session.ExpectedPeerFingerprint)
+		select {
+		case e := <-r.events:
+			t.Fatalf("no event expected for a device of mine, got %q", e)
+		default:
+		}
+	})
+
+	t.Run("a surface's hint names the stranger", func(t *testing.T) {
+		r := start(t, func(kd *KeibiDrop, _ string) { kd.SetPeerHint("Cosmic Waffle", "desktop") })
+		e := waitEvent(t, r)
+		require.Equal(t, "connect_request:"+r.joiner.s.OwnFingerprint+":Cosmic Waffle", e)
+		require.NoError(t, r.kd.AcceptRequest(r.joiner.s.OwnFingerprint))
+		require.NoError(t, <-r.done)
+	})
 }

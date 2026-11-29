@@ -20,6 +20,7 @@ import (
 
 	"github.com/KeibiSoft/KeibiDrop/internal/fp"
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
+	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/KeibiSoft/KeibiDrop/pkg/logic/common"
 	synctracker "github.com/KeibiSoft/KeibiDrop/pkg/sync-tracker"
 	"github.com/stretchr/testify/require"
@@ -33,8 +34,10 @@ type TestPair struct {
 
 	Cancel context.CancelFunc
 
-	AliceSaveDir  string
-	BobSaveDir    string
+	AliceSaveDir string
+	BobSaveDir   string
+	// A FUSE peer's mount dir is the share folder in its volume
+	// (filesystem.SharePath), where the friend's files show.
 	AliceMountDir string
 	BobMountDir   string
 
@@ -72,6 +75,11 @@ func SetupPeerPairWithTimeout(t *testing.T, isFuse bool, timeout time.Duration) 
 // setupPeerPairImpl is the shared implementation for all peer pair constructors.
 func setupPeerPairImpl(t *testing.T, aliceFuse bool, bobFuse bool, timeout time.Duration, pre PreConnectFunc) *TestPair {
 	t.Helper()
+	if aliceFuse || bobFuse {
+		// Without FUSE on this host a FUSE pair waits out the mount timeout and
+		// fails. Skip, as every FUSE test does.
+		skipIfNoFUSE(t)
+	}
 	require := require.New(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -186,8 +194,8 @@ func setupPeerPairImpl(t *testing.T, aliceFuse bool, bobFuse bool, timeout time.
 		Cancel:        cancel,
 		AliceSaveDir:  aliceSave,
 		BobSaveDir:    bobSave,
-		AliceMountDir: aliceMount,
-		BobMountDir:   bobMount,
+		AliceMountDir: shareDir(aliceFuse, aliceMount),
+		BobMountDir:   shareDir(bobFuse, bobMount),
 		runWg:         &runWg,
 	}
 
@@ -257,6 +265,7 @@ func (tp *TestPair) Teardown() {
 // which then fails t.TempDir's RemoveAll. macOS uses /sbin/umount; Windows uses
 // WinFsp's fsptool.
 func forceUnmount(dir string) {
+	dir = volumeOf(dir)
 	switch runtime.GOOS {
 	case "windows":
 		exec.Command(`C:\Program Files (x86)\WinFsp\bin\fsptool-x64.exe`, "unmount", dir).Run() //nolint:errcheck,gosec // best-effort cleanup
@@ -290,6 +299,24 @@ func forceUnmount(dir string) {
 // newMountPoint returns a mountpoint path for a spawned peer. Unix FUSE
 // needs the directory to exist; WinFsp requires it to NOT exist (the dir
 // materializes at mount time and vanishes at unmount).
+// shareDir is where a peer's files show: the share folder in a FUSE peer's
+// volume, the given dir for a peer without FUSE.
+func shareDir(fuse bool, mount string) string {
+	if !fuse {
+		return mount
+	}
+	return filesystem.SharePath(mount)
+}
+
+// volumeOf is the volume of a share folder: mount checks and unmounts take the
+// volume, while tests read and write in the share.
+func volumeOf(dir string) string {
+	if filepath.Base(dir) == filesystem.ShareFolder {
+		return filepath.Dir(dir)
+	}
+	return dir
+}
+
 func newMountPoint(t *testing.T) string {
 	t.Helper()
 	mp := filepath.Join(t.TempDir(), "mnt")
@@ -300,6 +327,7 @@ func newMountPoint(t *testing.T) string {
 }
 
 func isFUSEMounted(dir string) bool {
+	dir = volumeOf(dir)
 	// Linux: never stat the mountpoint — stat on a wedged FUSE mount blocks
 	// in the kernel (soak captures show cleanup stuck in fstatat for 20 m).
 	// /proc/self/mounts touches only procfs.
@@ -396,7 +424,15 @@ func getFreePortInRange(t *testing.T, low, high int) int {
 func isFUSEPresent() bool {
 	switch runtime.GOOS {
 	case "darwin":
-		if exists("/usr/local/lib/libfuse.dylib") || exists("/Library/Filesystems/macfuse.fs") {
+		// KD_FUSE_BACKEND=fskit runs the FUSE tests through FSKit (macOS 27 and
+		// later, with the KeibiFS file system module switched on).
+		if os.Getenv("KD_FUSE_BACKEND") == "fskit" {
+			return true
+		}
+		// Both halves of macFUSE, as checkfuse checks: the library cgofuse
+		// loads and the file system bundle. The bundle alone must skip the FUSE
+		// tests, not time them out.
+		if exists("/usr/local/lib/libfuse.2.dylib") && exists("/Library/Filesystems/macfuse.fs") {
 			return true
 		}
 	case "linux":

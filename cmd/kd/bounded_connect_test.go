@@ -5,11 +5,13 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,6 +41,46 @@ func newWaitingRelayKD(t *testing.T) *common.KeibiDrop {
 	require.NoError(t, err)
 	kd.BridgeAddr = "127.0.0.1:9"
 	return kd
+}
+
+// One rendezvous round ends after about 70 s while the peer is not on the
+// relay. --timeout covers the whole wait: the round runs again until then.
+func TestBoundedConnect_RetriesWhileThePeerIsNotOnTheRelay(t *testing.T) {
+	kd := newWaitingRelayKD(t)
+	peer := newTestKD(t)
+	peerFP, err := peer.ExportFingerprint()
+	require.NoError(t, err)
+	require.True(t, dispatchTest(kd, "register", peerFP).OK)
+
+	var calls atomic.Int32
+	notYet := fmt.Errorf("%w after 34 attempts: %w", common.ErrPeerNotOnRelay, common.ErrNotFound)
+	resp := runBoundedConnect(kd, 30*time.Second, func() error {
+		if calls.Add(1) < 3 {
+			return notYet
+		}
+		return nil
+	})
+	require.True(t, resp.OK, resp.Error)
+	require.EqualValues(t, 3, calls.Load())
+
+	// Any other failure ends the wait at once.
+	calls.Store(0)
+	resp = runBoundedConnect(kd, 30*time.Second, func() error {
+		calls.Add(1)
+		return common.ErrFingerprintMismatch
+	})
+	require.False(t, resp.OK)
+	require.EqualValues(t, 1, calls.Load())
+
+	// No new round starts when the deadline is too close to finish one.
+	calls.Store(0)
+	resp = runBoundedConnect(kd, 2*time.Second, func() error {
+		calls.Add(1)
+		return notYet
+	})
+	require.False(t, resp.OK)
+	require.Equal(t, codeNotFound, resp.Code, resp.Error)
+	require.EqualValues(t, 1, calls.Load())
 }
 
 // --timeout caps join and create, as it caps connect-timeout; before, the plain

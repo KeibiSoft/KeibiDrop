@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/identity"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 	"github.com/stretchr/testify/require"
 )
@@ -263,8 +264,11 @@ func TestJoinRoom_LocalModeNilListener_NoPanic(t *testing.T) {
 	peerSession, err := session.InitSession(logger, peerPort+1, peerPort)
 	require.NoError(t, err, "InitSession for the fake LAN peer failed")
 	peerSession.ExpectedPeerFingerprint = "TOFU" // accept the joiner's real fingerprint, as local mode does
+	// A contact the joiner picked: it pairs without a prompt, so the join gets
+	// as far as the listener guard.
+	require.NoError(t, testAddressBook(t, kd).AddContact(identity.Contact{Name: "peer", Fingerprint: peerSession.OwnFingerprint, Trust: identity.TrustFriend}))
 
-	peerLn, err := net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(peerPort)))
+	peerLn, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(peerPort)))
 	require.NoError(t, err, "fake LAN peer listen failed")
 	defer peerLn.Close()
 

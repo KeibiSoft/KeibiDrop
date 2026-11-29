@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 // waitFor polls cond until it is true or the timeout elapses; it fails the test
@@ -309,6 +309,160 @@ func TestReadAhead_HeaderProbeNoPrefetch(t *testing.T) {
 	root.maybeReadAhead(f, pool, f.CacheFD, f.Bitmap, 0, 64*1024, int64(fileSize))
 	if c := root.raPrefetchCalls.Load(); c != 0 {
 		t.Fatalf("header probe prefetched (%d calls), want 0", c)
+	}
+}
+
+// raRunning reports whether a prefetchRange goroutine is in flight for f.
+func raRunning(f *File) bool {
+	f.raMu.Lock()
+	defer f.raMu.Unlock()
+	return f.raPrefetching
+}
+
+// While a whole-file fill pushes ahead of the reader, the read-ahead window
+// stands aside, or both would fetch the same chunks. A fill that only waits for
+// a prefetch slot must not hold the window.
+func TestReadAhead_StandsAsideWhileFillLeads(t *testing.T) {
+	const capW = 4
+	fileSize := 16 * ReadAheadBlock
+	root, fh, prov, cleanup := newReadAheadFile(t, makePattern(fileSize))
+	defer cleanup()
+	root.ReadAheadWindowBlocks = capW
+	f := root.OpenFileHandlers[fh].File
+	ra := int64(ReadAheadBlock)
+	chunk := int64(ChunkSize)
+	pool := raPool(t, prov, fh)
+	defer func() { _ = pool.Close() }()
+	stream := func(from, to int64) {
+		for o := from; o < to; o += chunk {
+			root.maybeReadAhead(f, pool, f.CacheFD, f.Bitmap, o, int(chunk), int64(fileSize))
+		}
+	}
+
+	f.fillHead.Store(ra) // the fill is one block in, ahead of the reader
+	f.fillStreaming.Store(true)
+	stream(0, ra/2+chunk) // a proven stream: without the fill the window primes here
+	if c := root.raPrefetchCalls.Load(); c != 0 || raRunning(f) {
+		t.Fatalf("a window ran while the fill led the reader (%d blocks fetched)", c)
+	}
+
+	f.fillStreaming.Store(false)
+	f.fillActive.Store(true) // the fill waits for a slot: nothing arrives
+	defer f.fillActive.Store(false)
+	stream(ra/2+chunk, ra/2+2*chunk)
+	if w, fr := raState(f); w != capW || fr != 1+int64(capW) {
+		t.Fatalf("after the fill stopped: window=%d frontier=%d, want %d,%d", w, fr, capW, 1+capW)
+	}
+	waitFor(t, 3*time.Second, func() bool { return !raRunning(f) })
+	if c := root.raPrefetchCalls.Load(); c == 0 {
+		t.Fatalf("the window fetched nothing after the fill stopped")
+	}
+}
+
+// The stream's first window also takes the rest of the head's block, which its
+// reader would fetch one unit and one round trip at a time. A refill goes on
+// from the frontier.
+func TestReadAhead_FirstWindowTakesTheHeadBlocksRest(t *testing.T) {
+	const capW = 4
+	fileSize := 16 * ReadAheadBlock
+	root, fh, prov, cleanup := newReadAheadFile(t, makePattern(fileSize))
+	defer cleanup()
+	root.ReadAheadWindowBlocks = capW
+	f := root.OpenFileHandlers[fh].File
+	ra := int64(ReadAheadBlock)
+	chunk := int64(ChunkSize)
+	pool := raPool(t, prov, fh)
+	defer func() { _ = pool.Close() }()
+	stream := func(from, to int64) {
+		for o := from; o < to; o += chunk {
+			root.maybeReadAhead(f, pool, f.CacheFD, f.Bitmap, o, int(chunk), int64(fileSize))
+		}
+	}
+
+	seek := 8 * ra
+	stream(seek, seek+ra/2+chunk)
+	waitFor(t, 3*time.Second, func() bool { return !raRunning(f) })
+	if !f.Bitmap.HasRange(seek+ra-chunk, int(chunk)) {
+		t.Fatalf("the first window left the rest of the head's block unfetched")
+	}
+	if c := root.raPrefetchCalls.Load(); c != 1+capW {
+		t.Fatalf("the first window fetched %d spans, want %d (the head's block and %d more)", c, 1+capW, capW)
+	}
+	if w, fr := raState(f); w != capW || fr != 8+1+int64(capW) {
+		t.Fatalf("after the first window: window=%d frontier=%d, want %d,%d", w, fr, capW, 8+1+capW)
+	}
+
+	// Draining past half the window refills from the frontier, not the head's
+	// block.
+	stream(seek+ra/2+chunk, seek+2*ra+chunk)
+	waitFor(t, 3*time.Second, func() bool { return !raRunning(f) })
+	if c := root.raPrefetchCalls.Load(); c != 1+capW+2 {
+		t.Fatalf("the refill fetched %d spans in all, want %d", c, 1+capW+2)
+	}
+}
+
+// After a seek far ahead of a streaming fill, the window still hides the
+// latency: the fill gets there only after the reader has waited on every unit.
+func TestReadAhead_KeepsWindowWhenReaderLeadsFill(t *testing.T) {
+	const capW = 4
+	fileSize := 16 * ReadAheadBlock
+	root, fh, prov, cleanup := newReadAheadFile(t, makePattern(fileSize))
+	defer cleanup()
+	root.ReadAheadWindowBlocks = capW
+	f := root.OpenFileHandlers[fh].File
+	ra := int64(ReadAheadBlock)
+	chunk := int64(ChunkSize)
+	pool := raPool(t, prov, fh)
+	defer func() { _ = pool.Close() }()
+
+	f.fillHead.Store(0) // the fill has just started at the front
+	f.fillStreaming.Store(true)
+	defer f.fillStreaming.Store(false)
+	seek := 8 * ra
+	for o := seek; o < seek+ra/2+chunk; o += chunk {
+		root.maybeReadAhead(f, pool, f.CacheFD, f.Bitmap, o, int(chunk), int64(fileSize))
+	}
+	if w, fr := raState(f); w != capW || fr != 8+1+int64(capW) {
+		t.Fatalf("after a seek ahead of the fill: window=%d frontier=%d, want %d,%d", w, fr, capW, 8+1+capW)
+	}
+	waitFor(t, 3*time.Second, func() bool { return !raRunning(f) })
+	if c := root.raPrefetchCalls.Load(); c == 0 {
+		t.Fatalf("no window after a seek ahead of the fill")
+	}
+}
+
+// A running window stops at the first block that the fill reaches first (the
+// fill started while the window ran, or caught up with it), and fetches the
+// blocks the fill is still far from.
+func TestPrefetchRange_StopsWhereFillArrivesFirst(t *testing.T) {
+	fileSize := 8 * ReadAheadBlock
+	ra := int64(ReadAheadBlock)
+	run := func(fillHead, from, to int64) int64 {
+		root, fh, prov, cleanup := newReadAheadFile(t, makePattern(fileSize))
+		defer cleanup()
+		root.ReadAheadWindowBlocks = 4
+		f := root.OpenFileHandlers[fh].File
+		pool := raPool(t, prov, fh)
+		defer func() { _ = pool.Close() }()
+		f.fillHead.Store(fillHead)
+		f.fillStreaming.Store(true)
+		f.raMu.Lock()
+		f.raPrefetching = true
+		f.raMu.Unlock()
+		f.CacheWg.Add(1) // prefetchRange releases it
+		root.prefetchRange(f, pool, f.CacheFD, f.Bitmap, from, to, int64(fileSize), context.Background())
+		if raRunning(f) {
+			t.Fatalf("prefetchRange left raPrefetching set")
+		}
+		return root.raPrefetchCalls.Load()
+	}
+	if c := run(ra, 1, 5); c != 0 {
+		t.Fatalf("the fill is at block 1: the window fetched %d blocks, want 0", c)
+	}
+	// The fill is at the front, the window at blocks 3 and 4: both are more
+	// than one block ahead of it, so the window fetches them.
+	if c := run(0, 3, 5); c != 2 {
+		t.Fatalf("the fill is far behind: the window fetched %d blocks, want 2", c)
 	}
 }
 
@@ -728,5 +882,114 @@ func TestReadAhead_ParallelOutOfOrderReadsStillPrefetch(t *testing.T) {
 	}
 	if root.raPrefetchCalls.Load() == 0 {
 		t.Fatalf("no blocks prefetched under parallel/out-of-order reads")
+	}
+}
+
+// spanTimingProvider serves like countingProvider, but each fetch takes delay,
+// and it records how many fetches run at once and when each one ran.
+type spanTimingProvider struct {
+	countingProvider
+	delay    time.Duration
+	inflight atomic.Int32
+	peak     atomic.Int32
+	mu       sync.Mutex
+	ran      map[int64][2]time.Time // fetch offset -> start, end
+}
+
+func (p *spanTimingProvider) OpenRemoteFile(_ context.Context, _ uint64, _ string) (types.RemoteFileStream, error) {
+	return &spanTimingStream{countingStream: countingStream{p: &p.countingProvider}, t: p}, nil
+}
+
+type spanTimingStream struct {
+	countingStream
+	t *spanTimingProvider
+}
+
+func (s *spanTimingStream) ReadAt(ctx context.Context, offset int64, size int64) ([]byte, error) {
+	start := time.Now()
+	n := s.t.inflight.Add(1)
+	for p := s.t.peak.Load(); n > p && !s.t.peak.CompareAndSwap(p, n); p = s.t.peak.Load() {
+	}
+	defer func() {
+		s.t.inflight.Add(-1)
+		s.t.mu.Lock()
+		s.t.ran[offset] = [2]time.Time{start, time.Now()}
+		s.t.mu.Unlock()
+	}()
+	select {
+	case <-time.After(s.t.delay):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return s.countingStream.ReadAt(ctx, offset, size)
+}
+
+// runRange runs prefetchRange over [from, to) blocks with the read head at
+// head.
+func runRange(t *testing.T, prov *spanTimingProvider, fileSize int, head, from, to int64) (*Dir, *File) {
+	t.Helper()
+	root, fh, cleanup := newReadAheadFileWith(t, int64(fileSize), prov)
+	t.Cleanup(cleanup)
+	root.ReadAheadWindowBlocks = 4
+	f := root.OpenFileHandlers[fh].File
+	pool, err := NewStreamPool(prov, context.Background(), fh, "/f.bin", StreamPoolSize)
+	if err != nil {
+		t.Fatalf("new stream pool: %v", err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	f.raMu.Lock()
+	f.raHeadOffset = head
+	f.raPrefetching = true
+	f.raMu.Unlock()
+	f.CacheWg.Add(1) // prefetchRange releases it
+	root.prefetchRange(f, pool, f.CacheFD, f.Bitmap, from, to, int64(fileSize), context.Background())
+	if raRunning(f) || !inflightEmpty(f) {
+		t.Fatalf("prefetchRange returned with work in flight")
+	}
+	return root, f
+}
+
+// A refill keeps two spans in flight, so the next request overlaps the transfer
+// before it, and still moves every byte once.
+func TestPrefetchRange_KeepsTwoSpansInFlight(t *testing.T) {
+	ra := int64(ReadAheadBlock)
+	fileSize := 8 * ReadAheadBlock
+	prov := &spanTimingProvider{countingProvider: countingProvider{content: makePattern(fileSize)},
+		delay: 40 * time.Millisecond, ran: map[int64][2]time.Time{}}
+	_, f := runRange(t, prov, fileSize, 0, 2, 7) // the head far behind: a refill
+	if p := prov.peak.Load(); p != bulkLanes {
+		t.Fatalf("peak spans in flight %d, want %d (one per bulk lane)", p, bulkLanes)
+	}
+	if b := prov.bytesIn.Load(); b != 5*ra {
+		t.Fatalf("bytes fetched %d, want %d: every byte once", b, 5*ra)
+	}
+	if !f.Bitmap.HasRange(2*ra, int(5*ra)) {
+		t.Fatalf("the range did not land")
+	}
+}
+
+// The first window after a seek: the spans the reader needs within one block
+// land alone, one after the other, and the spans behind them overlap.
+func TestPrefetchRange_ReadersSpansLandAlone(t *testing.T) {
+	ra := int64(ReadAheadBlock)
+	fileSize := 8 * ReadAheadBlock
+	prov := &spanTimingProvider{countingProvider: countingProvider{content: makePattern(fileSize)},
+		delay: 40 * time.Millisecond, ran: map[int64][2]time.Time{}}
+	runRange(t, prov, fileSize, ra/2, 0, 4) // the reader in the middle of block 0
+	at := func(b int64) [2]time.Time {
+		r, ok := prov.ran[b*ra]
+		if !ok {
+			t.Fatalf("block %d was not fetched", b)
+		}
+		return r
+	}
+	if !at(1)[0].After(at(0)[1]) && !at(1)[0].Equal(at(0)[1]) {
+		t.Fatalf("block 1 started before block 0 landed: the reader's next bytes shared the link")
+	}
+	if !at(2)[0].After(at(1)[1]) && !at(2)[0].Equal(at(1)[1]) {
+		t.Fatalf("block 2 started before block 1 landed: block 1 is within one block of the reader")
+	}
+	if !at(3)[0].Before(at(2)[1]) {
+		t.Fatalf("blocks 2 and 3 did not overlap: the window fetched one span at a time")
 	}
 }

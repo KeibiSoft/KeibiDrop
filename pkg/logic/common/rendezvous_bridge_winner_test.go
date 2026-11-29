@@ -13,6 +13,7 @@ package common
 
 import (
 	"fmt"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"io"
 	"net"
 	"testing"
@@ -38,6 +39,13 @@ func newTokenBridge(t *testing.T, creator *session.Session) *tokenBridge {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+	return newTokenBridgeOn(t, creator, ln)
+}
+
+// newTokenBridgeOn is newTokenBridge on a listener the test opened, for a
+// bridge whose address must pass the hint allowlist (a peer-range port).
+func newTokenBridgeOn(t *testing.T, creator *session.Session, ln net.Listener) *tokenBridge {
+	t.Helper()
 	t.Cleanup(func() { _ = ln.Close() })
 	b := &tokenBridge{
 		addr:  ln.Addr().String(),
@@ -125,9 +133,7 @@ func closeSessionConns(t *testing.T, sessions ...*session.Session) {
 // the cold install shape, where the relay probe found the inbound blocked, so
 // the round opens no direct window and the bridge leg is the only one.
 func TestRendezvousRound_BridgeWinnerKeepsItsLeg(t *testing.T) {
-	origWait := bridgeRoundWait
-	bridgeRoundWait = 5 * time.Second
-	defer func() { bridgeRoundWait = origWait }()
+	testkit.Swap(t, bridgeRoundWait, 5*time.Second)
 
 	creator, joiner := rendezvousPair(t)
 	closeSessionConns(t, creator, joiner)
@@ -184,9 +190,7 @@ func TestRendezvousRound_BridgeWinnerKeepsItsLeg(t *testing.T) {
 // waits in silence. That leg lost, so the round closes it (the bridge reads
 // EOF), and nothing dials the bridge again for a round that is over.
 func TestRendezvousRound_DirectWinnerClosesTheBridgeLegForGood(t *testing.T) {
-	origWait := bridgeRoundWait
-	bridgeRoundWait = 5 * time.Second
-	defer func() { bridgeRoundWait = origWait }()
+	testkit.Swap(t, bridgeRoundWait, 5*time.Second)
 
 	creator, joiner := rendezvousPair(t)
 	closeSessionConns(t, creator, joiner)

@@ -4,28 +4,117 @@
 package session
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 	"io"
 	"log/slog"
 	"net"
+	"sort"
+	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 
 	kbc "github.com/KeibiSoft/KeibiDrop/pkg/crypto"
 )
 
+// Protocol versions, sent as "version" in the handshake and the registration. A
+// peer that names a cipher but no version is 1 (0.5.x); 2 adds name, kind and
+// caps. Versions are additive: a higher one is read, never refused.
+const (
+	ProtocolVersion1 = 1
+	ProtocolVersion2 = 2
+	// ProtocolVersion is what this build sends.
+	ProtocolVersion = ProtocolVersion2
+)
+
+// Capability strings, sent in "caps", read with Session.PeerHas. None is bound
+// into the key derivation, so a stripped cap costs only its feature. A cap that
+// changes the keys or the ratchet must be bound.
+const (
+	CapNames   = "names"   // name and kind are sent and read
+	CapInvite1 = "invite1" // one-sided invites on the relay
+	CapKnock1  = "knock1"  // knock and trusted-device auto-accept
+	CapSend1   = "send1"   // transfer offers, the send flow
+	CapRTC     = "rtc"     // WebRTC leg for a browser peer
+)
+
+// Device kinds carried in "kind". Anything else decodes as unknown (empty).
+const (
+	KindDesktop  = "desktop"
+	KindPhone    = "phone"
+	KindNAS      = "nas"
+	KindBrowser  = "browser"
+	KindHeadless = "headless"
+)
+
+// Bounds applied to the peer's self-description on receipt. The handshake is
+// capped at 64 KiB, so without these a stranger could hand the UI a screenful.
+const (
+	MaxPeerNameLen = 64 // runes
+	maxPeerCaps    = 32
+	maxCapLen      = 32
+)
+
+// ownCaps is what this build advertises. A feature adds its cap with
+// AdvertiseCap once it is wired, so a cap is never a promise. A capability
+// belongs to the binary, not to a session.
+var (
+	capsMu  sync.Mutex
+	ownCaps = map[string]struct{}{CapNames: {}}
+)
+
+// AdvertiseCap adds a capability to every handshake and registration sent from
+// now on. Idempotent. Called once by the package that implements the feature.
+func AdvertiseCap(c string) {
+	c = strings.TrimSpace(c)
+	if c == "" {
+		return
+	}
+	capsMu.Lock()
+	ownCaps[c] = struct{}{}
+	capsMu.Unlock()
+}
+
+// OwnCaps returns the capabilities this build advertises, sorted so the wire
+// form is stable.
+func OwnCaps() []string {
+	capsMu.Lock()
+	out := make([]string, 0, len(ownCaps))
+	for c := range ownCaps {
+		out = append(out, c)
+	}
+	capsMu.Unlock()
+	sort.Strings(out)
+	return out
+}
+
+// ErrPeerTooOld is returned when the peer's flight carries no committed cipher,
+// as from every build before 0.5.0. The text is a sentence the UI shows.
+//
+//nolint:staticcheck // ST1005: user-facing sentence, shown as is.
+var ErrPeerTooOld = errors.New("Your friend's KeibiDrop is older than 0.5.0; ask them to update.")
+
+// ErrUnknownCipher is returned when the peer committed a suite this build
+// cannot run. No key derived here would read its flight, so fail at the
+// handshake, not at the first encrypted byte.
+var ErrUnknownCipher = errors.New("peer committed a cipher suite this build does not support")
+
 // Inbound handshake bounds. Two phases, because a silent peer and a slow peer deserve
 // different budgets: a connect-and-hold never speaks, so rejecting it fast keeps an accept
 // window usable for real peers, while a peer that is already talking gets room to finish.
 // Vars, not consts, so tests can shrink them.
 var (
-	firstByteTimeout        = 3 * time.Second
-	inboundHandshakeTimeout = 30 * time.Second
+	firstByteTimeout        = seam.New(3 * time.Second)
+	inboundHandshakeTimeout = seam.New(30 * time.Second)
 )
 
 // DirectDialTimeout bounds a direct dial to the peer's listener. A joiner whose
@@ -47,7 +136,30 @@ const mixedLegAck = 0x4B
 
 // mixedAckTimeout bounds each side's wait for the other's byte. A live peer answers
 // within a round trip; silence is treated as a failed dial or a failed accept.
-var mixedAckTimeout = 5 * time.Second
+var mixedAckTimeout = seam.New(5 * time.Second)
+
+// ReverseLegHello opens a local-mode joiner's second dial when the creator
+// cannot dial back; the creator runs its outbound handshake on it. The sniff
+// tells its five bytes from a handshake (zero length byte) and a key exchange.
+var ReverseLegHello = [5]byte{'K', 'D', 'R', 'L', '1'}
+
+// RoleSwapHello opens a local-mode creator's dial to a joiner that cannot reach
+// it: the key exchange runs on it and the sides swap roles. Sniffed like
+// ReverseLegHello.
+var RoleSwapHello = [5]byte{'K', 'D', 'S', 'W', '1'}
+
+// PerformOutboundHandshakeWithin is PerformOutboundHandshake with its own dial
+// bound: a creator on the LAN gives up on a dial back in seconds, where an
+// internet dial waits DirectDialTimeout.
+func PerformOutboundHandshakeWithin(session *Session, remoteAddr string, timeout time.Duration) error {
+	logger := session.logger.With("phase", "outbound-handshake")
+	conn, err := DialWithStableAddr("tcp", remoteAddr, timeout, logger)
+	if err != nil {
+		logger.Error("Failed to dial", "addr", remoteAddr, "error", err)
+		return fmt.Errorf("failed to connect to %s: %w", remoteAddr, err)
+	}
+	return performOutboundHandshake(session, conn, true)
+}
 
 // ErrNoMixedAck says the other side never took the direct leg. The joiner falls
 // back to the bridge for both legs as after a failed dial; the creator's accept loop
@@ -75,6 +187,115 @@ type PeerHandshakeMessage struct {
 	// Older peers omit them, which decodes as false and keeps the old behaviour.
 	InboundBlocked bool `json:"inbound_blocked,omitempty"`
 	MixedLegs      bool `json:"mixed_legs,omitempty"`
+	// ReverseLeg says the sender dials again when the receiver's dial back
+	// fails (local mode, no bridge). Advisory and plaintext; an older peer
+	// omits it.
+	ReverseLeg bool `json:"reverse_leg,omitempty"`
+	// Version, Caps, Name and Kind are advisory, plaintext and not bound into
+	// the key: a flipped name changes only the UI, a stripped cap only its
+	// feature. 0.5.x peers omit them; Version 0 reads as version 1.
+	Version int      `json:"version,omitempty"`
+	Caps    []string `json:"caps,omitempty"`
+	Name    string   `json:"name,omitempty"`
+	Kind    string   `json:"kind,omitempty"`
+	// Boot is the sender's per-start id: a new one on a reconnect means it
+	// restarted, so the receiver resends. Not bound into the key: a flipped
+	// value costs one re-send or a missed one.
+	Boot string `json:"boot,omitempty"`
+}
+
+// MaxPeerBootLen is the length of a per-start id: 16 random bytes in hex.
+const MaxPeerBootLen = 32
+
+// NewBootID returns a fresh per-start id (Session.OwnBoot).
+func NewBootID() string {
+	var b [MaxPeerBootLen / 2]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// CleanPeerBoot returns boot when it is 1 to MaxPeerBootLen lower-case hex
+// digits, else "": the id is only compared, never shown, so anything else is
+// read as no id.
+func CleanPeerBoot(boot string) string {
+	if boot == "" || len(boot) > MaxPeerBootLen {
+		return ""
+	}
+	for i := 0; i < len(boot); i++ {
+		if c := boot[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return ""
+		}
+	}
+	return boot
+}
+
+// CleanPeerName makes name printable and short: control characters dropped,
+// white space folded, trimmed, cut at MaxPeerNameLen runes. A name is the
+// peer's own claim and never feeds a decision.
+func CleanPeerName(name string) string {
+	var b strings.Builder
+	space := false
+	n := 0
+	for _, r := range name {
+		switch {
+		case unicode.IsSpace(r): // before IsControl: a tab or a newline is both
+			space = b.Len() > 0
+			continue
+		case unicode.IsControl(r):
+			continue
+		}
+		if n >= MaxPeerNameLen {
+			break
+		}
+		if space {
+			if n+1 >= MaxPeerNameLen {
+				break
+			}
+			b.WriteByte(' ')
+			n++
+			space = false
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
+}
+
+// CleanPeerKind returns kind lower-cased when it is one this build knows, else
+// the empty string, so a consumer never switches on an arbitrary word.
+func CleanPeerKind(kind string) string {
+	switch k := strings.ToLower(strings.TrimSpace(kind)); k {
+	case KindDesktop, KindPhone, KindNAS, KindBrowser, KindHeadless:
+		return k
+	}
+	return ""
+}
+
+// cleanPeerCaps bounds the caps list on receipt: at most maxPeerCaps entries of
+// at most maxCapLen bytes, trimmed, empties and duplicates dropped, sorted.
+// Unknown caps are kept: a newer peer may name one this build does not know.
+func cleanPeerCaps(caps []string) []string {
+	if len(caps) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(caps))
+	out := make([]string, 0, len(caps))
+	for _, c := range caps {
+		c = strings.TrimSpace(c)
+		if c == "" || len(c) > maxCapLen {
+			continue
+		}
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		out = append(out, c)
+		if len(out) == maxPeerCaps {
+			break
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // keyUpdateBinding returns a fixed, domain-separated tag for the sender's advertised in-band
@@ -94,7 +315,7 @@ func keyUpdateBinding(on bool) []byte {
 // The peer dialed us, so its first byte is due within a round trip: accept sites
 // get the short default budget.
 func PerformInboundHandshake(session *Session, conn net.Conn) error {
-	return PerformInboundHandshakeWait(session, conn, firstByteTimeout)
+	return PerformInboundHandshakeWait(session, conn, firstByteTimeout.Load())
 }
 
 // PerformInboundHandshakeWait is the wait-for-peer variant for the bridge legs, where
@@ -121,7 +342,7 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 	}
 	// The peer is talking, so give the rest of the exchange room to finish. Cleared
 	// on success below, because the conn then becomes the long-lived transport.
-	_ = conn.SetDeadline(time.Now().Add(inboundHandshakeTimeout))
+	_ = conn.SetDeadline(time.Now().Add(inboundHandshakeTimeout.Load()))
 
 	msgLen := binary.BigEndian.Uint32(lenBuf[:])
 	if msgLen > 64*1024 { // sanity limit: 64 KiB
@@ -161,9 +382,12 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 	}
 
 	if session.ExpectedPeerFingerprint == "TOFU" {
-		logger.Info("Local mode: accepting peer fingerprint (TOFU)", "fingerprint", computed)
-		session.SetExpectedPeerFingerprint(computed)
-	} else if subtle.ConstantTimeCompare([]byte(computed), []byte(session.ExpectedPeerFingerprint)) != 1 {
+		// Local mode pins the code at the gated key exchange, before this
+		// handshake. A marker still here means no gate ran: refuse.
+		logger.Error("Fingerprint mismatch: no code pinned before the handshake")
+		return fmt.Errorf("fingerprint mismatch: got %s, no code pinned before the handshake", computed)
+	}
+	if subtle.ConstantTimeCompare([]byte(computed), []byte(session.ExpectedPeerFingerprint)) != 1 {
 		logger.Error("Fingerprint mismatch")
 		return fmt.Errorf("fingerprint mismatch: got %s, expected %s", computed, session.ExpectedPeerFingerprint)
 	}
@@ -181,6 +405,7 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 	session.PeerSupportsKeyUpdate = msg.KeyUpdate
 	session.PeerInboundBlocked = msg.InboundBlocked
 	session.PeerMixedLegs = msg.MixedLegs
+	session.PeerReverseLeg = msg.ReverseLeg
 
 	seed1tr, ok := msg.EncSeeds["x25519"]
 	if !ok {
@@ -216,37 +441,32 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 		return err
 	}
 
-	// Negotiate cipher suite. This inbound connection carries the PEER's outbound, encrypted with the one
-	// suite the peer committed. A peer that speaks the explicit cipher field names that suite, so we adopt
-	// it directly: exact, and it lets us decrypt even a suite our own preference list does not advertise
-	// (a wasm browser prefers ChaCha20-Poly1305 yet must read a native peer's AES-256-GCM, which it runs in
-	// software). A declared suite overrides any locally pre-set guess (e.g. a creator that optimistically
-	// pre-set AES before seeing the peer). A legacy peer (no cipher field) keeps the old behavior:
-	// NegotiateCipher over the advertised lists, with a pre-set/locked suite winning. An unknown declared
-	// value is ignored (falls back to negotiation) so a malformed field cannot select an unsupported cipher.
-	peerCiphers := make([]kbc.CipherSuite, len(msg.SupportedCiphers))
-	for i, c := range msg.SupportedCiphers {
-		peerCiphers[i] = kbc.CipherSuite(c)
-	}
-	if len(peerCiphers) == 0 {
-		peerCiphers = []kbc.CipherSuite{kbc.CipherChaCha20}
-	}
+	// This inbound carries the peer's outbound in the suite it named: adopt it,
+	// even one our list lacks. No cipher means a build before 0.5.0, refused
+	// after the fingerprint check (ErrPeerTooOld), as is an unknown suite.
 	declared := kbc.CipherSuite(msg.Cipher)
-	session.PeerDeclaredCipher = kbc.IsKnownCipher(declared)
-	var suite kbc.CipherSuite
-	session.CipherMu.Lock()
 	switch {
-	case kbc.IsKnownCipher(declared):
-		suite = declared
-		session.CipherSuite = suite
-	case session.CipherSuite == "":
-		suite = kbc.NegotiateCipher(kbc.SupportedCiphers(), peerCiphers)
-		session.CipherSuite = suite
-	default:
-		suite = session.CipherSuite
+	case msg.Cipher == "":
+		logger.Warn("Peer declared no cipher: a build older than 0.5.0", "peer-offered", msg.SupportedCiphers)
+		return ErrPeerTooOld
+	case !kbc.IsKnownCipher(declared):
+		logger.Warn("Peer committed an unsupported cipher", "peer-declared", msg.Cipher)
+		return fmt.Errorf("%w: %q", ErrUnknownCipher, msg.Cipher)
 	}
+	suite := declared
+	session.CipherMu.Lock()
+	session.CipherSuite = suite
 	session.CipherMu.Unlock()
-	logger.Info("Cipher negotiated", "suite", suite, "peer-declared", msg.Cipher, "peer-offered", msg.SupportedCiphers, "hardware-aes", kbc.HasHardwareAES())
+
+	// What the peer says about itself. A 0.5.0 or 0.5.1 peer sends no version
+	// field; its declared cipher is what makes it version 1.
+	version := msg.Version
+	if version == 0 {
+		version = ProtocolVersion1
+	}
+	session.SetPeerInfo(version, msg.Caps, msg.Name, msg.Kind)
+	session.SetPeerBoot(msg.Boot)
+	logger.Info("Cipher adopted", "suite", suite, "peer-version", version, "peer-caps", msg.Caps, "peer-kind", CleanPeerKind(msg.Kind), "hardware-aes", kbc.HasHardwareAES())
 
 	// Bind the peer's advertised key-update capability into the key so a relay that strips the
 	// plaintext handshake bit derives a different key here (fail-closed).
@@ -258,8 +478,9 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 
 	session.SEKInbound = inboundKey
 
-	// QUIC control-channel key from the extra seeds in the same payload. Optional: an
-	// older peer sends none, and we simply do not bring up the QUIC channel.
+	// QUIC control-channel key from the extra seeds in the same payload.
+	// Optional: a browser peer sends none (OwnNoQUIC), and we simply do not
+	// bring up the QUIC channel.
 	quicInboundKey, err := deriveQUICInboundKey(session, msg.EncSeeds, suite)
 	if err != nil {
 		logger.Error("Failed to derive quic inbound key", "error", err)
@@ -267,8 +488,9 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 	}
 	session.SEKInboundQUIC = quicInboundKey
 
-	// Wait for user to confirm out-of-band fingerprint
-	logger.Info("Peer fingerprint verified, awaiting user confirmation", "peer-port", session.PeerPort)
+	// No user confirmation step here yet: the registered fingerprint is the
+	// trust.
+	logger.Info("Peer fingerprint verified", "peer-port", session.PeerPort)
 
 	// A joiner that keeps this leg needs to know we took it, and we need to know it
 	// is still there before we keep it (see mixedLegAck).
@@ -277,11 +499,12 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 			logger.Error("Failed to acknowledge the direct leg", "error", err)
 			return fmt.Errorf("write leg ack: %w", err)
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(mixedAckTimeout))
+		ackWait := mixedAckTimeout.Load()
+		_ = conn.SetReadDeadline(time.Now().Add(ackWait))
 		var back [1]byte
 		if _, err := io.ReadFull(conn, back[:]); err != nil || back[0] != mixedLegAck {
 			logger.Info("Joiner is not there for the direct leg", "error", err)
-			return fmt.Errorf("%w within %s: %v", ErrNoMixedAck, mixedAckTimeout, err)
+			return fmt.Errorf("%w within %s: %v", ErrNoMixedAck, ackWait, err)
 		}
 	}
 
@@ -310,9 +533,205 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 }
 
 // keyExchangeMessage is the plaintext message used for local-mode key pre-exchange.
+// MaxKeyExchangeBytes bounds Local mode's plaintext key message, read before
+// any authentication. The real message is about 2 KB; the PQC handshake caps
+// its own at the same 64 KiB.
+const MaxKeyExchangeBytes = 64 << 10
+
+// ErrKeyExchangeTooLarge refuses a key message past MaxKeyExchangeBytes.
+var ErrKeyExchangeTooLarge = errors.New("key exchange message is larger than 64 KiB")
+
+// DecodeKeyExchange decodes one key message from r and reads at most
+// MaxKeyExchangeBytes of it.
+func DecodeKeyExchange(r io.Reader, v any) error {
+	lr := &io.LimitedReader{R: r, N: MaxKeyExchangeBytes + 1}
+	if err := json.NewDecoder(lr).Decode(v); err != nil {
+		if lr.N <= 0 {
+			return ErrKeyExchangeTooLarge
+		}
+		return err
+	}
+	return nil
+}
+
 type keyExchangeMessage struct {
 	PublicKeys map[string]string `json:"public_keys"`
 	Port       int               `json:"port"`
+	// Confirm: this side sends its decision after the keys (LocalKeyStream), so
+	// both people decide at once, each with the other's safety words on screen.
+	// Older builds leave it out and ignore it.
+	Confirm bool `json:"confirm,omitempty"`
+	// Busy: the creator is pairing with another device and nothing follows. A
+	// current joiner stops with ErrPeerBusy; an older one fails on the missing
+	// keys.
+	Busy bool `json:"busy,omitempty"`
+}
+
+// keyDecision follows the keys when both key messages carry Confirm: whether
+// this side's person (or its trust policy) accepted the other device.
+type keyDecision struct {
+	Decision string `json:"decision"`
+}
+
+// The two decisions of a local pairing.
+const (
+	decisionAccept  = "accept"
+	decisionDecline = "decline"
+	// decisionBusy: this side picked another device. An older peer reads it as
+	// an unknown decision, ErrPeerEndedPairing.
+	decisionBusy = "busy"
+)
+
+// ErrPeerDeclined ends a local pairing that the other device declined.
+//
+//nolint:staticcheck // ST1005: user-facing sentence, shown as is.
+var ErrPeerDeclined = errors.New("The other device declined the pairing.")
+
+// ErrPeerEndedPairing ends a local pairing whose other side closed the
+// connection before it sent its decision.
+//
+//nolint:staticcheck // ST1005: user-facing sentence, shown as is.
+var ErrPeerEndedPairing = errors.New("The other device ended the pairing.")
+
+// ErrPeerBusy ends a pairing whose other device picked another device to
+// connect with.
+//
+//nolint:staticcheck // ST1005: user-facing sentence, shown as is.
+var ErrPeerBusy = errors.New("The other device is connecting with someone else. Try again in a moment.")
+
+// LocalKeyStream is a local key exchange on one connection, past the keys. One
+// decoder reads every message of it: a decision sent right after the keys
+// would otherwise be lost to a fresh decoder's read-ahead.
+type LocalKeyStream struct {
+	conn net.Conn
+	dec  *json.Decoder
+	// Confirm: both key messages asked for the decisions that follow the keys.
+	Confirm bool
+	// peer is the other side's key message, kept for StorePeerKeys when the
+	// exchange was held (ExchangeKeysLocalHeld).
+	peer keyExchangeMessage
+}
+
+// ExchangeKeysLocal exchanges public keys as ExchangePublicKeysLocal does and
+// offers the decisions that follow. The creator offers them only to a joiner
+// that asked, so an older joiner reads nothing unexpected.
+func ExchangeKeysLocal(session *Session, conn net.Conn, isInitiator bool) (*LocalKeyStream, error) {
+	return exchangeKeysLocal(session, conn, isInitiator, true)
+}
+
+// ExchangeKeysLocalHeld is the creator's ExchangeKeysLocal while the person
+// chooses between devices: our keys go out, but the other device's keys stay
+// out of the session until StorePeerKeys.
+func ExchangeKeysLocalHeld(session *Session, conn net.Conn) (*LocalKeyStream, error) {
+	return exchangeKeysLocal(session, conn, false, false)
+}
+
+// StorePeerKeys stores the keys a held exchange read, once its device is the
+// one the person picked.
+func (ks *LocalKeyStream) StorePeerKeys(session *Session) error {
+	if session == nil {
+		return fmt.Errorf("nil session")
+	}
+	return storePeerKeysFromExchange(session, session.logger.With("phase", "local-key-exchange"), ks.peer)
+}
+
+func exchangeKeysLocal(session *Session, conn net.Conn, isInitiator, store bool) (*LocalKeyStream, error) {
+	if session == nil || session.OwnKeys == nil {
+		return nil, fmt.Errorf("nil session or keys")
+	}
+	logger := session.logger.With("phase", "local-key-exchange")
+	own := keyExchangeMessage{
+		PublicKeys: map[string]string{
+			"x25519": encodeBase64(session.OwnKeys.X25519Public.Bytes()),
+			"mlkem":  encodeBase64(session.OwnKeys.MlKemPublic.Bytes()),
+		},
+		Port:    session.DefaultInboundPort,
+		Confirm: true,
+	}
+	lr := &io.LimitedReader{R: conn, N: MaxKeyExchangeBytes + 1}
+	ks := &LocalKeyStream{conn: conn, dec: json.NewDecoder(lr)}
+	readPeer := func() (keyExchangeMessage, error) {
+		var m keyExchangeMessage
+		if err := ks.dec.Decode(&m); err != nil {
+			if lr.N <= 0 {
+				return m, ErrKeyExchangeTooLarge
+			}
+			return m, fmt.Errorf("failed to read peer key exchange: %w", err)
+		}
+		return m, nil
+	}
+	if isInitiator {
+		if err := json.NewEncoder(conn).Encode(own); err != nil {
+			return nil, fmt.Errorf("failed to send key exchange: %w", err)
+		}
+		peer, err := readPeer()
+		if err != nil {
+			return nil, err
+		}
+		if peer.Busy {
+			return nil, ErrPeerBusy
+		}
+		if err := storePeerKeysFromExchange(session, logger, peer); err != nil {
+			return nil, err
+		}
+		ks.Confirm = peer.Confirm
+		return ks, nil
+	}
+	peer, err := readPeer()
+	if err != nil {
+		return nil, err
+	}
+	if store {
+		if err := storePeerKeysFromExchange(session, logger, peer); err != nil {
+			return nil, err
+		}
+	}
+	ks.peer = peer
+	own.Confirm = peer.Confirm
+	if err := json.NewEncoder(conn).Encode(own); err != nil {
+		return nil, fmt.Errorf("failed to send key exchange: %w", err)
+	}
+	ks.Confirm = peer.Confirm
+	return ks, nil
+}
+
+// SendDecision writes this side's decision.
+func (ks *LocalKeyStream) SendDecision(accept bool) error {
+	d := keyDecision{Decision: decisionDecline}
+	if accept {
+		d.Decision = decisionAccept
+	}
+	return json.NewEncoder(ks.conn).Encode(d)
+}
+
+// SendBusy tells the other device that this side picked another one.
+func (ks *LocalKeyStream) SendBusy() error {
+	return json.NewEncoder(ks.conn).Encode(keyDecision{Decision: decisionBusy})
+}
+
+// SendLocalBusy answers a joiner whose keys were read but not answered: the
+// creator is pairing with another device.
+func SendLocalBusy(conn net.Conn) error {
+	return json.NewEncoder(conn).Encode(keyExchangeMessage{Busy: true})
+}
+
+// ReadDecision reads the other side's decision: nil for an accept,
+// ErrPeerDeclined for a decline, ErrPeerEndedPairing when the connection ends
+// first. No deadline: the caller closes the connection to end the wait.
+func (ks *LocalKeyStream) ReadDecision() error {
+	var d keyDecision
+	if err := ks.dec.Decode(&d); err != nil {
+		return fmt.Errorf("%w (%v)", ErrPeerEndedPairing, err)
+	}
+	switch d.Decision {
+	case decisionAccept:
+		return nil
+	case decisionDecline:
+		return ErrPeerDeclined
+	case decisionBusy:
+		return ErrPeerBusy
+	}
+	return fmt.Errorf("%w (unknown decision %q)", ErrPeerEndedPairing, d.Decision)
 }
 
 // ExchangePublicKeysLocal performs a plaintext exchange of public keys over conn.
@@ -338,7 +757,7 @@ func ExchangePublicKeysLocal(session *Session, conn net.Conn, isInitiator bool) 
 			return fmt.Errorf("failed to send key exchange: %w", err)
 		}
 		var peerMsg keyExchangeMessage
-		if err := json.NewDecoder(conn).Decode(&peerMsg); err != nil {
+		if err := DecodeKeyExchange(conn, &peerMsg); err != nil {
 			return fmt.Errorf("failed to read peer key exchange: %w", err)
 		}
 		return storePeerKeysFromExchange(session, logger, peerMsg)
@@ -346,7 +765,7 @@ func ExchangePublicKeysLocal(session *Session, conn net.Conn, isInitiator bool) 
 
 	// Responder: read peer's keys first, then send ours
 	var peerMsg keyExchangeMessage
-	if err := json.NewDecoder(conn).Decode(&peerMsg); err != nil {
+	if err := DecodeKeyExchange(conn, &peerMsg); err != nil {
 		return fmt.Errorf("failed to read peer key exchange: %w", err)
 	}
 	if err := storePeerKeysFromExchange(session, logger, peerMsg); err != nil {
@@ -392,13 +811,7 @@ func storePeerKeysFromExchange(session *Session, logger *slog.Logger, msg keyExc
 // direct leg: the one a joiner may keep while its inbound rides the bridge, so the
 // MixedLegs intent and the leg acknowledgement travel here and nowhere else.
 func PerformOutboundHandshake(session *Session, remoteAddr string) error {
-	logger := session.logger.With("phase", "outbound-handshake")
-	conn, err := DialWithStableAddr("tcp", remoteAddr, DirectDialTimeout, logger)
-	if err != nil {
-		logger.Error("Failed to dial", "addr", remoteAddr, "error", err)
-		return fmt.Errorf("failed to connect to %s: %w", remoteAddr, err)
-	}
-	return performOutboundHandshake(session, conn, true)
+	return PerformOutboundHandshakeWithin(session, remoteAddr, DirectDialTimeout)
 }
 
 // PerformOutboundHandshakeOnConn sends the PQC handshake on an existing connection.
@@ -451,8 +864,9 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 	// peer keys and carried in this SAME payload so the handshake gains no round trip. Derives
 	// an independent key, so the QUIC channel never shares key + nonce space with TCP.
 	// A peer that cannot hold up the QUIC end (a browser: no raw UDP, so no relayed UDP room)
-	// sends none, which is exactly how an older peer looks, and the far side stays TCP-only
-	// instead of re-registering UDP rooms every 30 s for nobody.
+	// sends none, and the far side stays TCP-only instead of re-registering UDP
+	// rooms for nobody. Desktop builds from 0.5.0 on send them, so no seeds
+	// means a browser.
 	var encQuicSeed1X25519, encQuicSeed2MLKEM []byte
 	if !session.OwnNoQUIC {
 		quicSeed1 := kbc.GenerateSeed()
@@ -503,6 +917,12 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 		KeyUpdate:        own,
 		InboundBlocked:   session.OwnInboundBlocked,
 		MixedLegs:        session.OwnMixedLegs && directLeg,
+		ReverseLeg:       session.OwnReverseLeg,
+		Version:          ProtocolVersion,
+		Caps:             OwnCaps(),
+		Name:             CleanPeerName(session.OwnName),
+		Kind:             CleanPeerKind(session.OwnKind),
+		Boot:             CleanPeerBoot(session.OwnBoot),
 	}
 
 	// Write handshake: 4-byte big-endian length prefix, then JSON payload.
@@ -528,12 +948,13 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 	// says the bytes left. A joiner about to keep this leg as its only outbound
 	// needs more than that, and reads the creator's one-byte acknowledgement.
 	if msg.MixedLegs {
-		_ = conn.SetReadDeadline(time.Now().Add(mixedAckTimeout))
+		ackWait := mixedAckTimeout.Load()
+		_ = conn.SetReadDeadline(time.Now().Add(ackWait))
 		var ack [1]byte
 		if _, err := io.ReadFull(conn, ack[:]); err != nil || ack[0] != mixedLegAck {
 			_ = conn.Close()
 			logger.Info("Creator did not take the direct leg", "error", err)
-			return fmt.Errorf("%w within %s: %v", ErrNoMixedAck, mixedAckTimeout, err)
+			return fmt.Errorf("%w within %s: %v", ErrNoMixedAck, ackWait, err)
 		}
 		_ = conn.SetReadDeadline(time.Time{})
 		if _, err := conn.Write([]byte{mixedLegAck}); err != nil {
@@ -558,12 +979,13 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 // deriveQUICInboundKey derives the QUIC control-channel inbound key from the extra "*_quic"
 // seeds an outbound handshake carries in its payload. Reuses the EXACT decapsulation the
 // primary inbound path uses; only the seed fields differ. Returns (nil, nil) when the peer sent
-// no QUIC seeds (an older build), so the caller degrades to a TCP-only session.
+// no QUIC seeds (a browser, which has no UDP), so the caller degrades to a
+// TCP-only session.
 func deriveQUICInboundKey(session *Session, encSeeds map[string]string, suite kbc.CipherSuite) ([]byte, error) {
 	x25519b64, ok1 := encSeeds["x25519_quic"]
 	mlkemb64, ok2 := encSeeds["mlkem_quic"]
 	if !ok1 || !ok2 {
-		return nil, nil // older peer: no QUIC control channel
+		return nil, nil // a peer with no QUIC end: no QUIC control channel
 	}
 	encX, err := decodeBase64(x25519b64)
 	if err != nil {
@@ -632,9 +1054,11 @@ func FinalizeInboundSession(session *Session, conn net.Conn, encSeeds map[string
 	}
 
 	// === Step 3: Derive KEK ===
+	// The inbound handshake that ran before this adopted the peer's declared
+	// suite; a guess here would be the pre-0.5.0 negotiation in another coat.
 	suite := session.CipherSuite
 	if suite == "" {
-		suite = kbc.CipherChaCha20
+		return fmt.Errorf("no cipher suite adopted before finalize: %w", ErrPeerTooOld)
 	}
 	// Bind the peer's advertised key-update capability (learned by the preceding inbound
 	// handshake) into the key; must match the dialer's outbound binding.

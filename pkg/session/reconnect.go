@@ -337,7 +337,7 @@ func (r *ReconnectManager) reconnectBridge(logger *slog.Logger, initiator bool) 
 		}
 		// Bridge leg: the peer arrives on its own reconnect cadence, so give the
 		// first byte the full handshake bound instead of the accept-site default.
-		if err := PerformInboundHandshakeWait(r.session, inConn, inboundHandshakeTimeout); err != nil {
+		if err := PerformInboundHandshakeWait(r.session, inConn, inboundHandshakeTimeout.Load()); err != nil {
 			_ = inConn.Close()
 			return fmt.Errorf("bridge inbound handshake: %w", err)
 		}
@@ -371,7 +371,7 @@ func (r *ReconnectManager) reconnectBridge(logger *slog.Logger, initiator bool) 
 		r.dropOutboundLeg(outConn)
 		return fmt.Errorf("bridge dial (inbound): %w", err)
 	}
-	if err := PerformInboundHandshakeWait(r.session, inConn, inboundHandshakeTimeout); err != nil {
+	if err := PerformInboundHandshakeWait(r.session, inConn, inboundHandshakeTimeout.Load()); err != nil {
 		_ = inConn.Close()
 		r.dropOutboundLeg(outConn)
 		return fmt.Errorf("bridge inbound handshake: %w", err)

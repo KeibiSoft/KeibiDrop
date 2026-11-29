@@ -11,6 +11,7 @@ import (
 
 	bindings "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/codec"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -94,7 +95,7 @@ func (rfs *ImplRemoteFileStream) ReadAt(ctx context.Context, offset int64, size 
 		return nil, mapReadErr(err)
 	}
 
-	return resp.Data, nil
+	return codec.Unpack(resp.Data, resp.Frames)
 }
 
 func (rfs *ImplRemoteFileStream) Close() error {
@@ -189,7 +190,11 @@ func (r *implStreamFileReceiver) Recv() (data []byte, offset uint64, totalSize u
 		}
 		return nil, 0, 0, err
 	}
-	return resp.Data, resp.Offset, resp.TotalSize, nil
+	data, err = codec.Unpack(resp.Data, resp.Frames)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return data, resp.Offset, resp.TotalSize, nil
 }
 
 // mapBatchErr maps Unimplemented to the typed sentinel, so the filesystem layer
@@ -206,8 +211,14 @@ func mapBatchErr(err error) error {
 // latency-sensitive on-demand reads. An older peer surfaces
 // ErrBatchUnsupported at the first Recv, not at open.
 func (sp *ImplFileStreamProvider) ReadBatch(ctx context.Context, paths []string, maxBytes uint64) (types.BatchFrameReceiver, error) {
+	return sp.ReadBatchHeads(ctx, paths, maxBytes, 0)
+}
+
+// ReadBatchHeads is ReadBatch with each file capped at its first maxFileBytes
+// (0: whole files).
+func (sp *ImplFileStreamProvider) ReadBatchHeads(ctx context.Context, paths []string, maxBytes, maxFileBytes uint64) (types.BatchFrameReceiver, error) {
 	stream, err := preferBulk(sp, func(c bindings.KeibiServiceClient) (bindings.KeibiService_ReadBatchClient, error) {
-		return c.ReadBatch(ctx, &bindings.ReadBatchRequest{Paths: paths, MaxBytes: maxBytes})
+		return c.ReadBatch(ctx, &bindings.ReadBatchRequest{Paths: paths, MaxBytes: maxBytes, MaxFileBytes: maxFileBytes})
 	})
 	if err != nil {
 		return nil, mapBatchErr(err)
@@ -227,10 +238,14 @@ func (r *implBatchFrameReceiver) Recv() (types.BatchFrame, error) {
 		}
 		return types.BatchFrame{}, mapBatchErr(err)
 	}
+	data, err := codec.Unpack(resp.Data, resp.Frames)
+	if err != nil {
+		return types.BatchFrame{}, err
+	}
 	return types.BatchFrame{
 		Path:      resp.Path,
 		Offset:    resp.Offset,
-		Data:      resp.Data,
+		Data:      data,
 		TotalSize: resp.TotalSize,
 		FileDone:  resp.FileDone,
 		ErrCode:   resp.ErrCode,

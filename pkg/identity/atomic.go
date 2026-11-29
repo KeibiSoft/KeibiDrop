@@ -25,6 +25,11 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 	if err := os.WriteFile(tmpPath, data, mode); err != nil {
 		return fmt.Errorf("atomic write: write tmp file: %w", err)
 	}
+	// Before the rename: the file is private from the moment it has its name.
+	if err := restrictToOwner(tmpPath, mode); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("atomic write: %w", err)
+	}
 
 	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath) // best-effort cleanup

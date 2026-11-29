@@ -39,7 +39,7 @@ func newAutoConnectTestKD(t *testing.T) *KeibiDrop {
 	t.Helper()
 	ab, err := identity.LoadAddressBook(t.TempDir(), nil) // no file yet: empty book
 	require.NoError(t, err)
-	require.NoError(t, ab.Add("dataset-box", "FP-AAAA-BBBB"))
+	require.NoError(t, ab.Add("dataset-box", peerCodeN(1)))
 	kd := newBareKD()
 	kd.AddressBook = ab
 	return kd
@@ -50,15 +50,15 @@ func TestResolveContact_ByNameAndFingerprint(t *testing.T) {
 
 	fp, err := kd.ResolveContact("dataset-box")
 	require.NoError(t, err)
-	require.Equal(t, "FP-AAAA-BBBB", fp)
+	require.Equal(t, peerCodeN(1), fp)
 
 	fp, err = kd.ResolveContact("DATASET-BOX") // case-insensitive name
 	require.NoError(t, err)
-	require.Equal(t, "FP-AAAA-BBBB", fp)
+	require.Equal(t, peerCodeN(1), fp)
 
-	fp, err = kd.ResolveContact("FP-AAAA-BBBB") // fingerprint form
+	fp, err = kd.ResolveContact(peerCodeN(1)) // fingerprint form
 	require.NoError(t, err)
-	require.Equal(t, "FP-AAAA-BBBB", fp)
+	require.Equal(t, peerCodeN(1), fp)
 }
 
 func TestResolveContact_RejectsUnknown(t *testing.T) {

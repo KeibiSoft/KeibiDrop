@@ -11,15 +11,17 @@ on:
     tags:
       - 'v*'
 
+# Read only by default; a job that needs more says so (build, container,
+# publish).
 permissions:
-  contents: write
-  # The Windows build signs through Azure Artifact Signing with a federated
-  # (OIDC) credential, no stored secret: azure/login needs an id token.
-  id-token: write
+  contents: read
 
 jobs:
   build:
     strategy:
+      # A failed build does not cancel the others, so every system reports.
+      # publish still needs all of them.
+      fail-fast: false
       matrix:
         include:
           - os: macos-15
@@ -46,6 +48,11 @@ jobs:
 
     runs-on: ${{ matrix.os }}
     name: Build ${{ matrix.name }}
+    # The Windows build signs through Azure Artifact Signing with a federated
+    # (OIDC) credential, no stored secret: azure/login needs an id token.
+    permissions:
+      contents: read
+      id-token: write
     # The Azure federated credential is bound to this environment name (the
     # subject repo:KeibiSoft/KeibiDrop:environment:release), so every tag can
     # sign without a credential per tag. GitHub creates the environment on
@@ -53,10 +60,14 @@ jobs:
     environment: release
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
+      # The outputs feed the action inputs below; the scripts read the same
+      # values from the environment (RELEASE_VERSION, RELEASE_COMMIT), so no
+      # step pastes an expression into a shell line.
       - name: Set version from tag
         id: version
         shell: bash
@@ -64,43 +75,58 @@ jobs:
           TAG="${GITHUB_REF#refs/tags/}"
           VERSION="${TAG#v}"
           COMMIT=$(git rev-parse --short HEAD)
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "commit=$COMMIT" >> $GITHUB_OUTPUT
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "commit=$COMMIT"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "RELEASE_VERSION=$VERSION"
+            echo "RELEASE_COMMIT=$COMMIT"
+          } >> "$GITHUB_ENV"
 
-      - uses: actions/setup-go@v7
+      # No caches in a release build: a tag run would restore what CI on main
+      # saved, so a poisoned cache could reach the signed files. Modules and
+      # crates come fresh, checked against go.sum and Cargo.lock.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: 'go.mod'
-          cache: true
+          cache: false
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust
-        uses: actions/cache@v6
+      # The commit of the action's master branch; its "stable" branch is that
+      # commit plus a default of toolchain: stable, given here instead.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
         with:
-          path: |
-            rust/target
-            ~/.cargo/registry
-          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}
+          toolchain: stable
 
       - name: Install FUSE dev headers and protoc (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get install -y libfuse-dev libfuse3-dev protobuf-compiler
 
+      # The dmg is checked against the SHA-256 that macFUSE publishes for the
+      # release (macfuse-5.1.3.sha256 on the release page) before it installs.
       - name: Install macFUSE and protoc (macOS)
         if: runner.os == 'macOS'
         run: |
           curl -L -o /tmp/macfuse.dmg "https://github.com/macfuse/macfuse/releases/download/macfuse-5.1.3/macfuse-5.1.3.dmg"
+          echo "e5f80ff8c3df826e997fb786b35125a0c6a672f4bba2770b0def6ba63ca4ef81  /tmp/macfuse.dmg" | shasum -a 256 -c -
           hdiutil attach /tmp/macfuse.dmg -nobrowse -quiet
           sudo installer -pkg "/Volumes/macFUSE/Install macFUSE.pkg" -target /
           hdiutil detach "/Volumes/macFUSE" -quiet
           brew install protobuf
 
+      # Pinned versions, each checked against its package's checksum;
+      # --allow-downgrade keeps the pin over a newer runner copy. WinFsp is the
+      # release the installer bundles; ISCC is found under "Inno Setup 6".
       - name: Install WinFsp and protoc (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          choco install winfsp protoc innosetup zip -y
+          $pkgs = [ordered]@{ winfsp = '2.2.26323'; protoc = '36.2.0'; innosetup = '6.7.1'; zip = '3.0.0.20251001' }
+          foreach ($p in $pkgs.GetEnumerator()) {
+            choco install $p.Key --version $p.Value --allow-downgrade -y
+            if ($LASTEXITCODE -ne 0) { throw "choco install $($p.Key) $($p.Value) failed" }
+          }
           $winfspDir = "C:\Program Files (x86)\WinFsp"
           echo "CPATH=$winfspDir\inc\fuse" >> $env:GITHUB_ENV
           echo "CGO_LDFLAGS=-L$winfspDir\lib" >> $env:GITHUB_ENV
@@ -124,7 +150,7 @@ jobs:
 
       - name: Build Rust UI
         if: runner.os != 'Windows' && matrix.cross != true
-        run: make build-rust VERSION=${{ steps.version.outputs.version }} COMMIT=${{ steps.version.outputs.commit }}
+        run: make build-rust VERSION="$RELEASE_VERSION" COMMIT="$RELEASE_COMMIT"
 
       # See build-rust-windows in the Makefile for why Windows takes the GNU
       # toolchain. package-windows already copies the result into the zip as
@@ -132,19 +158,29 @@ jobs:
       - name: Build Rust UI (Windows)
         if: runner.os == 'Windows'
         shell: bash
-        run: make build-rust-windows VERSION=${{ steps.version.outputs.version }} COMMIT=${{ steps.version.outputs.commit }}
+        run: make build-rust-windows VERSION="$RELEASE_VERSION" COMMIT="$RELEASE_COMMIT"
+
+      # Windows 11's first-level Explorer entry (rust/explorer-command), built
+      # next to the window so the signing step below signs it with the
+      # executables.
+      - name: Build the Explorer menu DLL (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: make build-explorer-command
 
       - name: Set cross-compile env (macOS x86_64 from arm64)
         if: matrix.cross == true && runner.os == 'macOS'
         run: |
-          echo "CGO_ENABLED=1" >> $GITHUB_ENV
-          echo "CGO_CFLAGS=-arch x86_64" >> $GITHUB_ENV
-          echo "CGO_LDFLAGS=-arch x86_64" >> $GITHUB_ENV
+          {
+            echo "CGO_ENABLED=1"
+            echo "CGO_CFLAGS=-arch x86_64"
+            echo "CGO_LDFLAGS=-arch x86_64"
+          } >> "$GITHUB_ENV"
 
       - name: Build Rust UI (cross-compile x86_64)
         if: matrix.cross == true && runner.os == 'macOS'
         run: |
-          GOARCH=amd64 make build-static-rust-bridge VERSION=${{ steps.version.outputs.version }} COMMIT=${{ steps.version.outputs.commit }}
+          GOARCH=amd64 make build-static-rust-bridge VERSION="$RELEASE_VERSION" COMMIT="$RELEASE_COMMIT"
           cd rust && cargo build --release --target x86_64-apple-darwin
           mkdir -p target/release
           cp target/x86_64-apple-darwin/release/keibidrop-rust target/release/keibidrop-rust
@@ -152,16 +188,17 @@ jobs:
       - name: Build CLI and kd
         shell: bash
         run: |
-          VERSION=${{ steps.version.outputs.version }}
-          COMMIT=${{ steps.version.outputs.commit }}
-          GOARCH=${{ matrix.goarch }} make build-cli build-kd VERSION=$VERSION COMMIT=$COMMIT
+          GOARCH=${{ matrix.goarch }} make build-cli build-kd VERSION="$RELEASE_VERSION" COMMIT="$RELEASE_COMMIT"
 
       - name: Build kdmcp (MCP server)
         shell: bash
         run: |
-          VERSION=${{ steps.version.outputs.version }}
-          COMMIT=${{ steps.version.outputs.commit }}
-          GOARCH=${{ matrix.goarch }} make build-kdmcp VERSION=$VERSION COMMIT=$COMMIT
+          GOARCH=${{ matrix.goarch }} make build-kdmcp VERSION="$RELEASE_VERSION" COMMIT="$RELEASE_COMMIT"
+
+      - name: Build kdlink (agent mailbox)
+        shell: bash
+        run: |
+          GOARCH=${{ matrix.goarch }} make build-kdlink VERSION="$RELEASE_VERSION"
 
       - name: Import signing certificate (macOS)
         if: runner.os == 'macOS'
@@ -186,7 +223,7 @@ jobs:
           # The entitlements let the hardened runtime load macFUSE's libfuse,
           # which another Team ID signs. See packaging/macos/KeibiDrop.entitlements.
           ENTITLEMENTS=packaging/macos/KeibiDrop.entitlements
-          for bin in keibidrop-cli kd kdmcp; do
+          for bin in keibidrop-cli kd kdmcp kdlink; do
             if [ -f "$bin" ]; then
               codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" --timestamp "./$bin"
             fi
@@ -201,9 +238,18 @@ jobs:
       # a release before that still ships unsigned as before. Setup:
       # first_launch/WINDOWS-SIGNING-AZURE.html and azure-signing-setup.sh
       # (private); the "Windows signing check" workflow proves the chain.
+      # A tag build must not ship unsigned Windows files: without the variable
+      # every signing step below is skipped and the job still passes.
+      - name: Refuse an unsigned Windows release
+        if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/') && vars.AZURE_SIGNING_PROFILE == ''
+        shell: bash
+        run: |
+          echo "::error::AZURE_SIGNING_PROFILE is not set, so this tag build would ship unsigned Windows files"
+          exit 1
+
       - name: Azure login for Artifact Signing (Windows)
         if: runner.os == 'Windows' && vars.AZURE_SIGNING_PROFILE != ''
-        uses: azure/login@v3
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -211,7 +257,7 @@ jobs:
 
       - name: Sign binaries (Windows, Azure Artifact Signing)
         if: runner.os == 'Windows' && vars.AZURE_SIGNING_PROFILE != ''
-        uses: azure/artifact-signing-action@v2
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
           signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
@@ -220,12 +266,15 @@ jobs:
           # happens before package-windows, and a rename does not disturb an
           # Authenticode signature, so the keibidrop.exe inside the zip stays
           # signed. The window is the file users double-click, so shipping it
-          # unsigned would put SmartScreen in front of exactly that one.
+          # unsigned would put SmartScreen in front of exactly that one. The
+          # Explorer menu DLL is signed here too: Explorer loads it.
           files: |
             ${{ github.workspace }}\kd.exe
             ${{ github.workspace }}\keibidrop-cli.exe
             ${{ github.workspace }}\kdmcp.exe
+            ${{ github.workspace }}\kdlink.exe
             ${{ github.workspace }}\rust\target\release\keibidrop-rust.exe
+            ${{ github.workspace }}\rust\target\release\keibidrop_explorer_command.dll
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -234,7 +283,7 @@ jobs:
         if: runner.os == 'Windows' && vars.AZURE_SIGNING_PROFILE != ''
         shell: pwsh
         run: |
-          $files = @("kd.exe", "keibidrop-cli.exe", "kdmcp.exe", "rust\target\release\keibidrop-rust.exe")
+          $files = @("kd.exe", "keibidrop-cli.exe", "kdmcp.exe", "kdlink.exe", "rust\target\release\keibidrop-rust.exe", "rust\target\release\keibidrop_explorer_command.dll")
           $bad = 0
           foreach ($f in $files) {
             $sig = Get-AuthenticodeSignature -FilePath $f
@@ -248,7 +297,7 @@ jobs:
       - name: Stage kdmcp for download
         shell: bash
         run: |
-          V=${{ steps.version.outputs.version }}
+          V=$RELEASE_VERSION
           P=${{ matrix.goos }}-${{ matrix.goarch }}
           mkdir -p dist
           if [ -f kdmcp.exe ]; then
@@ -256,25 +305,93 @@ jobs:
           else
             cp kdmcp "dist/kdmcp-$V-$P"
           fi
+          if [ -f kdlink.exe ]; then
+            cp kdlink.exe "dist/kdlink-$V-$P.exe"
+          else
+            cp kdlink "dist/kdlink-$V-$P"
+          fi
 
       - name: Package .dmg (macOS, both chips)
         if: matrix.package == 'dmg'
         run: |
-          make package-macos VERSION=${{ steps.version.outputs.version }} GOARCH=${{ matrix.goarch }} CODESIGN_IDENTITY="Developer ID Application: KEIBISOFT S.R.L. (74WXJSBRUQ)"
+          make package-macos VERSION="$RELEASE_VERSION" GOARCH=${{ matrix.goarch }} CODESIGN_IDENTITY="Developer ID Application: KEIBISOFT S.R.L. (74WXJSBRUQ)"
 
       - name: Package .tar.gz
         if: matrix.package != 'zip'
         shell: bash
-        run: make package-tar VERSION=${{ steps.version.outputs.version }} GOARCH=${{ matrix.goarch }}
+        run: make package-tar VERSION="$RELEASE_VERSION" GOARCH=${{ matrix.goarch }}
 
       - name: Package .zip (Windows)
         if: matrix.package == 'zip'
         shell: bash
-        run: make package-windows VERSION=${{ steps.version.outputs.version }}
+        run: make package-windows VERSION="$RELEASE_VERSION"
+
+      # The sparse package that declares the Explorer menu entry, packed with
+      # makeappx and signed like the executables. Its publisher in
+      # appx/AppxManifest.xml must equal the signing certificate's subject.
+      - name: Pack the Explorer menu package (Windows)
+        if: matrix.package == 'zip'
+        shell: bash
+        run: |
+          # The newest SDK's makeappx; the SDK folder names are version numbers.
+          # shellcheck disable=SC2012
+          MK=$(ls "/c/Program Files (x86)/Windows Kits/10/bin/"*/x64/makeappx.exe 2>/dev/null | sort | tail -1)
+          [ -n "$MK" ] || { echo "makeappx.exe not found in the Windows SDK" >&2; exit 1; }
+          make package-explorer-menu VERSION="$RELEASE_VERSION" MAKEAPPX="$MK"
+
+      - name: Sign the Explorer menu package (Windows, Azure Artifact Signing)
+        if: matrix.package == 'zip' && vars.AZURE_SIGNING_PROFILE != ''
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\dist\keibidrop-explorer-menu.msix
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify the Explorer menu package signature (Windows)
+        if: matrix.package == 'zip' && vars.AZURE_SIGNING_PROFILE != ''
+        shell: pwsh
+        run: |
+          $f = "dist\keibidrop-explorer-menu.msix"
+          $sig = Get-AuthenticodeSignature -FilePath $f
+          Write-Host "$f : $($sig.Status) $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne "Valid") { throw "the Explorer menu package is not validly signed" }
+
+      # The installer: the signed executables plus the WinFsp MSI, whose hash
+      # build.sh checks. The setup.exe is signed too: SmartScreen reads its own
+      # signature.
+      - name: Build the installer (Windows)
+        if: matrix.package == 'zip'
+        shell: bash
+        run: installer/windows/build.sh "$RELEASE_VERSION" --dist dist
+
+      - name: Sign the installer (Windows, Azure Artifact Signing)
+        if: matrix.package == 'zip' && vars.AZURE_SIGNING_PROFILE != ''
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\dist\keibidrop-${{ steps.version.outputs.version }}-windows-amd64-setup.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify the installer signature (Windows)
+        if: matrix.package == 'zip' && vars.AZURE_SIGNING_PROFILE != ''
+        shell: pwsh
+        run: |
+          $f = "dist\keibidrop-${env:RELEASE_VERSION}-windows-amd64-setup.exe"
+          $sig = Get-AuthenticodeSignature -FilePath $f
+          Write-Host "$f : $($sig.Status) $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne "Valid") { throw "the installer is not validly signed" }
 
       - name: Package .deb (Linux)
         if: matrix.package == 'deb'
-        run: make package-deb VERSION=${{ steps.version.outputs.version }}
+        run: make package-deb VERSION="$RELEASE_VERSION"
 
       - name: Push to Packagecloud (Linux)
         if: matrix.package == 'deb'
@@ -282,7 +399,7 @@ jobs:
           PACKAGECLOUD_TOKEN: ${{ secrets.PACKAGECLOUD_TOKEN }}
         run: |
           if [ -n "$PACKAGECLOUD_TOKEN" ]; then
-            gem install package_cloud
+            gem install package_cloud -v 0.3.15
             package_cloud push keibisoft/keibidrop/ubuntu/jammy dist/*.deb
             package_cloud push keibisoft/keibidrop/ubuntu/noble dist/*.deb
             package_cloud push keibisoft/keibidrop/debian/bookworm dist/*.deb
@@ -316,7 +433,7 @@ jobs:
       # the run holds two artifacts of the same name and every job that
       # downloads "all artifacts" fails on a digest mismatch (v0.4.6).
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.name }}
           path: dist/*
@@ -329,17 +446,20 @@ jobs:
     name: Bundle MCP (.mcpb)
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set version from tag
         id: version
         shell: bash
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
-          echo "version=${TAG#v}" >> $GITHUB_OUTPUT
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "RELEASE_VERSION=${TAG#v}" >> "$GITHUB_ENV"
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           # Only the build artifacts. docker/build-push-action also uploads a
           # .dockerbuild build record, and taking everything made this step
@@ -365,29 +485,29 @@ jobs:
 
       - name: Package .mcpb
         run: |
-          V=${{ steps.version.outputs.version }}
+          V=$RELEASE_VERSION
           make package-mcpb \
-            VERSION=$V \
-            MCPB_DARWIN_ARM64=artifacts/kdmcp-$V-darwin-arm64 \
-            MCPB_DARWIN_AMD64=artifacts/kdmcp-$V-darwin-amd64 \
-            MCPB_WINDOWS=artifacts/kdmcp-$V-windows-amd64.exe \
-            MCPB_LINUX=artifacts/kdmcp-$V-linux-amd64 \
+            VERSION="$V" \
+            MCPB_DARWIN_ARM64="artifacts/kdmcp-$V-darwin-arm64" \
+            MCPB_DARWIN_AMD64="artifacts/kdmcp-$V-darwin-amd64" \
+            MCPB_WINDOWS="artifacts/kdmcp-$V-windows-amd64.exe" \
+            MCPB_LINUX="artifacts/kdmcp-$V-linux-amd64" \
             CODESIGN_IDENTITY="Developer ID Application: KEIBISOFT S.R.L. (74WXJSBRUQ)"
 
       # Version, URL and hash all come from the tag, so no hand edit per release.
       - name: Sync server.json to the tag
         run: |
-          V=${{ steps.version.outputs.version }}
+          V=$RELEASE_VERSION
           SHA=$(shasum -a 256 dist/keibidrop-mcp.mcpb | cut -d' ' -f1)
           URL="https://github.com/${GITHUB_REPOSITORY}/releases/download"
           jq --arg v "$V" --arg s "$SHA" --arg u "$URL/v$V/keibidrop-mcp.mcpb" \
             '.version = $v
              | .packages[0].fileSha256 = $s
              | .packages[0].identifier = $u' server.json > dist/server.json
-          echo "mcpb sha256: $SHA" >> $GITHUB_STEP_SUMMARY
+          echo "mcpb sha256: $SHA" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload .mcpb
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           overwrite: true
           name: release-mcpb
@@ -404,28 +524,32 @@ jobs:
       packages: write
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set version from tag
         id: version
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "version=${TAG#v}" >> $GITHUB_OUTPUT
-          echo "commit=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+          {
+            echo "tag=$TAG"
+            echo "version=${TAG#v}"
+            echo "commit=$(git rev-parse --short HEAD)"
+          } >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # Docker Hub copy: Synology and QNAP registry search only looks there.
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: keibisoft
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -433,17 +557,20 @@ jobs:
       # latest follows stable tags only, like the release pointer above.
       - name: Image tags
         id: tags
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           TAGS=""
           for IMAGE in ghcr.io/keibisoft/keibidrop docker.io/keibisoft/keibidrop; do
-            TAGS="$TAGS,$IMAGE:${{ steps.version.outputs.version }}"
-            if [[ "${{ steps.version.outputs.tag }}" != *"-"* ]]; then
+            TAGS="$TAGS,$IMAGE:$VERSION"
+            if [[ "$TAG" != *"-"* ]]; then
               TAGS="$TAGS,$IMAGE:latest"
             fi
           done
-          echo "tags=${TAGS#,}" >> $GITHUB_OUTPUT
+          echo "tags=${TAGS#,}" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: docker/Dockerfile
@@ -464,10 +591,12 @@ jobs:
       id-token: write
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           # Only the build artifacts. docker/build-push-action also uploads a
           # .dockerbuild build record, and taking everything made this step
@@ -479,9 +608,9 @@ jobs:
       - name: Collect release files and generate checksums
         run: |
           mkdir -p release
-          find artifacts -type f \( -name "*.dmg" -o -name "*.deb" -o -name "*.tar.gz" -o -name "*.zip" -o -name "*-setup.exe" -o -name "*.mcpb" -o -name "kdmcp-*" \) -exec cp {} release/ \;
+          find artifacts -type f \( -name "*.dmg" -o -name "*.deb" -o -name "*.tar.gz" -o -name "*.zip" -o -name "*-setup.exe" -o -name "*.mcpb" -o -name "kdmcp-*" -o -name "kdlink-*" \) -exec cp {} release/ \;
           ls -lh release/
-          cd release && sha256sum * > SHA256SUMS 2>/dev/null || shasum -a 256 * > SHA256SUMS
+          cd release && { sha256sum -- * > SHA256SUMS 2>/dev/null || shasum -a 256 -- * > SHA256SUMS; }
 
       - name: Upload to GitHub Release
         env:
@@ -522,7 +651,8 @@ jobs:
             exit 1
           fi
 
-          for PAT in '_amd64\.deb' '\.mcpb'; do
+          # The installer is the primary Windows download from 0.6.0.
+          for PAT in '_amd64\.deb' '\.mcpb' '-windows-amd64-setup\.exe'; do
             URL=$(curl -sL "$API" | grep -o "https://[^\"]*${PAT}" | head -1)
             if [ -z "$URL" ]; then
               echo "::error::no asset matching ${PAT} in latest"
@@ -546,16 +676,18 @@ jobs:
           fi
           curl -sSL -o pub.tar.gz \
             "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.1/mcp-publisher_linux_amd64.tar.gz"
+          # The hash the registry publishes for this archive
+          # (registry_1.8.1_checksums.txt on the release page). The tool logs
+          # in with this repository's OIDC token, so nothing else may run here.
+          echo "a06c9096dcb9727c13555b6be26c7effa707b01f06a4c561ba7a3635443cf2cc  pub.tar.gz" | sha256sum -c -
           tar xzf pub.tar.gz mcp-publisher
           ./mcp-publisher login github-oidc
           ./mcp-publisher publish artifacts/server.json
 
 
   # Chocolatey goes out only after the release is up. The package downloads
-  # the Windows zip from the release and carries its checksum, so the
-  # Chocolatey workflow builds it from that zip and checks the address it
-  # will download from before it pushes. The same workflow runs by hand for
-  # a repush of the same version.
+  # the Windows installer from the release with its checksum, which the
+  # Chocolatey workflow checks before it pushes; it also runs by hand.
   chocolatey:
     needs: publish
     if: ${{ !contains(github.ref_name, '-') }}

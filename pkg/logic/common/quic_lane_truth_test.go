@@ -162,7 +162,7 @@ func TestRoomSocket_PoisonOnlyRebindsAPairedSocket(t *testing.T) {
 	require.Zero(t, relay.pairCount(), "one peer alone must never produce a pairing")
 
 	// Paired: a counterpart registers, the room pairs, and now poison must rebind.
-	counterpart, err := net.ListenUDP("udp", nil)
+	counterpart, err := net.ListenUDP("udp", loopbackUDP)
 	require.NoError(t, err)
 	defer counterpart.Close()
 	relayAddr, err := net.ResolveUDPAddr("udp", relay.addr())

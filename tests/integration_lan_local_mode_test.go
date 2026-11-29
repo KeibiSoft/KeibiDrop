@@ -17,6 +17,7 @@ import (
 
 	"github.com/KeibiSoft/KeibiDrop/internal/fp"
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
+	"github.com/KeibiSoft/KeibiDrop/pkg/identity"
 	"github.com/KeibiSoft/KeibiDrop/pkg/logic/common"
 	"github.com/stretchr/testify/require"
 )
@@ -88,6 +89,16 @@ func connectLocalModePair(t *testing.T, creatorLead, joinerLead time.Duration) {
 	// The LAN switch: discovery hands each side the other's address.
 	kdAlice.IsLocalMode = true
 	kdBob.IsLocalMode = true
+	// Contacts of each other from an earlier pairing: a picked contact pairs
+	// without a prompt.
+	for _, side := range []struct{ kd, other *common.KeibiDrop }{{kdAlice, kdBob}, {kdBob, kdAlice}} {
+		ab, err := identity.LoadAddressBook(t.TempDir(), nil)
+		require.NoError(err)
+		fp, err := side.other.ExportFingerprint()
+		require.NoError(err)
+		require.NoError(ab.AddContact(identity.Contact{Name: "friend", Fingerprint: fp, Trust: identity.TrustFriend}))
+		side.kd.AddressBook = ab
+	}
 	require.NoError(kdAlice.SetPeerDirectAddress("::1:" + strconv.Itoa(bobInPort)))
 	require.NoError(kdBob.SetPeerDirectAddress("::1:" + strconv.Itoa(aliceInPort)))
 

@@ -23,7 +23,9 @@ import (
 	"github.com/KeibiSoft/KeibiDrop/pkg/transport"
 	cpb "github.com/KeibiSoft/KeibiDrop/pkg/transport/proto/control"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // The QUIC control channel mirrors the TCP pair on UDP: one outbound conn, one inbound
@@ -83,6 +85,23 @@ func inboundQUICKey(s *session.Session) ([]byte, error) {
 		return nil, fmt.Errorf("quic control: no inbound QUIC key (peer did not negotiate QUIC)")
 	}
 	return s.SEKInboundQUIC, nil
+}
+
+// laneEngine names the QUIC engine behind a lane listener, for logs.
+func laneEngine(ln net.Listener) string {
+	if w, ok := ln.(*quicControlListener); ok {
+		ln = w.Listener
+	}
+	return transport.EngineOf(ln)
+}
+
+// dialEngine names the QUIC engine of an outbound lane, for logs. The relayed
+// lane (no migration handle) always runs on quic-go.
+func dialEngine(mc *transport.MigratableConn) string {
+	if mc == nil {
+		return "quic-go"
+	}
+	return mc.Engine()
 }
 
 func newQUICControlListener(s *session.Session, ln net.Listener, key []byte) net.Listener {
@@ -580,7 +599,7 @@ func (kd *KeibiDrop) dialQUICControlWithRetry(ctx context.Context, gen uint64, p
 				return false, cErr
 			}
 			logger.Debug("outbound QUIC transport handshake complete (unverified)",
-				"attempt", attempt, "peer", peerAddr)
+				"attempt", attempt, "peer", peerAddr, "engine", dialEngine(mc))
 			// A relay room pairs on address, not identity, so the handshake can complete
 			// against a stale socket. Verify the PEER answers before publishing the lane.
 			t0 := time.Now()
@@ -690,7 +709,7 @@ func (kd *KeibiDrop) serveQUICControl(ln net.Listener, inAddr string) {
 	kd.quicControlServer = srv
 	kd.mu.Unlock()
 
-	logger.Info("QUIC control channel listening", "addr", inAddr, "keibiservice", svc != nil)
+	logger.Info("QUIC control channel listening", "addr", inAddr, "keibiservice", svc != nil, "engine", laneEngine(ln))
 	if serveErr := srv.Serve(ln); serveErr != nil {
 		logger.Debug("QUIC control server exited", "error", serveErr)
 	}
@@ -901,6 +920,12 @@ func metadataSend[Req, Resp any](kd *KeibiDrop, ctx context.Context, req Req,
 		}
 		tcpErr = err
 	}
+	var zero Resp
+	// An answer from the peer (a refused edit, a read-only share) is final. The
+	// QUIC lane reaches the same peer and gets the same answer.
+	if !isLaneFailure(tcpErr) {
+		return zero, tcpErr
+	}
 	// TCP failed. The QUIC fallback is bounded, so a dead lane cannot hang the notify.
 	if qc := kd.QUICKeibiClient(); qc != nil {
 		qctx, cancel := context.WithTimeout(ctx, quicMetaTimeout)
@@ -911,8 +936,22 @@ func metadataSend[Req, Resp any](kd *KeibiDrop, ctx context.Context, req Req,
 			return resp, nil
 		}
 	}
-	var zero Resp
 	return zero, tcpErr
+}
+
+// isLaneFailure reports whether err says that the lane failed, not that the
+// peer answered. A lane failure is no session or client, the transport down,
+// or our own deadline or cancel. Only a lane failure is worth the other lane.
+func isLaneFailure(err error) bool {
+	st, ok := status.FromError(err)
+	if !ok {
+		return true
+	}
+	switch st.Code() {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
+		return true
+	}
+	return false
 }
 
 // sendNotify and sendBatchNotify are the metadata RPCs. Each names its call.
@@ -1067,10 +1106,10 @@ func (s quicControlService) Announce(_ context.Context, req *cpb.AnnounceRequest
 	kd.quicPeerAddr = net.JoinHostPort(req.Ip, strconv.Itoa(port)) // The maintainer redials the new address.
 	kd.mu.Unlock()
 
-	// The old TCP pair is dead. Reconnect with the fresh coordinates. onDisconnect
-	// guards re-entrancy.
+	// The old TCP pair is dead. Reconnect with the fresh coordinates at once,
+	// even during a transfer. disconnect guards re-entrancy.
 	if kd.ReconnectManager != nil {
-		go kd.onDisconnect()
+		go kd.onNetworkLost("peer_moved")
 	}
 	return &cpb.AnnounceReply{}, nil
 }
