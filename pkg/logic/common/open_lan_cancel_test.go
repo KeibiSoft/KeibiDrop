@@ -6,6 +6,7 @@ package common
 import (
 	"context"
 	"errors"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"net"
 	"testing"
 	"time"
@@ -25,7 +26,7 @@ func TestOpenLAN_CancelAfterOurAcceptEndsThePickedDevicesConnection(t *testing.T
 	done := make(chan error, 1)
 	go func() { done <- kd.acceptLocalKeyExchange(kd.logger) }()
 
-	c, err := session.DialWithStableAddr("tcp", creator.addr(), 15*time.Second, roundTestLogger())
+	c, err := session.DialWithStableAddr("tcp", creator.addr(), 15*time.Second, testkit.TestLogger(t))
 	require.NoError(t, err)
 	defer c.Close()
 	ks, err := session.ExchangeKeysLocal(dev.s, c, true)

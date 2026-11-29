@@ -9,10 +9,10 @@ package session
 import (
 	"encoding/binary"
 	"encoding/json"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"io"
 	"log/slog"
 	"net"
-	"os"
 	"testing"
 
 	kbc "github.com/KeibiSoft/KeibiDrop/pkg/crypto"
@@ -23,7 +23,7 @@ import (
 func buildHandshakeFixture(t *testing.T) (*Session, PeerHandshakeMessage) {
 	t.Helper()
 
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	logger := testkit.TestLogger(t)
 
 	alice, err := InitSession(logger, 26002, 26001)
 	require.NoError(t, err, "InitSession for alice")

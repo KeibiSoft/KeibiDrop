@@ -41,7 +41,7 @@ func newLocalModePeer(t *testing.T) *localModePeer {
 	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
-	s, err := session.InitSession(roundTestLogger(), port+1, port)
+	s, err := session.InitSession(testkit.TestLogger(t), port+1, port)
 	require.NoError(t, err)
 	s.ExpectedPeerFingerprint = "TOFU" // what SetPeerDirectAddress leaves for the handshake
 	return &localModePeer{s: s, ln: ln, port: port}
@@ -60,7 +60,7 @@ func localModePair(t *testing.T, bridge string) (kd *KeibiDrop, creator, joiner 
 	creator = newLocalModePeer(t)
 	joiner = newLocalModePeer(t)
 	kd = newBareKD()
-	kd.logger = roundTestLogger()
+	kd.logger = testkit.TestLogger(t)
 	kd.wallet = &TokenWallet{}
 	kd.session = creator.s
 	kd.listener = creator.ln
@@ -289,7 +289,7 @@ func TestAcceptLocalKeyExchange_SkipsWhatTheBacklogHolds(t *testing.T) {
 	creator := newLocalModePeer(t)
 	joiner := newLocalModePeer(t)
 	kd := newBareKD()
-	kd.logger = roundTestLogger()
+	kd.logger = testkit.TestLogger(t)
 	kd.session = creator.s
 	kd.listener = creator.ln
 	kd.IsLocalMode = true
@@ -337,7 +337,7 @@ func TestAcceptLocalKeyExchange_SkipsWhatTheBacklogHolds(t *testing.T) {
 func TestAcceptLocalKeyExchange_ClosedOrNilListenerReturns(t *testing.T) {
 	creator := newLocalModePeer(t)
 	kd := newBareKD()
-	kd.logger = roundTestLogger()
+	kd.logger = testkit.TestLogger(t)
 	kd.session = creator.s
 	kd.listener = creator.ln
 	_ = creator.ln.Close()
@@ -354,7 +354,7 @@ func TestAcceptLocalKeyExchange_ClosedOrNilListenerReturns(t *testing.T) {
 func TestAcceptLocalKeyExchange_EndsWhenTheConnectIsCancelled(t *testing.T) {
 	creator := newLocalModePeer(t)
 	kd := newBareKD()
-	kd.logger = roundTestLogger()
+	kd.logger = testkit.TestLogger(t)
 	kd.session = creator.s
 	kd.listener = creator.ln
 	kd.IsLocalMode = true
@@ -401,7 +401,7 @@ func TestAcceptLocalKeyExchange_EndsWhenTheConnectIsCancelled(t *testing.T) {
 func TestEndConnectInFlight_EndsAWaitParkedOnTheListener(t *testing.T) {
 	creator := newLocalModePeer(t)
 	kd := newBareKD()
-	kd.logger = roundTestLogger()
+	kd.logger = testkit.TestLogger(t)
 	kd.session = creator.s
 	kd.listener = creator.ln
 
@@ -447,7 +447,7 @@ func TestLAN_AcceptPromptReplacesTOFU(t *testing.T) {
 		creator := newLocalModePeer(t)
 		joiner := newLocalModePeer(t)
 		kd := newBareKD()
-		kd.logger = roundTestLogger()
+		kd.logger = testkit.TestLogger(t)
 		kd.session = creator.s
 		kd.listener = creator.ln
 		kd.inboundPort = creator.port

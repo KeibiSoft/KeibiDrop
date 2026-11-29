@@ -176,7 +176,7 @@ func localPairLANAs(t *testing.T, blockAlice, friends bool) (alice, bob *KeibiDr
 	ctx, cancel := context.WithCancel(context.Background())
 	relay, err := url.Parse("http://127.0.0.1:1") // local mode never calls it
 	require.NoError(t, err)
-	logger := testkit.DiscardLogger()
+	logger := testkit.TestLogger(t)
 	aliceIn, aliceOut := freePeerPort(t, 26600, 26639), freePeerPort(t, 26640, 26679)
 	bobIn, bobOut := freePeerPort(t, 26680, 26719), freePeerPort(t, 26720, 26759)
 	alice, err = NewKeibiDropWithIP(ctx, logger.With("peer", "alice"), false, relay, aliceIn, aliceOut, t.TempDir(), t.TempDir(), false, false, "::1")

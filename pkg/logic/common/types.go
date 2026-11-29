@@ -509,6 +509,7 @@ func (kd *KeibiDrop) EnablePersistentIdentity(configDir string, opts EnableOpts)
 		PassphraseProtect:  opts.PassphraseProtect,
 		PassphraseProvider: opts.PassphraseProvider,
 		ExternalMaster:     opts.ExternalMaster,
+		Logger:             kd.logger,
 	})
 	if err != nil {
 		return fmt.Errorf("init key source: %w", err)

@@ -32,6 +32,18 @@ func allowLoopbackBridgeHints(t *testing.T) {
 	testkit.Swap(t, bridgeHintApexes, []string{"127.0.0.1"})
 }
 
+// A bridge leg that a test does not join can check a hint while the test
+// swaps the allowlist. Under -race a plain write in the swap fails this test.
+func TestAllowLoopbackBridgeHints_SwapWhileALegChecksAHint(t *testing.T) {
+	checked := make(chan struct{})
+	go func() {
+		_ = validBridgeHintAddr("bridge.keibidrop.com:26600")
+		close(checked)
+	}()
+	allowLoopbackBridgeHints(t)
+	<-checked
+}
+
 // listenPeerRange opens a loopback listener on a port the hint allowlist
 // accepts, from the top of the peer range down so the fixed ports other tests
 // bind near its bottom are left alone.

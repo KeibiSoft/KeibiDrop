@@ -9,7 +9,7 @@ package common
 import (
 	"context"
 	"fmt"
-	"log/slog"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"net"
 	"net/url"
 	"os"
@@ -54,7 +54,7 @@ func portFree(port int) bool {
 // Regression test: a previous change switched to tcp6 which broke bridge relay
 // on devices without IPv6 (gRPC loopback uses 127.0.0.1 on some platforms).
 func TestListenerAcceptsIPv4(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	logger := testkit.TestLogger(t)
 	relayURL, _ := url.Parse("https://localhost:9999")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -87,7 +87,7 @@ func TestLANAddressesSkippedInInternetMode(t *testing.T) {
 	//
 	// We can't easily test the full JoinRoom flow here (needs relay + bridge),
 	// but we verify the KeibiDrop struct defaults are correct.
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	logger := testkit.TestLogger(t)
 	relayURL, _ := url.Parse("https://localhost:9999")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -114,7 +114,7 @@ func TestLANAddressesSkippedInInternetMode(t *testing.T) {
 // reopened listener accepts connections again.
 // Regression test for #146: stale listener caused phantom P2P connections.
 func TestListenerClosedOnBridgeFallback(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	logger := testkit.TestLogger(t)
 	relayURL, _ := url.Parse("https://localhost:9999")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -155,7 +155,7 @@ func TestListenerClosedOnBridgeFallback(t *testing.T) {
 // for inbound P2P accept.
 // Regression test for #146: goroutine leak when Accept had no deadline.
 func TestAcceptDeadlineExitsOnTimeout(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	logger := testkit.TestLogger(t)
 	relayURL, _ := url.Parse("https://localhost:9999")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -177,7 +177,7 @@ func TestAcceptDeadlineExitsOnTimeout(t *testing.T) {
 // permanent-shutdown branch) can leave kd.listener nil across a CreateRoom re-entry, and
 // Accept on a nil interface panics.
 func TestCreateRoom_LocalModeNilListener_NoPanic(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	logger := testkit.TestLogger(t)
 	relayURL, _ := url.Parse("https://localhost:9999")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -206,7 +206,7 @@ func TestCreateRoom_LocalModeNilListener_NoPanic(t *testing.T) {
 // read at the local-mode Accept site was bare and the write at Run's teardown was bare, so
 // -race flagged this pair directly.
 func TestCreateRoom_ConcurrentTeardownNilsListener_RaceClean(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	logger := testkit.TestLogger(t)
 	relayURL, _ := url.Parse("https://localhost:9999")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -251,7 +251,7 @@ func TestCreateRoom_ConcurrentTeardownNilsListener_RaceClean(t *testing.T) {
 // the PQC handshake the joiner dials out for. It never dials back into kd.listener, so the
 // guard is what has to stop the joiner from reaching a nil Accept, not a real peer accept.
 func TestJoinRoom_LocalModeNilListener_NoPanic(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	logger := testkit.TestLogger(t)
 	relayURL, _ := url.Parse("https://localhost:9999")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -361,7 +361,7 @@ func TestAcceptConn_ConcurrentTeardownNilsListener_RaceClean(t *testing.T) {
 // relay, so the engine refuses it at start; it went to the bridge with no error
 // (BUGS 34).
 func TestNewKeibiDropRefusesAListenPortOutsideThePeerRange(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	logger := testkit.TestLogger(t)
 	relayURL, _ := url.Parse("https://localhost:9999")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -377,7 +377,7 @@ func TestNewKeibiDropRefusesAListenPortOutsideThePeerRange(t *testing.T) {
 // next start binds it. After Shutdown alone the Run loop had not closed the
 // listener yet (BUGS 36; with a FUSE mount up, for 60 s).
 func TestShutdownAndWaitFreesTheListenPort(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	logger := testkit.TestLogger(t)
 	relayURL, _ := url.Parse("https://localhost:9999")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

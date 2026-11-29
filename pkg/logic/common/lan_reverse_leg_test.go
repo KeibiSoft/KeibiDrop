@@ -93,7 +93,7 @@ func localPairBlockedJoiner(t *testing.T) (alice, bob *KeibiDrop, stop func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	relay, err := url.Parse("http://127.0.0.1:1") // local mode never calls it
 	require.NoError(t, err)
-	logger := testkit.DiscardLogger()
+	logger := testkit.TestLogger(t)
 	aliceIn, aliceOut := freePeerPort(t, 26800, 26839), freePeerPort(t, 26840, 26879)
 	bobIn, bobOut := freePeerPort(t, 26880, 26919), freePeerPort(t, 26920, 26959)
 	dead := freePeerPort(t, 26960, 26999)

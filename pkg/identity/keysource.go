@@ -37,8 +37,9 @@ type KeySourceOpts struct {
 	ConfigDir          string
 	PassphraseProtect  bool
 	PassphraseProvider func() (string, error)
-	KeychainAvailable  func() bool // nil = real check
-	ExternalMaster     []byte      // 32-byte key from mobile bridge (iOS Keychain / Android Keystore)
+	KeychainAvailable  func() bool  // nil = real check
+	ExternalMaster     []byte       // 32-byte key from mobile bridge (iOS Keychain / Android Keystore)
+	Logger             *slog.Logger // nil = slog.Default()
 }
 
 func GenerateMasterKey() ([]byte, error) {
@@ -67,7 +68,11 @@ func isObviouslyWeakKey(key []byte) bool {
 }
 
 func NewMasterKeySource(opts KeySourceOpts) (MasterKeySource, error) {
-	logger := slog.With("method", "new-master-key-source")
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger = logger.With("method", "new-master-key-source")
 
 	if opts.ExternalMaster != nil {
 		if len(opts.ExternalMaster) != 32 {

@@ -153,7 +153,7 @@ func TestGetRoomFromRelay_SkipsAnIPv6ThisHostCannotDial(t *testing.T) {
 	engine := func(ipv6 string) *KeibiDrop {
 		t.Helper()
 		port := pickFreePortPair(t)
-		kd, err := NewKeibiDropWithIP(t.Context(), roundTestLogger(), false, relay, port, port+1, "", t.TempDir(), false, false, ipv6)
+		kd, err := NewKeibiDropWithIP(t.Context(), testkit.TestLogger(t), false, relay, port, port+1, "", t.TempDir(), false, false, ipv6)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = kd.listener.Close() })
 		return kd

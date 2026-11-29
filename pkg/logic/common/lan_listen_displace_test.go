@@ -20,7 +20,7 @@ func listenKD(t *testing.T) (*KeibiDrop, *inflightConnect) {
 	t.Helper()
 	peer := newLocalModePeer(t)
 	kd := newBareKD()
-	kd.logger = roundTestLogger()
+	kd.logger = testkit.TestLogger(t)
 	kd.session = peer.s
 	kd.session.SetExpectedPeerFingerprint("TOFU")
 	listen, joined, err := kd.beginConnect(originListen)
@@ -76,7 +76,7 @@ func TestBeginConnect_TheWatchdogEndsTheLANListen(t *testing.T) {
 func TestBeginConnect_TheListenNeverJoinsOrEndsAnotherConnect(t *testing.T) {
 	peer := newLocalModePeer(t)
 	kd := newBareKD()
-	kd.logger = roundTestLogger()
+	kd.logger = testkit.TestLogger(t)
 	kd.session = peer.s
 	kd.session.SetExpectedPeerFingerprint("TOFU")
 	person, joined, err := kd.beginConnect(originUser)
@@ -94,7 +94,7 @@ func TestBeginConnect_TheListenNeverJoinsOrEndsAnotherConnect(t *testing.T) {
 func TestBeginConnect_ASamePeerCallStillJoinsWhenNoListenRuns(t *testing.T) {
 	peer := newLocalModePeer(t)
 	kd := newBareKD()
-	kd.logger = roundTestLogger()
+	kd.logger = testkit.TestLogger(t)
 	kd.session = peer.s
 	kd.session.SetExpectedPeerFingerprint("TOFU")
 

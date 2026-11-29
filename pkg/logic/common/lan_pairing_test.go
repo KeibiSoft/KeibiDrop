@@ -182,7 +182,7 @@ func TestLANPairing_ASecondKeyExchangeDuringTheDecisionRaisesNoSecondPrompt(t *t
 	waitRequest(t, alice, "alice prompts for bob")
 	waitRequest(t, bob, "bob prompts for alice")
 
-	third, err := session.InitSession(roundTestLogger(), 0, 0)
+	third, err := session.InitSession(testkit.TestLogger(t), 0, 0)
 	require.NoError(t, err)
 	third.ExpectedPeerFingerprint = "TOFU"
 	c, err := net.Dial("tcp", net.JoinHostPort("::1", strconv.Itoa(alice.InboundPort())))

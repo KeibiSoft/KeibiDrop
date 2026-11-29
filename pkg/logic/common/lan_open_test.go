@@ -21,7 +21,7 @@ func openCreator(t *testing.T) (*KeibiDrop, *localModePeer) {
 	t.Helper()
 	creator := newLocalModePeer(t)
 	kd := newBareKD()
-	kd.logger = roundTestLogger()
+	kd.logger = testkit.TestLogger(t)
 	kd.session = creator.s
 	kd.listener = creator.ln
 	kd.inboundPort = creator.port
@@ -34,7 +34,7 @@ func openCreator(t *testing.T) (*KeibiDrop, *localModePeer) {
 func tapAndAccept(j *localModePeer, addr string) <-chan error {
 	out := make(chan error, 1)
 	go func() {
-		c, err := session.DialWithStableAddr("tcp", addr, 15*time.Second, roundTestLogger())
+		c, err := session.DialWithStableAddr("tcp", addr, 15*time.Second, testkit.DiscardLogger())
 		if err != nil {
 			out <- err
 			return
@@ -138,7 +138,7 @@ func TestOpenLAN_DecliningOneOfTwoKeepsTheOtherWaiting(t *testing.T) {
 // own.
 func TestRaiseRequest_TheSameDeviceAskingAgainNotifiesOnce(t *testing.T) {
 	kd := newBareKD()
-	kd.logger = roundTestLogger()
+	kd.logger = testkit.TestLogger(t)
 	var mu sync.Mutex
 	var events []string
 	kd.OnEvent = func(e string) { mu.Lock(); events = append(events, e); mu.Unlock() }

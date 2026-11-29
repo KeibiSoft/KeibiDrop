@@ -10,9 +10,7 @@ package common
 import (
 	"context"
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
-	"log/slog"
 	"net/url"
-	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,7 +25,7 @@ import (
 func TestHandleNotifyDisconnectHonorsGraceDelay(t *testing.T) {
 	testkit.Swap(t, grpcDisconnectGraceDelay, 50*time.Millisecond)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	logger := testkit.TestLogger(t)
 	relayURL, _ := url.Parse("https://localhost:9999")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

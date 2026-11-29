@@ -6,7 +6,7 @@
 package filesystem
 
 import (
-	"log/slog"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -73,7 +73,7 @@ func TestEndDiskWriter_OnlyLastWriterApplies(t *testing.T) {
 		Size: 4,
 		Mtim: winfuse.NewTimespec(origMtime),
 	}
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	logger := testkit.TestLogger(t)
 	bm := NewChunkBitmap(4)
 	bm.SetRange(0, 4)
 	require.True(t, bm.IsComplete())
@@ -108,7 +108,7 @@ func TestEndDiskWriter_LocalEditsVeto(t *testing.T) {
 
 	origMtime := time.Now().Add(-48 * time.Hour).Truncate(time.Second)
 	announce := &winfuse.Stat_t{Mode: 0o100640, Size: 4, Mtim: winfuse.NewTimespec(origMtime)}
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	logger := testkit.TestLogger(t)
 	bm := NewChunkBitmap(4)
 	bm.SetRange(0, 4)
 	f := &File{logger: logger, stat: announce, Bitmap: bm, HadEdits: true}
@@ -139,7 +139,7 @@ func TestCaptureApplyOriginMeta_SurvivesStatPollution(t *testing.T) {
 		Atim: winfuse.NewTimespec(origAtime),
 		Mtim: winfuse.NewTimespec(origMtime),
 	}
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	logger := testkit.TestLogger(t)
 	f := &File{logger: logger, stat: announce}
 	captureOriginMeta(f, announce)
 
