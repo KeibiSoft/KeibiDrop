@@ -26,19 +26,13 @@
 
 **Get it:** [Mac](https://github.com/KeibiSoft/KeibiDrop/releases/download/v0.5.1/keibidrop-0.5.1-darwin-arm64.dmg) · [Windows](https://github.com/KeibiSoft/KeibiDrop/releases/download/v0.5.1/keibidrop-0.5.1-windows-amd64.zip) · [Linux](https://github.com/KeibiSoft/KeibiDrop/releases/download/v0.5.1/keibidrop_0.5.1_amd64.deb) · [Android](https://keibidrop.com/install.html#android) · [every click, per computer](https://keibidrop.com/install.html) · or [try it on the web](https://web.keibidrop.com)
 
-**Workflows:** [Remote DFIR triage](#remote-dfir-triage) · [Post-production](#post-production-handoff) · [NAS or home server](#an-always-on-box-such-as-a-nas) · [Datasets on a GPU box](#datasets-on-a-rented-gpu-box) · [AI agents](#agents-and-the-data-they-work-on)
+**Workflows:** [Post-production](#post-production-handoff) · [Remote DFIR triage](#remote-dfir-triage) · [NAS or home server](#an-always-on-box-such-as-a-nas) · [Datasets on a GPU box](#datasets-on-a-rented-gpu-box) · [AI agents](#agents-and-the-data-they-work-on)
 
 **Jump to:** [Quick start](#quick-start) · [Install](#install) · [Run it on a NAS](#run-it-on-a-nas) · [Encryption](#connection-and-encryption) · [Architecture map](https://keibisoft.com/blog/keibidrop-architecture-map.html) · [Troubleshooting](#troubleshooting)
 
 ---
 
 ## Workflows
-
-### Remote DFIR triage
-
-[![Remote triage without a VPN: 20 GB mounted, 606 MB moved](https://keibidrop.com/media/dfir-remote-triage-video.jpg)](https://youtu.be/Y_4PZcqr4U4)
-
-Mount an evidence share read only across NAT and extract the artifact set you need, with no inbound port, native on Windows, and no kernel driver on the evidence machine. There is a [write-up](https://keibidrop.com/blog/triage-a-remote-machine-without-a-vpn.html) and a [DFIR page](https://keibidrop.com/for/dfir.html).
 
 ### Post-production handoff
 
@@ -50,6 +44,12 @@ Mount an evidence share read only across NAT and extract the artifact set you ne
 </p>
 
 [Mount the camera originals](https://keibidrop.com/for/post-production.html) and skip the proxy transcode before the handoff and the relink after it. The [Resolve setup](https://keibidrop.com/docs/how-to/edit-from-a-nas-in-davinci-resolve.html) goes step by step.
+
+### Remote DFIR triage
+
+[![Remote triage without a VPN: 20 GB mounted, 606 MB moved](https://keibidrop.com/media/dfir-remote-triage-video.jpg)](https://youtu.be/Y_4PZcqr4U4)
+
+Mount an evidence share read only across NAT and extract the artifact set you need, with no inbound port, native on Windows, and no kernel driver on the evidence machine. There is a [write-up](https://keibidrop.com/blog/triage-a-remote-machine-without-a-vpn.html) and a [DFIR page](https://keibidrop.com/for/dfir.html).
 
 ### An always-on box, such as a NAS
 
