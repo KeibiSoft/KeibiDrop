@@ -211,7 +211,8 @@ func (c *Conn) Write(b []byte) (int, error) {
 const waitSlice = 50
 
 // Close cancels the connection: blocked reads and writes return, then the C
-// side is freed once nothing can call back into it.
+// side is freed once nothing can call back into it. It does not wait until
+// the peer has what was written. The layer above confirms delivery.
 func (c *Conn) Close() error {
 	first := false
 	c.closeOnce.Do(func() {

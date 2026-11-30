@@ -21,6 +21,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -186,9 +187,103 @@ func pipeNWListener(ln net.Listener) nettest.MakePipe {
 	}
 }
 
+// deliverBeforeClose adapts a pipe for nettest.TestConn. BasicIO closes c1 and
+// wants c2 to read every byte, then io.EOF. Conn.Close does not wait for the
+// peer, so c1's Close here waits until c2 has read what c1 wrote.
+func deliverBeforeClose(mp nettest.MakePipe) nettest.MakePipe {
+	return func() (net.Conn, net.Conn, func(), error) {
+		c1, c2, stop, err := mp()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		d := &delivery{}
+		d.moved = sync.NewCond(&d.mu)
+		// stop does not wait: in some subtests nobody reads c2.
+		return &sendEnd{Conn: c1, d: d}, &recvEnd{Conn: c2, d: d}, func() { d.end(); stop() }, nil
+	}
+}
+
+// delivery counts the bytes the suite wrote to c1 and read from c2.
+type delivery struct {
+	mu         sync.Mutex
+	moved      *sync.Cond
+	sent, read int64
+	over       bool // c2 reads no more, or the pipe stopped
+}
+
+func (d *delivery) end() {
+	d.mu.Lock()
+	d.over = true
+	d.mu.Unlock()
+	d.moved.Broadcast()
+}
+
+type sendEnd struct {
+	net.Conn
+	d *delivery
+}
+
+func (c *sendEnd) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	c.d.mu.Lock()
+	c.d.sent += int64(n)
+	c.d.mu.Unlock()
+	return n, err
+}
+
+// Close waits only for the bytes written before it starts, because
+// CloseTimeout writes during the close. A c2 that stops reading ends the wait.
+func (c *sendEnd) Close() error {
+	c.d.mu.Lock()
+	for want := c.d.sent; c.d.read < want && !c.d.over; {
+		c.d.moved.Wait()
+	}
+	c.d.mu.Unlock()
+	return c.Conn.Close()
+}
+
+type recvEnd struct {
+	net.Conn
+	d *delivery
+}
+
+// Read returns io.EOF for the peer's clean close of the connection. One
+// connection carries one stream, and quic-go can report the close before the
+// stream's end.
+func (c *recvEnd) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if cleanRemoteClose(err) {
+		err = io.EOF
+	}
+	c.d.mu.Lock()
+	c.d.read += int64(n)
+	if err != nil {
+		c.d.over = true
+	}
+	c.d.mu.Unlock()
+	c.d.moved.Broadcast()
+	return n, err
+}
+
+func (c *recvEnd) Close() error {
+	c.d.end()
+	return c.Conn.Close()
+}
+
+// cleanRemoteClose reports whether err is the peer's close of the connection
+// with no error code.
+func cleanRemoteClose(err error) bool {
+	var te *quic.TransportError
+	if errors.As(err, &te) {
+		return te.Remote && te.ErrorCode == quic.NoError
+	}
+	var ae *quic.ApplicationError
+	return errors.As(err, &ae) && ae.Remote && ae.ErrorCode == 0
+}
+
 // The Go net.Conn conformance suite, on a client stream.
 func TestConn_ClientConformsToNetConn(t *testing.T) {
-	nettest.TestConn(t, pipeNWClient(newQServer(t, false)))
+	nettest.TestConn(t, deliverBeforeClose(pipeNWClient(newQServer(t, false))))
 }
 
 // The same suite on a stream the listener accepted.
@@ -198,7 +293,7 @@ func TestConn_AcceptedConformsToNetConn(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	nettest.TestConn(t, pipeNWListener(ln))
+	nettest.TestConn(t, deliverBeforeClose(pipeNWListener(ln)))
 }
 
 // A read that times out keeps its receive outstanding: bytes that arrive later
