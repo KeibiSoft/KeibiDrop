@@ -6,7 +6,8 @@
 #
 # Usage: scripts/compat/run.sh [--keep]. Variables: COMPAT_WORK,
 # COMPAT_VERSIONS ("v0.5.0 v0.5.1"), COMPAT_OLD (v0.4.8, "" skips it),
-# COMPAT_TIMEOUT (120 s), COMPAT_EXPECT_MODE (unset accepts any mode).
+# COMPAT_TIMEOUT (120 s), COMPAT_LANE_WAIT (20 s), COMPAT_EXPECT_MODE (unset
+# accepts any mode).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -22,6 +23,7 @@ done
 VERSIONS="${COMPAT_VERSIONS-v0.5.0 v0.5.1}"
 OLD="${COMPAT_OLD-v0.4.8}"
 TIMEOUT="${COMPAT_TIMEOUT:-120}"
+LANE_WAIT="${COMPAT_LANE_WAIT:-20}"
 EXPECT_MODE="${COMPAT_EXPECT_MODE:-}"
 WORK="${COMPAT_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/kd-compat.XXXXXX")}"
 BIN="$WORK/bin"
@@ -205,11 +207,11 @@ connect_answering() {
   for p in $pids; do kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; done
 }
 
-# check_session <row> <name> <peer-is-tree 0|1> <expect-quic-up 0|1> Checks a
-# connected daemon's peer-info: the mode, the QUIC lane, and on a 0.6.0 daemon
-# the peer's version, caps and name.
+# check_session <row> <name> <peer-is-tree 0|1> <expect-quic-up 0|1> [<note>]
+# Checks a connected daemon's peer-info: the mode, the QUIC lane, and on a 0.6.0
+# daemon the peer's version, caps and name. The note follows the lane's state.
 check_session() {
-  local row=$1 name=$2 peer_tree=$3 want_quic=$4
+  local row=$1 name=$2 peer_tree=$3 want_quic=$4 note=${5:-}
   local info mode quic ver caps pname want_name=""
   info="$(kdc "$name" peer-info)"
   mode="$(echo "$info" | jget data.connection_mode)"
@@ -228,7 +230,7 @@ check_session() {
     record "$row" FAIL "$name: connection_mode=$mode, expected $EXPECT_MODE"; return
   fi
   if [ "$want_quic" = 1 ] && [ "$quic" != "up" ]; then
-    record "$row" FAIL "$name: quic_lane=$quic, expected up"; return
+    record "$row" FAIL "$name: quic_lane=$quic${note:+ $note}, expected up"; return
   fi
   if [ -n "$ver" ]; then
     local want=1; [ "$peer_tree" = 1 ] && want=2
@@ -245,7 +247,36 @@ check_session() {
       record "$row" FAIL "$name: peer_name=\"$pname\", expected \"$want_name\""; return
     fi
   fi
-  record "$row" PASS "$name: mode=$mode quic=$quic peer_version=${ver:-n/a} caps=${caps:-n/a} peer_name=${pname:-n/a}"
+  record "$row" PASS "$name: mode=$mode quic=$quic${note:+ $note} peer_version=${ver:-n/a} caps=${caps:-n/a} peer_name=${pname:-n/a}"
+}
+
+# now_ms prints the wall clock in milliseconds (the date of macOS has no %N).
+now_ms() { python3 -I -c 'import time; print(int(time.time() * 1000))'; }
+
+# lane_note <ms> prints the note of one lane for check_session: "after N s"
+# when it took more than 3 s or never came up (empty ms), else nothing.
+lane_note() {
+  if [ -z "$1" ]; then echo "after $LANE_WAIT s"
+  elif [ "$1" -gt 3000 ]; then echo "after $(( ($1 + 500) / 1000 )) s"
+  fi
+  return 0
+}
+
+# wait_lanes <creator> <joiner> polls both QUIC lanes until each is up, at most
+# LANE_WAIT s, and sets LANE_NOTE_A and LANE_NOTE_B from the time each took.
+wait_lanes() {
+  local A=$1 B=$2 t0 now ta="" tb=""
+  t0="$(now_ms)"
+  while :; do
+    now="$(now_ms)"
+    if [ -z "$ta" ] && [ "$(kdc "$A" peer-info | jget data.quic_lane)" = up ]; then ta=$((now - t0)); fi
+    if [ -z "$tb" ] && [ "$(kdc "$B" peer-info | jget data.quic_lane)" = up ]; then tb=$((now - t0)); fi
+    if [ -n "$ta" ] && [ -n "$tb" ]; then break; fi
+    if [ $((now - t0)) -ge $((LANE_WAIT * 1000)) ]; then break; fi
+    sleep 0.25
+  done
+  LANE_NOTE_A="$(lane_note "$ta")"
+  LANE_NOTE_B="$(lane_note "$tb")"
 }
 
 # name_daemons <creator> <joiner> <creator-is-tree> <joiner-is-tree> gives each
@@ -333,9 +364,20 @@ pair_local() {
   local out
   out="$(connect_answering "$A" "$B" "$ctree" "$jtree")"
   if [ "$(echo "$out" | head -1 | jget ok)" = "True" ] && [ "$(echo "$out" | tail -1 | jget ok)" = "True" ]; then
-    sleep 3 # the lane comes up beside the session
-    check_session "$label local" "$A" "$jtree" 1
-    check_session "$label local" "$B" "$ctree" 1
+    if [ "$ctree" = 0 ] || [ "$jtree" = 0 ]; then
+      # With a 0.5.x build on one side, the first lane connection of either
+      # side can die at the start (a key fold lands while the lane comes up).
+      # That side dials again after about 13 s, so the row waits for both lanes.
+      wait_lanes "$A" "$B"
+      check_session "$label local" "$A" "$jtree" 1 "$LANE_NOTE_A"
+      check_session "$label local" "$B" "$ctree" 1 "$LANE_NOTE_B"
+    else
+      # Both builds have the fix for that race, so a single read 3 s after the
+      # connect must see the lane up: this row guards the fix.
+      sleep 3 # the lane comes up beside the session
+      check_session "$label local" "$A" "$jtree" 1
+      check_session "$label local" "$B" "$ctree" 1
+    fi
   else
     record "$label local" FAIL "$(echo "$out" | tr '\n' ' ')"
   fi
@@ -543,6 +585,7 @@ for v in $VERSIONS; do
   pair_internet "tree-$v" "$BIN/kd-tree" "$BIN/kd-$v" 1 0
   pair_internet "$v-tree" "$BIN/kd-$v" "$BIN/kd-tree" 0 1
   pair_local    "tree-$v" "$BIN/kd-tree" "$BIN/kd-$v" 1 0
+  pair_local    "$v-tree" "$BIN/kd-$v" "$BIN/kd-tree" 0 1
 done
 
 # compression: on both sides, against every tag in both roles, off on one side
