@@ -33,6 +33,10 @@ type FS struct {
 	// LinkRTT is the session's round-trip time, 0 while unknown. The warm
 	// batch scales its heads by it (warm_siblings.go).
 	LinkRTT func() time.Duration
+	// LaneGen is the session's lane generation: it changes when a lane comes
+	// up or goes down, and an open pool moves to the current lanes on its next
+	// read.
+	LaneGen *atomic.Uint64
 	// OnLowDisk fires once per crossing when the save folder's disk drops under
 	// LowDiskFloor (low true) or has space again (low false).
 	OnLowDisk func(low bool, free uint64)
@@ -221,6 +225,7 @@ func (fs *FS) Mount(mountPoint string, isSecond bool, downloadPath string) error
 	root.SetCallbacks(fs.OnLocalChange, fs.OpenStreamProvider)
 	root.SetOnSlowFetch(fs.OnSlowFetch)
 	root.SetLinkRTT(fs.LinkRTT)
+	root.SetLaneGen(fs.LaneGen)
 	root.SetOnLowDisk(fs.OnLowDisk)
 	root.SetOnCaseClash(fs.OnCaseClash)
 	fs.ctxMu.Lock()
@@ -416,6 +421,7 @@ func (fs *FS) RefreshCallbacks() {
 	root.SetCallbacks(fs.OnLocalChange, fs.OpenStreamProvider)
 	root.SetOnSlowFetch(fs.OnSlowFetch)
 	root.SetLinkRTT(fs.LinkRTT)
+	root.SetLaneGen(fs.LaneGen)
 	root.SetOnLowDisk(fs.OnLowDisk)
 	root.SetOnCaseClash(fs.OnCaseClash)
 	fs.ctxMu.Lock()

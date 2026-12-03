@@ -483,11 +483,7 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 	fs := kd.FS
 	if fs == nil {
 		fs = filesystem.NewFS(logger)
-		fs.OnRootReady = kd.BackfillRemoteFilesIntoFS // Announces that beat the mount sit in the tracker.
-		fs.OnSlowFetch = kd.noteSlowFetch
-		fs.LinkRTT = kd.linkRTT
-		fs.OnLowDisk = kd.noteLowDisk
-		fs.OnCaseClash = kd.noteCaseClash
+		kd.wireFS(fs)
 		kd.FS = fs
 	}
 
@@ -843,6 +839,17 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 	return nil
 }
 
+// wireFS gives a new FS the session's callbacks, at mount and at a setup that
+// finds none.
+func (kd *KeibiDrop) wireFS(fs *filesystem.FS) {
+	fs.OnRootReady = kd.BackfillRemoteFilesIntoFS // Announces that beat the mount sit in the tracker.
+	fs.OnSlowFetch = kd.noteSlowFetch
+	fs.LinkRTT = kd.linkRTT
+	fs.OnLowDisk = kd.noteLowDisk
+	fs.OnCaseClash = kd.noteCaseClash
+	fs.LaneGen = &kd.laneGen
+}
+
 // quicReadsOff keeps on-demand reads on TCP with a direct QUIC lane up (see openStreamProvider).
 var quicReadsOff = os.Getenv("KEIBIDROP_QUIC_READS") == "0"
 
@@ -936,6 +943,7 @@ func (kd *KeibiDrop) connectGRPCClientWithRetry(timeout time.Duration) error {
 				kd.grpcClientConn = conn
 				kd.KDClient = newClient
 				kd.mu.Unlock()
+				kd.laneGen.Add(1)
 				logger.Info("connected to grpc server")
 				return nil
 			}

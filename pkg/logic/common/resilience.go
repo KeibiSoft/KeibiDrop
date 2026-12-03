@@ -330,7 +330,7 @@ func (kd *KeibiDrop) onRekeyNeeded() bool {
 }
 
 // onDisconnect runs when the health monitor loses the connection.
-func (kd *KeibiDrop) onDisconnect() { kd.disconnect("health_timeout", kd.tcpTransportGone()) }
+func (kd *KeibiDrop) onDisconnect() { kd.disconnect("health_timeout", kd.tcpTransportGone(), nil) }
 
 // tcpTransportGone reports whether the TCP session's gRPC transport is gone.
 // Its dialer hands out the socket once, so it cannot come back, and a transfer
@@ -345,21 +345,22 @@ func (kd *KeibiDrop) tcpTransportGone() bool {
 // onInboundGone starts the reconnect when the friend closed this side's
 // inbound leg: a leg of a crossed reconnect, or a friend that went away. A
 // goodbye or this side's teardown ends the session instead.
-func (kd *KeibiDrop) onInboundGone() {
+func (kd *KeibiDrop) onInboundGone(leg *session.SecureConn) {
 	if kd.tearingDown.Load() || kd.peerLeaving.Load() {
 		return
 	}
-	kd.onNetworkLost("inbound_closed")
+	kd.disconnect("inbound_closed", true, leg)
 }
 
 // onNetworkLost starts the reconnect at once when the loss is certain: this
 // machine moved to another network, or the friend announced that it moved.
 // The old connections are dead, so a transfer in flight is no reason to wait.
-func (kd *KeibiDrop) onNetworkLost(reason string) { kd.disconnect(reason, true) }
+func (kd *KeibiDrop) onNetworkLost(reason string) { kd.disconnect(reason, true, nil) }
 
 // disconnect hands the session to the reconnect manager. reason names the
 // cause in the reconnecting event; certain skips the deferral for transfers.
-func (kd *KeibiDrop) disconnect(reason string, certain bool) {
+// leg, when set, is the inbound leg the verdict is about.
+func (kd *KeibiDrop) disconnect(reason string, certain bool, leg *session.SecureConn) {
 	logger := kd.logger.With("event", "disconnect", "reason", reason)
 
 	// A re-fired verdict (see HealthMonitor.handleFailure) after the reconnect
@@ -368,6 +369,12 @@ func (kd *KeibiDrop) disconnect(reason string, certain bool) {
 	owner := kd.ReconnectManager
 	kd.mu.Unlock()
 	if owner != nil && owner.State() != session.ReconnectStateConnected {
+		return
+	}
+	// The friend closes the old legs as it reconnects: a verdict about a leg a
+	// reconnect replaced is stale. Read after the state, as a reconnect swaps
+	// the legs before it reports connected.
+	if leg != nil && !kd.isInboundLeg(leg) {
 		return
 	}
 
@@ -410,6 +417,14 @@ func (kd *KeibiDrop) disconnect(reason string, certain bool) {
 	if rm != nil {
 		rm.OnDisconnect()
 	}
+}
+
+// isInboundLeg reports whether leg is the session's inbound leg now.
+func (kd *KeibiDrop) isInboundLeg(leg *session.SecureConn) bool {
+	kd.mu.Lock()
+	s := kd.session
+	kd.mu.Unlock()
+	return s != nil && s.InboundConn() == leg
 }
 
 // onReconnected rebuilds the gRPC client and server on the fresh P2P sockets, so

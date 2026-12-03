@@ -83,8 +83,10 @@ func NewReconnectManager(session *Session, logger *slog.Logger) *ReconnectManage
 	return &ReconnectManager{
 		session: session,
 		logger:  logger.With("component", "reconnect-manager"),
+		// The first attempt starts at once: a reset leg is known dead, and the
+		// initiator still waits 1 s for the responder before it dials.
 		Backoff: []time.Duration{
-			1 * time.Second,
+			0,
 			2 * time.Second,
 			4 * time.Second,
 			8 * time.Second,
@@ -495,7 +497,7 @@ func legClosedByPeer(c net.Conn) bool {
 		return true
 	}
 	var ne net.Error
-	return !(errors.As(err, &ne) && ne.Timeout())
+	return !errors.As(err, &ne) || !ne.Timeout()
 }
 
 // reconnectDirectResponder accepts inbound, then dials outbound. It drops a

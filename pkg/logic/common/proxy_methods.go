@@ -60,6 +60,7 @@ type ImplRemoteFileStream struct {
 	handle  uint64
 	path    string
 	mu      sync.Mutex // Serializes Send+Recv pairs. gRPC streams are not concurrency-safe.
+	sendMu  sync.Mutex // Serializes Send and CloseSend, which gRPC forbids at the same time.
 	onFetch func(active bool)
 }
 
@@ -80,7 +81,9 @@ func (rfs *ImplRemoteFileStream) ReadAt(ctx context.Context, offset int64, size 
 		defer rfs.onFetch(false)
 	}
 
+	rfs.sendMu.Lock()
 	err := rfs.stream.Send(&bindings.ReadRequest{Handle: rfs.handle, Path: rfs.path, Offset: uint64(offset), Size: uint32(size)})
+	rfs.sendMu.Unlock()
 	if err != nil {
 		// A Send error, commonly io.EOF, means the server closed the stream after a status.
 		// Recv surfaces the real status, for example NotFound after a peer delete.
@@ -98,7 +101,11 @@ func (rfs *ImplRemoteFileStream) ReadAt(ctx context.Context, offset int64, size 
 	return codec.Unpack(resp.Data, resp.Frames)
 }
 
+// Close half-closes the stream. It is safe while a fetch is in flight on it:
+// a fetch that already sent gets its reply, a later one fails.
 func (rfs *ImplRemoteFileStream) Close() error {
+	rfs.sendMu.Lock()
+	defer rfs.sendMu.Unlock()
 	return rfs.stream.CloseSend()
 }
 

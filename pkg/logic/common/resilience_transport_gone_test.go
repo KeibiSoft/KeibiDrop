@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
+	kbc "github.com/KeibiSoft/KeibiDrop/pkg/crypto"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 )
 
@@ -100,11 +101,24 @@ func TestDisconnect_StarvedLiveTransportWaitsOnTransfers(t *testing.T) {
 	require.EqualValues(t, 1, kd.disconnectDeferrals.Load())
 }
 
+// withInboundLeg makes a new conn the inbound leg of kd's session and returns it.
+func withInboundLeg(t *testing.T, kd *KeibiDrop) *session.SecureConn {
+	t.Helper()
+	near, far := net.Pipe()
+	t.Cleanup(func() { _ = near.Close(); _ = far.Close() })
+	leg := session.NewSecureConn(near, make([]byte, 32), kbc.CipherChaCha20, session.NoncePrefixInbound)
+	if kd.session == nil {
+		kd.session = &session.Session{}
+	}
+	kd.session.SetInboundConn(leg)
+	return leg
+}
+
 // A closed inbound leg starts the reconnect at once: a fetch in flight that
 // would defer a heartbeat verdict does not defer this one.
 func TestInboundGone_StartsTheReconnect(t *testing.T) {
 	kd := verdictKD(t, liveTransport(t))
-	kd.onInboundGone()
+	kd.onInboundGone(withInboundLeg(t, kd))
 	require.Equal(t, session.ReconnectStateReconnecting, kd.ReconnectManager.State())
 }
 
@@ -112,7 +126,17 @@ func TestInboundGone_StartsTheReconnect(t *testing.T) {
 func TestInboundGone_AfterGoodbyeDoesNothing(t *testing.T) {
 	kd := verdictKD(t, liveTransport(t))
 	kd.peerLeaving.Store(true)
-	kd.onInboundGone()
+	kd.onInboundGone(withInboundLeg(t, kd))
+	require.Equal(t, session.ReconnectStateConnected, kd.ReconnectManager.State())
+}
+
+// The friend closes the old legs as it reconnects. A verdict about a leg that
+// a finished reconnect replaced starts no second reconnect.
+func TestInboundGone_ForAReplacedLegDoesNothing(t *testing.T) {
+	kd := verdictKD(t, liveTransport(t))
+	old := withInboundLeg(t, kd)
+	withInboundLeg(t, kd) // the reconnect's new leg
+	kd.onInboundGone(old)
 	require.Equal(t, session.ReconnectStateConnected, kd.ReconnectManager.State())
 }
 

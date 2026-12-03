@@ -1,11 +1,12 @@
 // ABOUTME: Tests the reconnect transport ordering: PreferDirect gates direct-first,
-// ABOUTME: and a failed direct attempt flips later attempts to bridge-first.
+// ABOUTME: and a failed direct attempt flips later attempts to bridge-first. The first attempt starts at once.
 package session
 
 import (
 	"fmt"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 )
@@ -75,5 +76,28 @@ func TestDirectFailureFlipsToBridge(t *testing.T) {
 	}
 	if dialed == 0 {
 		t.Fatal("second attempt did not use the bridge")
+	}
+}
+
+// The first reconnect attempt starts at once. A reset leg is known dead, and
+// the old 1 s wait before the first attempt was a second of every blip.
+func TestReconnect_FirstAttemptStartsAtOnce(t *testing.T) {
+	r := newPolicyTestManager()
+	r.session = &Session{logger: testkit.DiscardLogger()}
+	r.MaxAttempts = 1
+	started := make(chan struct{}, 1)
+	r.RelayRefresh = func() error {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		return nil
+	}
+	r.OnDisconnect()
+	defer r.Stop()
+	select {
+	case <-started:
+	case <-time.After(500 * time.Millisecond): // half the old first wait
+		t.Fatal("the first reconnect attempt waited")
 	}
 }

@@ -204,7 +204,8 @@ type KeibiDrop struct {
 	// peerLeaving: this session's friend said goodbye, so a closed inbound
 	// leg is its leaving, not a link to rebuild. Reset at each session start.
 	peerLeaving      atomic.Bool
-	autoConnectArmed atomic.Bool // StartAutoConnect started its loop; a give-up then ends the session so the loop redials.
+	laneGen          atomic.Uint64 // bumped when a lane comes up or goes down; open pools follow it
+	autoConnectArmed atomic.Bool   // StartAutoConnect started its loop; a give-up then ends the session so the loop redials.
 	// autoConnectPaused parks the watchdog after a person cancelled its dial,
 	// until a session exists again. PauseAutoConnect sets it.
 	autoConnectPaused atomic.Bool

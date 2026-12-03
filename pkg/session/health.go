@@ -79,9 +79,9 @@ type HealthMonitor struct {
 	// no rescue. Called only on the monitor goroutine.
 	ExtraEpoch func() uint16
 	// OnInboundGone fires once when the friend closed or reset the inbound
-	// leg. Heartbeats ride the outbound leg and can still pass, so without
-	// it a session whose inbound leg died alone stays up and deaf.
-	OnInboundGone func()
+	// leg, with that leg. Heartbeats ride the outbound leg and can still pass,
+	// so without it a session whose inbound leg died alone stays up and deaf.
+	OnInboundGone func(leg *SecureConn)
 	inboundGone   atomic.Bool
 
 	// Control
@@ -121,6 +121,16 @@ func (m *HealthMonitor) Start() {
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.done = make(chan struct{})
 	m.health.Store(int32(HealthHealthy))
+	if m.inbound != nil && m.OnInboundGone != nil {
+		// The verdict at the friend's close, not at the next tick (up to
+		// Interval later). The tick check stays as the fallback.
+		ctx := m.ctx
+		m.inbound.SetOnPeerGone(func() {
+			if ctx.Err() == nil {
+				m.inboundLost()
+			}
+		})
+	}
 	go m.runLoop()
 	m.logger.Info("Health monitor started", "interval", m.Interval)
 }
@@ -326,13 +336,16 @@ func (m *HealthMonitor) inboundLost() bool {
 	if m.OnInboundGone == nil || m.inbound == nil || !m.inbound.PeerGone() {
 		return false
 	}
+	if m.session != nil && m.session.InboundConn() != m.inbound {
+		return false // A reconnect replaced this leg: the friend closing it is no loss.
+	}
 	if m.inboundGone.CompareAndSwap(false, true) {
 		old := ConnectionHealth(m.health.Swap(int32(HealthDisconnected)))
 		m.logger.Warn("Friend closed the inbound leg")
 		if old != HealthDisconnected && m.OnHealthChange != nil {
 			m.OnHealthChange(old, HealthDisconnected)
 		}
-		m.OnInboundGone()
+		m.OnInboundGone(m.inbound)
 	}
 	return true
 }

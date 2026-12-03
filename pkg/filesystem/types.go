@@ -179,6 +179,7 @@ type Dir struct {
 	onLocalChange      atomic.Pointer[func(event types.FileEvent)]
 	openStreamProvider atomic.Pointer[func() types.FileStreamProvider]
 	linkRTT            atomic.Pointer[func() time.Duration]
+	laneGen            atomic.Pointer[atomic.Uint64] // the session's lane generation (SetLaneGen)
 	// onSlowFetch is the session's ear for a demand fetch that held a reader
 	// for seconds (SlowFetchNotice). Root-only and atomic like the two above.
 	onSlowFetch atomic.Pointer[func(waited time.Duration)]
@@ -371,6 +372,21 @@ func (d *Dir) SetCallbacks(onLocalChange func(event types.FileEvent), provider f
 	d.SetStreamProvider(provider)
 }
 
+// SetLaneGen publishes the session's lane generation. Call it on the root.
+func (d *Dir) SetLaneGen(g *atomic.Uint64) { d.laneGen.Store(g) }
+
+// lanes reads the session's lane generation, 0 while none is wired.
+func (d *Dir) lanes() uint64 {
+	r := d.Root
+	if r == nil {
+		r = d
+	}
+	if g := r.laneGen.Load(); g != nil {
+		return g.Load()
+	}
+	return 0
+}
+
 // SetLinkRTT publishes the session's round-trip time. Call it on the root.
 func (d *Dir) SetLinkRTT(fn func() time.Duration) {
 	d.linkRTT.Store(&fn)
@@ -548,6 +564,7 @@ type File struct {
 	raPrefetching  bool               // A sequential prefetch goroutine is in flight (one per file).
 	raPrimed       bool               // The stream's first window is out; reset when a stream starts.
 	raCancel       context.CancelFunc // Cancels the in-flight prefetch range. Called on a seek.
+	raHoldUntil    int64              // Unix ns: after a failed window, no refill before this.
 
 	// Download resumption state.
 	Download DownloadState

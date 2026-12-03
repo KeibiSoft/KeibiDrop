@@ -2305,11 +2305,7 @@ func (kd *KeibiDrop) MountFilesystem(toMount string, toSave string, isSecond boo
 	}
 
 	fs := filesystem.NewFS(logger)
-	fs.OnRootReady = kd.BackfillRemoteFilesIntoFS // Announces that beat the mount sit in the tracker.
-	fs.OnSlowFetch = kd.noteSlowFetch
-	fs.LinkRTT = kd.linkRTT
-	fs.OnLowDisk = kd.noteLowDisk
-	fs.OnCaseClash = kd.noteCaseClash
+	kd.wireFS(fs)
 	kd.KDSvc.SetFS(fs)
 
 	if err := fs.Mount(filepath.Clean(toMount), isSecond, filepath.Clean(toSave)); err != nil {

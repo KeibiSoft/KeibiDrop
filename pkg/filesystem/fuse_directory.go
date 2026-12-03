@@ -28,6 +28,7 @@ import (
 	"time"
 
 	keibidrop "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 	"github.com/KeibiSoft/KeibiDrop/internal/wallclock"
 	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
@@ -771,6 +772,7 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 	// nil-pointer panic, EIO for each such open, and every Windows stat opens
 	// the file (4 Oct). A copy with all its chunks serves as it is.
 	var fsp types.FileStreamProvider
+	gen := d.lanes() // before the provider: a change after it moves the pool on its next read
 	if remoteHasUpdate {
 		if fsp = d.OpenStreamProvider(); fsp == nil {
 			if remoteTotalSize > 0 && (remoteBitmap == nil || !remoteBitmap.IsComplete()) {
@@ -826,6 +828,7 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 			logger.Error("Failed to open stream pool", "error", err)
 			return -winfuse.EACCES
 		}
+		pool.gen.Store(gen)
 		// Open persistent cache FD for on-demand writes (avoids open/close per
 		// chunk). Via platOpen for FILE_SHARE_DELETE: this handle lives for
 		// the whole download, and a rename-over-target on Windows is denied
@@ -2891,9 +2894,21 @@ func (f *File) finishFetch(bf *blockFetch, err error) {
 // caches them nearest first in one goroutine, windowDepth spans in flight. Only
 // fully written chunks are marked present, or a later read serves hole zeros.
 func (d *Dir) prefetchRange(f *File, pool *StreamPool, cacheFD *os.File, bitmap *ChunkBitmap, fromBlock, toBlock, remoteFileSize int64, ctx context.Context) {
+	failedFrom := int64(-1) // first span that failed to land
 	defer func() {
 		f.raMu.Lock()
 		f.raPrefetching = false
+		if failedFrom >= 0 {
+			// The frontier moved past blocks that never landed. Pull it back, so
+			// the next read refills from there instead of crawling on demand.
+			if b := failedFrom / int64(ReadAheadBlock); f.raPrefetchedTo > b {
+				f.raPrefetchedTo = b
+			}
+			// The refill also takes the rest of the head's block, as a first
+			// window does: the reader is in it now.
+			f.raPrimed = false
+			f.raHoldUntil = time.Now().Add(windowRetryHold).UnixNano()
+		}
 		f.raMu.Unlock()
 		f.CacheWg.Done() // Release waits on this before closing cacheFD/pool.
 	}()
@@ -2924,6 +2939,9 @@ func (d *Dir) prefetchRange(f *File, pool *StreamPool, cacheFD *os.File, bitmap 
 		queue = queue[1:]
 		r := <-w.done
 		if failed || r.err != nil || len(r.data) == 0 {
+			if !failed && ctx.Err() == nil {
+				failedFrom = w.from // a seek's cancel is not a failure
+			}
 			failed = true
 			stopRange()
 			f.finishFetch(w.bf, errBlockFetchIncomplete)
@@ -2983,6 +3001,10 @@ func (d *Dir) prefetchRange(f *File, pool *StreamPool, cacheFD *os.File, bitmap 
 		land() // every span issued is received, so no fetch outlives the range
 	}
 }
+
+// windowRetryHold spaces window refills after a failed one, so a link with
+// every lane down sees one attempt per hold, not one per read.
+const windowRetryHold = 500 * time.Millisecond
 
 // windowDepth is how many read-ahead spans prefetchRange keeps in flight. Two
 // hide a round trip plus the server's preparation, which is shorter than one 16
@@ -3367,6 +3389,10 @@ func (d *Dir) maybeReadAhead(f *File, pool *StreamPool, cacheFD *os.File, bitmap
 		f.raMu.Unlock()
 		return
 	}
+	if f.raHoldUntil != 0 && time.Now().UnixNano() < f.raHoldUntil {
+		f.raMu.Unlock()
+		return // a window just failed: give the lanes a moment
+	}
 	// A whole-file fill at most one block behind the read head brings the
 	// window's bytes first. The detector stays current, so the window starts on
 	// the next read if the fill stops short.
@@ -3398,6 +3424,54 @@ func (d *Dir) maybeReadAhead(f *File, pool *StreamPool, cacheFD *os.File, bitmap
 	f.CacheWg.Add(1) // paired with prefetchRange's deferred CacheWg.Done()
 	go d.prefetchRange(f, pool, cacheFD, bitmap, from, target, remoteFileSize, pctx)
 }
+
+// poolRetireDelay is how long a pool replaced by a lane change stays open, so
+// the reads still in it finish. It is far longer than one fetch.
+var poolRetireDelay = seam.New(30 * time.Second)
+
+// migratePool moves f to a pool on the session's current lanes and returns the
+// pool the read uses. The old pool closes after poolRetireDelay. If no pool can
+// open, the old one stays and counts as current, so a read tries once per change.
+func (d *Dir) migratePool(f *File, old *StreamPool, fh uint64, path string, size int64, gen uint64) *StreamPool {
+	prov := d.liveProvider(f)
+	if prov == nil {
+		old.gen.Store(gen)
+		return old
+	}
+	streamCtx, cancel := context.WithCancel(d.Ctx())
+	np, err := NewStreamPool(prov, streamCtx, fh, path, poolSizeForFile(size))
+	if err != nil {
+		cancel()
+		old.gen.Store(gen)
+		return old
+	}
+	np.gen.Store(gen)
+	d.OpenMapLock.Lock()
+	if f.StreamPool != old { // another read moved or reopened it first
+		cur := f.StreamPool
+		d.OpenMapLock.Unlock()
+		cancel()
+		_ = np.Close()
+		if cur == nil {
+			return old
+		}
+		return cur
+	}
+	oldCancel := f.StreamCancel
+	f.StreamPool = np
+	f.StreamCancel = cancel
+	d.OpenMapLock.Unlock()
+	time.AfterFunc(poolRetireDelay.Load(), func() {
+		_ = old.Close()
+		if oldCancel != nil {
+			oldCancel()
+		}
+	})
+	return np
+}
+
+// readRetrySleep is the backoff of Read's fetch retries; tests record it.
+var readRetrySleep = seam.New(time.Sleep)
 
 // readLogger is Read's logger, carrying the read's identity.
 func (d *Dir) readLogger(path string, fh uint64, offset int64) *slog.Logger {
@@ -3496,7 +3570,9 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 	// the engine lock and allocates.
 	needPool := ok && notLocalSynced && pool == nil && bitmap != nil && !bitmap.IsComplete()
 	var lazyProv types.FileStreamProvider
+	var lazyGen uint64
 	if needPool {
+		lazyGen = d.lanes()
 		lazyProv = d.liveProvider(f)
 	}
 	if needPool && lazyProv != nil {
@@ -3507,6 +3583,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 			streamCancel()
 			logger().Warn("Failed to create on-demand stream pool", "error", openErr)
 		} else {
+			newPool.gen.Store(lazyGen)
 			d.OpenMapLock.Lock()
 			f.StreamPool = newPool
 			f.StreamCancel = streamCancel
@@ -3552,6 +3629,11 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 	}
 
 	if ok && notLocalSynced && pool != nil {
+		// The session's lanes changed since this pool opened (a reconnect, a QUIC
+		// lane up or down): move to a pool on the current lanes.
+		if g := d.lanes(); pool.gen.Load() != g {
+			pool = d.migratePool(f, pool, fh, path, remoteFileSize, g)
+		}
 		// HYBRID READ: Check bitmap to decide local vs remote.
 		// If all chunks for this range are already downloaded (by prefetch or prior read),
 		// serve from local cache. Otherwise fetch on-demand from remote.
@@ -3737,6 +3819,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 			}
 
 			// Try to re-establish the stream pool, on the session's provider.
+			gen := d.lanes()
 			if prov := d.liveProvider(f); prov != nil {
 				// logger.Info("Attempting to re-establish stream pool", "path", path, "attempt", attempt+1)
 				streamCtx, streamCancel := context.WithCancel(d.Ctx())
@@ -3744,7 +3827,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 				if openErr != nil {
 					streamCancel()
 					logger().Error("Failed to re-establish stream pool", "error", openErr)
-					time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond) // Backoff.
+					readRetrySleep.Load()(time.Duration(attempt+1) * 500 * time.Millisecond) // Backoff.
 					continue
 				}
 
@@ -3757,16 +3840,17 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 				}
 
 				// Update file with new pool (need lock).
+				newPool.gen.Store(gen)
 				d.OpenMapLock.Lock()
 				f.StreamPool = newPool
 				f.StreamCancel = streamCancel
 				d.OpenMapLock.Unlock()
 
 				pool = newPool
-				// logger.Info("Stream pool re-established successfully", "path", path)
+				continue // The fresh pool is the retry: no backoff before it.
 			}
 
-			time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond) // Backoff.
+			readRetrySleep.Load()(time.Duration(attempt+1) * 200 * time.Millisecond) // Backoff.
 		}
 		if readErr == nil && len(data) > 0 {
 			f.WireBytes.Add(uint64(len(data)))

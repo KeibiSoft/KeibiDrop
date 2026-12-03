@@ -65,7 +65,7 @@ func TestHealthMonitor_InboundGoneFiresOnceAndMarksDown(t *testing.T) {
 	m.health.Store(int32(HealthHealthy))
 	fired := 0
 	var changes []ConnectionHealth
-	m.OnInboundGone = func() { fired++ }
+	m.OnInboundGone = func(*SecureConn) { fired++ }
 	m.OnHealthChange = func(_, cur ConnectionHealth) { changes = append(changes, cur) }
 	m.tick()
 	m.tick()
@@ -81,7 +81,66 @@ func TestHealthMonitor_LiveInboundDoesNotFire(t *testing.T) {
 	defer near.Close()
 	in := NewSecureConn(near, testkit.RandBytes(t, 32), kbc.CipherChaCha20, NoncePrefixInbound)
 	m := &HealthMonitor{inbound: in, logger: testkit.DiscardLogger()}
-	m.OnInboundGone = func() { t.Fatal("fired on a live leg") }
+	m.OnInboundGone = func(*SecureConn) { t.Fatal("fired on a live leg") }
 	m.TransferStarted() // the tick then skips its heartbeat, so no client is needed
 	m.tick()
+}
+
+// The verdict comes at the friend's close, not at the next tick: a monitor
+// whose next tick is an hour away still fires at once.
+func TestHealthMonitor_InboundGoneFiresAtTheClose(t *testing.T) {
+	near, far := net.Pipe()
+	in := NewSecureConn(near, testkit.RandBytes(t, 32), kbc.CipherChaCha20, NoncePrefixInbound)
+	fired := make(chan struct{}, 1)
+	m := &HealthMonitor{inbound: in, logger: testkit.DiscardLogger(), Interval: time.Hour}
+	m.OnInboundGone = func(*SecureConn) { fired <- struct{}{} }
+	m.Start()
+	defer m.Stop()
+	_ = far.Close()
+	require.Error(t, readOnce(in))
+	select {
+	case <-fired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no verdict at the friend's close")
+	}
+	require.Equal(t, HealthDisconnected, m.Health())
+}
+
+// A reconnect replaced the inbound leg, then the friend closed the old one, as
+// the responder of a reconnect does: that close is no loss. Before, the old
+// monitor took it for one and started a second reconnect right after the first.
+func TestHealthMonitor_ClosedLegAReconnectReplacedIsNoLoss(t *testing.T) {
+	key := testkit.RandBytes(t, 32)
+	leg := func() (*SecureConn, net.Conn) {
+		near, far := net.Pipe()
+		t.Cleanup(func() { _ = near.Close(); _ = far.Close() })
+		return NewSecureConn(near, key, kbc.CipherChaCha20, NoncePrefixInbound), far
+	}
+	monitorOn := func(s *Session, in *SecureConn, fired *int) *HealthMonitor {
+		m := &HealthMonitor{session: s, inbound: in, logger: testkit.DiscardLogger()}
+		m.OnInboundGone = func(*SecureConn) { *fired++ }
+		return m
+	}
+
+	s := &Session{}
+	old, oldFar := leg()
+	s.SetInboundConn(old)
+	var replacedFired int
+	m := monitorOn(s, old, &replacedFired)
+	fresh, _ := leg()
+	s.SetInboundConn(fresh) // the reconnect's new leg
+	_ = oldFar.Close()
+	require.Error(t, readOnce(old))
+	require.False(t, m.inboundLost(), "the close of a replaced leg was taken for a loss")
+	require.Zero(t, replacedFired)
+
+	// The guard keeps the real case: the session's own leg closed.
+	cur, curFar := leg()
+	s.SetInboundConn(cur)
+	var curFired int
+	m = monitorOn(s, cur, &curFired)
+	_ = curFar.Close()
+	require.Error(t, readOnce(cur))
+	require.True(t, m.inboundLost())
+	require.Equal(t, 1, curFired)
 }

@@ -655,6 +655,7 @@ func (kd *KeibiDrop) dialQUICControlWithRetry(ctx context.Context, gen uint64, p
 			}
 			kd.quicLastDialErr = ""
 			kd.mu.Unlock()
+			kd.laneGen.Add(1)
 			if oldHB != nil {
 				oldHB() // The superseded heartbeat exits now.
 			}
@@ -753,6 +754,7 @@ func (kd *KeibiDrop) StopQUICControlChannel() {
 		hb()
 	}
 	if cc != nil {
+		kd.laneGen.Add(1)
 		_ = cc.Close()
 	}
 	if srv != nil {
@@ -929,6 +931,7 @@ func (kd *KeibiDrop) demoteQUICControl(err error) {
 	if cc == nil {
 		return // Already demoted by a concurrent failure.
 	}
+	kd.laneGen.Add(1)
 	kd.logger.Warn("QUIC control lane failed; demoting, redialing in background", "error", err)
 	_ = cc.Close()
 	if mc != nil {

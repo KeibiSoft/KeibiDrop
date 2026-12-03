@@ -9,6 +9,7 @@ package filesystem
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
 )
@@ -21,13 +22,17 @@ type StreamPool struct {
 	streams []types.RemoteFileStream
 	size    int
 
-	provider types.FileStreamProvider
-	ctx      context.Context
-	inode    uint64
-	path     string
-	mu       sync.Mutex
-	bulk     [bulkLanes]types.RemoteFileStream // The window's lanes; nil until a fetch uses one.
-	closed   bool
+	provider  types.FileStreamProvider
+	ctx       context.Context
+	inode     uint64
+	path      string
+	mu        sync.Mutex
+	bulk      [bulkLanes]types.RemoteFileStream // The window's lanes; nil until a fetch uses one.
+	bulkSeq   [bulkLanes]uint64                 // When each lane opened, in bulkOpens.
+	bulkOpens uint64                            // Lanes opened so far.
+	closed    bool
+	// gen is the session's lane generation the pool opened on (Dir.lanes).
+	gen atomic.Uint64
 }
 
 // bulkLanes is how many window fetches can be in flight on the bulk lane, one
@@ -71,32 +76,60 @@ func (p *StreamPool) ReadAt(ctx context.Context, offset int64, size int64) ([]by
 // stays with the miss while the window rides TCP. Consecutive blocks take
 // alternate lanes. A provider without the lane serves the fetch from the pool.
 func (p *StreamPool) ReadAtBulk(ctx context.Context, offset int64, size int64) ([]byte, error) {
-	if s := p.bulkStream(int(offset/ReadAheadBlock) % bulkLanes); s != nil {
-		return s.ReadAt(ctx, offset, size)
+	lane := int(offset/ReadAheadBlock) % bulkLanes
+	if s, opens := p.bulkStream(lane); s != nil {
+		data, err := s.ReadAt(ctx, offset, size)
+		if err != nil {
+			p.dropBulk(opens)
+		}
+		return data, err
 	}
 	return p.ReadAt(ctx, offset, size)
 }
 
-// bulkStream returns a window lane, opening it on first use. It is opened late
-// because most opens never stream far enough for the window to fire.
-func (p *StreamPool) bulkStream(lane int) types.RemoteFileStream {
+// dropBulk closes the window lanes opened before a failed fetch began (opens):
+// they ride one connection, so when it dies they all do. The next window fetch
+// opens new ones, on QUIC when TCP is down.
+func (p *StreamPool) dropBulk(opens uint64) {
+	var dead [bulkLanes]types.RemoteFileStream
+	p.mu.Lock()
+	for i, s := range p.bulk {
+		if s != nil && p.bulkSeq[i] <= opens {
+			dead[i] = s
+			p.bulk[i] = nil
+		}
+	}
+	p.mu.Unlock()
+	for _, s := range dead {
+		if s != nil {
+			_ = s.Close()
+		}
+	}
+}
+
+// bulkStream returns a window lane, opening it on first use, and bulkOpens. It
+// is opened late because most opens never stream far enough for the window to
+// fire.
+func (p *StreamPool) bulkStream(lane int) (types.RemoteFileStream, uint64) {
 	opener, ok := p.provider.(types.BulkReadOpener)
 	if !ok {
-		return nil
+		return nil, 0
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
-		return nil
+		return nil, 0
 	}
 	if p.bulk[lane] == nil {
 		s, err := opener.OpenRemoteFileBulk(p.ctx, p.inode, p.path)
 		if err != nil {
-			return nil // This fetch takes the pool; the next one tries again.
+			return nil, 0 // This fetch takes the pool; the next one tries again.
 		}
+		p.bulkOpens++
 		p.bulk[lane] = s
+		p.bulkSeq[lane] = p.bulkOpens
 	}
-	return p.bulk[lane]
+	return p.bulk[lane], p.bulkOpens
 }
 
 // Close closes all streams in the pool.

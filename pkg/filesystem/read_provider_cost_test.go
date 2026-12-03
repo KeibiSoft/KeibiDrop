@@ -70,6 +70,7 @@ func openHandleWithPool(tb testing.TB) (root *Dir, fh uint64, content []byte, fa
 	}
 	fh = allocHandleID()
 	root.OpenFileHandlers[fh] = &HandleEntry{FD: int(cacheFD.Fd()), File: f}
+	root.SetLaneGen(new(atomic.Uint64)) // the lane check runs on every read
 	return root, fh, content, factoryCalls
 }
 

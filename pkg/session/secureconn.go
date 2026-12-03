@@ -422,6 +422,8 @@ type SecureConn struct {
 	// peerGone: a read failed while this side had not closed the conn, so
 	// the friend closed or reset it. Set on the error path only.
 	peerGone atomic.Bool
+	// onPeerGone runs once, in its own goroutine, when peerGone is first set.
+	onPeerGone atomic.Pointer[func()]
 
 	// wMu serializes the writer and its inline ratchet: holding it across the ratchet keeps
 	// the epoch bump single-flight (nonce never reused) and the records ordered (so the
@@ -533,11 +535,18 @@ func (s *SecureConn) notePeerGone(err error) {
 	if errors.As(err, &ne) && ne.Timeout() {
 		return
 	}
-	s.peerGone.Store(true)
+	if s.peerGone.CompareAndSwap(false, true) {
+		if fn := s.onPeerGone.Load(); fn != nil {
+			go (*fn)()
+		}
+	}
 }
 
 // PeerGone reports that the friend closed or reset this conn (notePeerGone).
 func (s *SecureConn) PeerGone() bool { return s.peerGone.Load() }
+
+// SetOnPeerGone sets what runs when the friend's close is first seen.
+func (s *SecureConn) SetOnPeerGone(fn func()) { s.onPeerGone.Store(&fn) }
 
 // RemoteAddr returns the remote network address.
 func (s *SecureConn) RemoteAddr() net.Addr {

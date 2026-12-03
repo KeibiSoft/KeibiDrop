@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
@@ -113,5 +114,20 @@ func TestRead_MissWithNoLinkIsEIONotZeros(t *testing.T) {
 	buf := make([]byte, 256*1024)
 	if n := root.Read("/f.bin", buf, 3*ChunkSize, fh); n != -winfuse.EIO {
 		t.Fatalf("Read returned %d, want -EIO", n)
+	}
+}
+
+// After a pool opens again, the retry runs at once: the read in flight when a
+// reconnect lands waits for one fetch, not for a backoff before it.
+func TestRead_RetryOnAFreshPoolDoesNotWait(t *testing.T) {
+	var slept []time.Duration
+	prev := readRetrySleep.Load()
+	readRetrySleep.Store(func(d time.Duration) { slept = append(slept, d) })
+	t.Cleanup(func() { readRetrySleep.Store(prev) })
+	live := &countingProvider{content: makePattern(reconnectTestSize)}
+	root, fh, _, content := fileMadeBeforeReconnect(t, true, live)
+	requireServed(t, root, fh, content)
+	if len(slept) != 0 {
+		t.Fatalf("the retry slept %v before using the fresh pool", slept)
 	}
 }
