@@ -482,6 +482,11 @@ endif
 # Rust UI (FUSE toggle is in the UI, no need for NO_FUSE env)
 run-alice:
 	KEIBIDROP_CONFIG_DIR=$(HOME)/.config/keibidrop-alice TO_MOUNT_PATH=$(ALICE_MOUNT) KEIBIDROP_RELAY=$(RELAY) BRIDGE_ADDR=$(BRIDGE) INBOUND_PORT=26001 OUTBOUND_PORT=26002 bash $(SCRIPTS)/example_run_rust_ui_nofuse.sh
+# Alice as an app bundle (~/Applications/KeibiDrop-dev.app), so the Finder's
+# "Send with KeibiDrop" and kd:// links reach her. Use it in place of run-alice.
+run-alice-app:
+	KEIBIDROP_RELAY=$(RELAY) BRIDGE_ADDR=$(BRIDGE) bash $(SCRIPTS)/alice_app.sh
+	open $(HOME)/Applications/KeibiDrop-dev.app
 run-bob:
 	KEIBIDROP_CONFIG_DIR=$(HOME)/.config/keibidrop-bob TO_MOUNT_PATH=$(BOB_MOUNT) KEIBIDROP_RELAY=$(RELAY) BRIDGE_ADDR=$(BRIDGE) INBOUND_PORT=26003 OUTBOUND_PORT=26004 bash $(SCRIPTS)/example_run_rust_ui.sh
 
@@ -533,6 +538,7 @@ help:
 	@echo ""
 	@echo "Run (dev):                    Alice=26001/26002  Bob=26003/26004"
 	@echo "  make run-alice              Rust UI, Alice (FUSE toggle in UI)"
+	@echo "  make run-alice-app          Rust UI, Alice as an app (Finder service, kd:// links)"
 	@echo "  make run-bob                Rust UI, Bob   (FUSE toggle in UI)"
 	@echo "  make run-cli-alice          Go CLI, Alice"
 	@echo "  make run-cli-bob            Go CLI, Bob"
@@ -616,7 +622,7 @@ android-deploy: build-android
         test test-race lint sec install-proto protoc rust-bindings slint-preview \
         package-macos package-tar package-deb package-windows package-choco package-mcpb \
         checksums clean-dist clean \
-        run-alice run-bob \
+        run-alice run-alice-app run-bob \
         run-cli-alice run-cli-bob \
         run-kd-alice run-kd-bob \
         run-bridge-alice run-bridge-bob run-bridge-alice-fuse run-bridge-bob-fuse \

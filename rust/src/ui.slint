@@ -1508,6 +1508,23 @@ export component MainWindow inherits Window {
     callback add_peer_code();
     callback copy_my_code();
     callback copy_invite_link(); // one page that carries the download and this code
+    // "Add a device or friend": the one-link invite sheet. A plain layout
+    // until the 0.6.0 frames exist. The engine makes the invite and waits
+    // for the answer; the sheet only shows it.
+    // The chip by the version line switches between the old view (0.5
+    // screens only) and the new view (with the sheets above), to compare.
+    in-out property<bool> new_view: true;
+    in-out property<bool> add_visible: false;
+    in-out property<bool> add_own_device: false;
+    in property<string> add_link: "";
+    in property<string> add_code: "";
+    in property<string> add_expires: "";
+    in property<int> add_open_count: 0;
+    callback add_open();
+    callback add_make(string, bool); // form "link" or "code", own device
+    callback add_copy_link();
+    callback add_cancel_invites();
+    callback add_join(string); // a pasted code or link
     callback create_room_pressed();
     callback join_room_pressed();
     callback connect_pressed();
@@ -1915,14 +1932,21 @@ export component MainWindow inherits Window {
                     accessible-label: "Copy my code";
                     clicked => { root.copy_my_code(); }
                 }
-                // The invite link carries this code to the other person.
+                // New view: opens the one-link invite sheet. Old view: copies
+                // a link that carries this code.
                 if !root.local_mode: FieldAction {
                     x: 100px;
                     width: code-field.button-width - 100px;
                     dim: true;
                     text: "Invite link";
-                    accessible-label: "Copy invite link";
-                    clicked => { root.copy_invite_link(); }
+                    accessible-label: root.new_view ? "Add a device or friend" : "Copy invite link";
+                    clicked => {
+                        if (root.new_view) {
+                            root.add_open();
+                        } else {
+                            root.copy_invite_link();
+                        }
+                    }
                 }
             }
             if !root.local_mode: Label {
@@ -3390,6 +3414,120 @@ export component MainWindow inherits Window {
     // Send with KeibiDrop: the queued names, the friends, Send and Cancel.
     // Children measure from send-dialog.card-width and card-height: `parent` of
     // an Overlay child is the whole window.
+    // The one-link invite sheet: who it is for, a link or a short code, the
+    // open invites, and a field for a code or link someone else sent.
+    if root.add_visible: add-sheet := Overlay {
+        heading: "Add a device or friend";
+        subheading: "Send the link or the code to one person.";
+        card-x: (root.width - self.card-width) / 2;
+        dismiss => { root.add_visible = false; }
+
+        Label { x: 24px; y: 20px; height: 20px; style: Theme.small; color: Theme.muted; silent: true; text: "Who is it for?"; }
+        OutlineButton {
+            x: 24px;
+            y: 44px;
+            text: "A friend";
+            accent: !root.add_own_device;
+            accessible-role: button;
+            accessible-label: "Invite a friend";
+            accessible-action-default => { self.clicked(); }
+            clicked => { root.add_own_device = false; }
+        }
+        OutlineButton {
+            x: 24px + 161px + 12px;
+            y: 44px;
+            text: "My own device";
+            accent: root.add_own_device;
+            accessible-role: button;
+            accessible-label: "Invite one of my own devices";
+            accessible-action-default => { self.clicked(); }
+            clicked => { root.add_own_device = true; }
+        }
+
+        PillButton {
+            x: 24px;
+            y: 100px;
+            text: "Copy link";
+            accessible-label: "Make an invite link and copy it";
+            clicked => { root.add_make("link", root.add_own_device); }
+        }
+        PillButton {
+            x: 24px + 161px + 12px;
+            y: 100px;
+            plain: true;
+            text: "Show code";
+            accessible-label: "Make a short invite code";
+            clicked => { root.add_make("code", root.add_own_device); }
+        }
+
+        if root.add_code != "": Label {
+            x: 24px;
+            y: 160px;
+            height: Theme.field-height;
+            style: Theme.title-wide;
+            color: Theme.text-strong;
+            text: root.add_code;
+        }
+        if root.add_code == "": link-field := Field {
+            x: 24px;
+            y: 160px;
+            width: add-sheet.card-width - 48px;
+            button-width: 98px;
+            read-only: true;
+            text: root.add_link != "" ? root.add_link : "Press Copy link or Show code.";
+            FieldAction {
+                width: link-field.button-width;
+                dim: true;
+                text: "Copy";
+                accessible-label: "Copy the invite link";
+                clicked => { root.add_copy_link(); }
+            }
+        }
+        Label {
+            x: 24px;
+            y: 208px;
+            height: 20px;
+            style: Theme.small;
+            color: Theme.faint;
+            text: (root.add_expires != "" ? "Expires " + root.add_expires + ". " : "")
+                + (root.add_open_count == 1 ? "1 invite open." : root.add_open_count > 1 ? root.add_open_count + " invites open." : "");
+        }
+        if root.add_open_count > 0: OutlineButton {
+            x: add-sheet.card-width - 24px - 161px;
+            y: 200px;
+            text: "Cancel invites";
+            accessible-role: button;
+            accessible-label: "Cancel every open invite";
+            accessible-action-default => { self.clicked(); }
+            clicked => { root.add_cancel_invites(); }
+        }
+
+        Label { x: 24px; y: 262px; height: 20px; style: Theme.small; color: Theme.muted; silent: true; text: "Got a code or a link from someone? Paste it here."; }
+        join-field := Field {
+            x: 24px;
+            y: 286px;
+            width: add-sheet.card-width - 48px;
+            button-width: 98px;
+            accepted => { root.add_join(self.text); }
+            FieldAction {
+                width: join-field.button-width;
+                text: "Join";
+                accessible-label: "Join with this code or link";
+                clicked => { root.add_join(join-field.text); }
+            }
+        }
+
+        OutlineButton {
+            x: 24px;
+            y: add-sheet.card-height - 24px - self.height;
+            text: "Close";
+            accessible-role: button;
+            accessible-label: "Close the invite sheet";
+            accessible-action-default => { self.clicked(); }
+            clicked => { root.add_visible = false; }
+        }
+    }
+
     if root.send_visible && root.send_enabled: send-dialog := Overlay {
         heading: "Send with KeibiDrop";
         subheading: root.send_names.length == 1 ? "1 file queued" : root.send_names.length + " files queued";
@@ -3500,6 +3638,21 @@ export component MainWindow inherits Window {
         style: Theme.chip;
         color: Theme.fainter;
         text: root.version_text;
+    }
+
+    // Old view or new view, left of the version text (all screens).
+    Chip {
+        x: version-line.x - self.width - 10px;
+        y: version-line.y + (version-line.height - self.height) / 2;
+        clickable: true;
+        text: root.new_view ? "New view" : "Old view";
+        accessible-role: button;
+        accessible-label: "Switch between the old view and the new view";
+        accessible-action-default => { self.clicked(); }
+        clicked => {
+            root.new_view = !root.new_view;
+            root.add_visible = false;
+        }
     }
 
     // Update offer, bottom left inside the box (all screens), set when a newer

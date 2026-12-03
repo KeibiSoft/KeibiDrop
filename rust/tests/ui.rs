@@ -495,6 +495,7 @@ fn fuse_offer_buttons_fire_accept_and_decline() {
 #[test]
 fn invite_link_button_fires_and_fits_the_window() {
     let app = app();
+    app.set_new_view(false); // the old view's Invite link button
     let fired = Rc::new(Cell::new(false));
     let f = fired.clone();
     app.on_copy_invite_link(move || f.set(true));
@@ -511,6 +512,7 @@ fn invite_link_button_fires_and_fits_the_window() {
 fn invite_link_button_clears_the_contacts_panel() {
     const CONTACTS_TOP: f32 = 546.0;
     let app = app();
+    app.set_new_view(false); // the old view's Invite link button
     let btn = one(&app, "Copy invite link");
     let bottom = btn.absolute_position().y + btn.size().height;
     assert!(
@@ -537,6 +539,7 @@ fn invite_link_button_clears_the_contacts_panel() {
 fn invite_button_ends_at_the_card_content_edge() {
     const CONTENT_RIGHT: f32 = 744.35;
     let app = app();
+    app.set_new_view(false); // the old view's Invite link button
     let btn = one(&app, "Copy invite link");
     let right = btn.absolute_position().x + btn.size().width;
     assert!(
@@ -1504,4 +1507,117 @@ fn a_notification_carries_what_it_answers() {
     // A notification from an older build carries a code only: no answer.
     assert_eq!(Answer::from_parts("", "fp1"), None);
     assert_eq!(Answer::from_parts("offer", ""), None);
+}
+
+// ---- The one-link invite sheet and the old view / new view chip ----
+
+const VIEW_CHIP: &str = "Switch between the old view and the new view";
+
+fn tap(app: &MainWindow, label: &str) {
+    one(app, label).invoke_accessible_default_action();
+}
+
+fn absent(app: &MainWindow, label: &str) -> bool {
+    ElementHandle::find_by_accessible_label(app, label)
+        .next()
+        .is_none()
+}
+
+// Records which of the two Invite link routes fired.
+fn record_invite_routes(app: &MainWindow) -> (Rc<Cell<bool>>, Rc<Cell<bool>>) {
+    let opened = Rc::new(Cell::new(false));
+    let copied = Rc::new(Cell::new(false));
+    let (o, c) = (opened.clone(), copied.clone());
+    app.on_add_open(move || o.set(true));
+    app.on_copy_invite_link(move || c.set(true));
+    (opened, copied)
+}
+
+#[test]
+fn new_view_invite_link_opens_the_sheet() {
+    let app = app();
+    assert!(app.get_new_view(), "the app must start in the new view");
+    let (opened, copied) = record_invite_routes(&app);
+    tap(&app, "Add a device or friend");
+    assert!(opened.get(), "new view: Invite link did not open the sheet");
+    assert!(!copied.get(), "new view: Invite link copied the old link");
+}
+
+#[test]
+fn old_view_invite_link_copies_the_old_link() {
+    let app = app();
+    let (opened, copied) = record_invite_routes(&app);
+    tap(&app, VIEW_CHIP);
+    assert!(!app.get_new_view(), "the chip did not switch to the old view");
+    tap(&app, "Copy invite link");
+    assert!(copied.get(), "old view: Invite link did not copy the old link");
+    assert!(!opened.get(), "old view: Invite link opened the sheet");
+    tap(&app, VIEW_CHIP);
+    assert!(app.get_new_view(), "the chip did not switch back");
+}
+
+#[test]
+fn view_chip_closes_the_sheet() {
+    let app = app();
+    app.set_add_visible(true);
+    tap(&app, VIEW_CHIP);
+    assert!(!app.get_add_visible(), "the sheet stayed open in the old view");
+}
+
+#[test]
+fn invite_sheet_sends_form_and_trust() {
+    let app = app();
+    app.set_add_visible(true);
+    let made = Rc::new(RefCell::new(Vec::new()));
+    let m = made.clone();
+    app.on_add_make(move |form, own| m.borrow_mut().push((form.to_string(), own)));
+    tap(&app, "Make an invite link and copy it");
+    tap(&app, "Invite one of my own devices");
+    tap(&app, "Make a short invite code");
+    tap(&app, "Invite a friend");
+    tap(&app, "Make a short invite code");
+    assert_eq!(
+        *made.borrow(),
+        vec![
+            ("link".to_string(), false),
+            ("code".to_string(), true),
+            ("code".to_string(), false),
+        ]
+    );
+}
+
+#[test]
+fn invite_sheet_join_copy_cancel_and_close_fire() {
+    let app = app();
+    app.set_add_visible(true);
+    let fired = Rc::new(RefCell::new(Vec::<&str>::new()));
+    let (j, c, x) = (fired.clone(), fired.clone(), fired.clone());
+    app.on_add_join(move |_| j.borrow_mut().push("join"));
+    app.on_add_copy_link(move || c.borrow_mut().push("copy"));
+    app.on_add_cancel_invites(move || x.borrow_mut().push("cancel"));
+    assert!(
+        absent(&app, "Cancel every open invite"),
+        "Cancel invites shows with no open invite"
+    );
+    app.set_add_open_count(2);
+    tap(&app, "Join with this code or link");
+    tap(&app, "Copy the invite link");
+    tap(&app, "Cancel every open invite");
+    assert_eq!(*fired.borrow(), vec!["join", "copy", "cancel"]);
+    assert_on_screen(&one(&app, "Close the invite sheet"), "the sheet's Close");
+    tap(&app, "Close the invite sheet");
+    assert!(!app.get_add_visible(), "Close left the sheet open");
+}
+
+#[test]
+fn invite_sheet_shows_the_code_in_place_of_the_link() {
+    let app = app();
+    app.set_add_visible(true);
+    app.set_add_code("K7Q2-M4XP".into());
+    assert!(
+        absent(&app, "Copy the invite link"),
+        "the link field shows while a code is on screen"
+    );
+    app.set_add_code("".into());
+    assert!(!absent(&app, "Copy the invite link"), "the link field is gone");
 }

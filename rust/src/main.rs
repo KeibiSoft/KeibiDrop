@@ -40,6 +40,48 @@ fn invite_link(code: &str) -> String {
     }
 }
 
+/// An invite the engine made (common.Invite): the sheet shows the link or the
+/// code and when it expires.
+#[derive(Deserialize, Default)]
+struct CreatedInvite {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    invite_link: String,
+    #[serde(default)]
+    expires_at: String,
+}
+
+/// KD_InviteCreate: form "link" or "code", trust "mine" or "friend". The
+/// engine starts its wait for the answer. Err holds the engine's error.
+fn invite_create(form: &str, trust: &str) -> Result<CreatedInvite, String> {
+    let (Ok(f), Ok(t)) = (CString::new(form), CString::new(trust)) else {
+        return Err(String::new());
+    };
+    let inv: Option<CreatedInvite> = unsafe {
+        c_json(bindings::KD_InviteCreate(
+            f.as_ptr() as *mut i8,
+            t.as_ptr() as *mut i8,
+        ))
+    };
+    inv.ok_or_else(get_last_error_raw)
+}
+
+/// The number of open invites, for the sheet's "N invites open" line.
+fn refresh_open_invites(app: &MainWindow) {
+    let open: Vec<serde_json::Value> =
+        unsafe { c_json(bindings::KD_OpenInvites()) }.unwrap_or_default();
+    app.set_add_open_count(open.len() as i32);
+}
+
+/// "2026-12-09T20:55:01.5+02:00" becomes "2026-12-09 20:55".
+fn short_time(rfc3339: &str) -> String {
+    match (rfc3339.get(..10), rfc3339.get(11..16)) {
+        (Some(day), Some(time)) => format!("{day} {time}"),
+        _ => rfc3339.to_string(),
+    }
+}
+
 /// Whether an engine event ends the session, so the UI unmounts, tells the peer
 /// to disconnect and returns to the connect screen.
 ///
@@ -2365,6 +2407,10 @@ fn main() {
         {
             app.set_send_enabled(false);
         }
+        // KEIBIDROP_VIEW=old starts in the old view (the chip switches it).
+        if env::var("KEIBIDROP_VIEW").map(|v| v == "old").unwrap_or(false) {
+            app.set_new_view(false);
+        }
         for p in &send_args {
             queue_send(&app, p);
         }
@@ -2706,6 +2752,94 @@ fn main() {
                     "Could not copy. Send your code instead.",
                 ),
             }
+        });
+
+        // The one-link invite sheet. The engine makes the invite and waits
+        // for the answer; it arrives as invite_answered, then a request card.
+        let weak_add = app.as_weak();
+        app.on_add_open(move || {
+            if let Some(app) = weak_add.upgrade() {
+                refresh_open_invites(&app);
+                app.set_add_visible(true);
+            }
+        });
+        let weak_make = app.as_weak();
+        let mut make_ctx = ClipboardContext::new().ok();
+        app.on_add_make(move |form, own| {
+            let Some(app) = weak_make.upgrade() else {
+                return;
+            };
+            let trust = if own { "mine" } else { "friend" };
+            let inv = match invite_create(form.as_str(), trust) {
+                Ok(inv) => inv,
+                Err(e) => {
+                    show_toast(&weak_make, &humanize_error(&e));
+                    return;
+                }
+            };
+            let is_code = form.as_str() == "code";
+            app.set_add_code(if is_code { inv.code.as_str() } else { "" }.into());
+            app.set_add_link(inv.invite_link.as_str().into());
+            app.set_add_expires(short_time(&inv.expires_at).into());
+            refresh_open_invites(&app);
+            if !is_code {
+                let copied = matches!(
+                    make_ctx.as_mut().map(|c| c.set_contents(inv.invite_link.clone())),
+                    Some(Ok(()))
+                );
+                show_toast(
+                    &weak_make,
+                    if copied {
+                        "Invite link copied. Send it in any chat."
+                    } else {
+                        "Could not copy. Select the link and copy it."
+                    },
+                );
+            }
+        });
+        let weak_copy_link = app.as_weak();
+        let mut copy_link_ctx = ClipboardContext::new().ok();
+        app.on_add_copy_link(move || {
+            let Some(app) = weak_copy_link.upgrade() else {
+                return;
+            };
+            let link = app.get_add_link().to_string();
+            if link.is_empty() {
+                show_toast(&weak_copy_link, "Press Copy link first.");
+                return;
+            }
+            if let Some(Ok(())) = copy_link_ctx.as_mut().map(|c| c.set_contents(link)) {
+                show_toast(&weak_copy_link, TOAST_COPIED);
+            }
+        });
+        let weak_cancel_inv = app.as_weak();
+        app.on_add_cancel_invites(move || {
+            if let Ok(all) = CString::new("") {
+                bindings::KD_InviteCancel(all.as_ptr() as *mut i8);
+            }
+            if let Some(app) = weak_cancel_inv.upgrade() {
+                app.set_add_link("".into());
+                app.set_add_code("".into());
+                app.set_add_expires("".into());
+                refresh_open_invites(&app);
+            }
+            show_toast(&weak_cancel_inv, "Invites cancelled. Their links and codes stop working.");
+        });
+        // A pasted code or link takes the code field's route: Add shows who
+        // sent it and the safety words, and Connect stays the person's press.
+        let weak_add_join = app.as_weak();
+        app.on_add_join(move |text| {
+            let Some(app) = weak_add_join.upgrade() else {
+                return;
+            };
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            app.set_add_visible(false);
+            app.set_peer_code(text.into());
+            app.set_peer_code_added(false);
+            app.invoke_add_peer_code();
         });
 
         // Create/Join Room setup
@@ -4503,6 +4637,14 @@ fn main() {
                                     format!("{who} joined your invite.")
                                 },
                             );
+                            // The sheet would cover the request card.
+                            let _ = weak_evt.upgrade_in_event_loop(|app| {
+                                app.set_add_visible(false);
+                                app.set_add_link("".into());
+                                app.set_add_code("".into());
+                                app.set_add_expires("".into());
+                                refresh_open_invites(&app);
+                            });
                         } else if let Some(count) = evt.strip_prefix("transfer_done:") {
                             let msg = format!(
                                 "{} received in your inbox folder.",
