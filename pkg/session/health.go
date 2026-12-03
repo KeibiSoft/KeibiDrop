@@ -83,6 +83,12 @@ type HealthMonitor struct {
 	// so without it a session whose inbound leg died alone stays up and deaf.
 	OnInboundGone func(leg *SecureConn)
 	inboundGone   atomic.Bool
+	// OtherLaneAlive reports that another lane to the friend answered lately
+	// (the QUIC lane). Then a heartbeat that failed while its TCP leg received
+	// nothing is a dead path, not a busy one: OnTCPSilent.
+	OtherLaneAlive func() bool
+	OnTCPSilent    func()
+	tcpSilent      atomic.Bool
 
 	// Control
 	ctx    context.Context
@@ -325,9 +331,58 @@ func (m *HealthMonitor) tick() {
 	if m.RekeyEnabled && m.maybeRekey() {
 		return
 	}
-	if err := m.sendHeartbeat(); err != nil {
-		m.handleFailure(err)
+	// The bytes the leg received by the last part of the heartbeat: a timer
+	// samples them there, and a heartbeat that answers stops it.
+	var late atomic.Uint64
+	late.Store(m.outboundRecv())
+	sample := time.AfterFunc(m.Timeout-min(tcpQuietWindow, m.Timeout/2), func() { late.Store(m.outboundRecv()) })
+	err := m.sendHeartbeat()
+	sample.Stop()
+	if err == nil {
+		return
 	}
+	// Nothing arrived on the leg in that last part, not even bulk bytes.
+	if m.outboundRecv() == late.Load() && m.tcpSilentLost() {
+		return
+	}
+	m.handleFailure(err)
+}
+
+// tcpQuietWindow is the last part of a failed heartbeat in which its TCP leg
+// must receive nothing to count as silent. A heartbeat in flight at the loss
+// saw the last bytes before it in its first part.
+const tcpQuietWindow = 2 * time.Second
+
+// outboundRecv is the bytes the outbound leg received: replies to this side's
+// calls, heartbeats included.
+func (m *HealthMonitor) outboundRecv() uint64 {
+	if m.outbound == nil {
+		return 0
+	}
+	_, recv, _, _ := m.outbound.GetStats()
+	return recv
+}
+
+// tcpSilentLost gives, once, a certain verdict for a TCP leg that received
+// nothing while its heartbeat failed and another lane to the friend answers:
+// the friend is there and the TCP path is not. No transfer defers it.
+func (m *HealthMonitor) tcpSilentLost() bool {
+	if m.OnTCPSilent == nil || m.OtherLaneAlive == nil || m.outbound == nil || !m.OtherLaneAlive() {
+		return false
+	}
+	if m.session != nil && m.session.OutboundConn() != m.outbound {
+		return false // A reconnect replaced the leg.
+	}
+	if !m.tcpSilent.CompareAndSwap(false, true) {
+		return false // Given once; the failure count goes on, so it refires.
+	}
+	old := ConnectionHealth(m.health.Swap(int32(HealthDisconnected)))
+	m.logger.Warn("The TCP leg went silent while the other lane answers")
+	if old != HealthDisconnected && m.OnHealthChange != nil {
+		m.OnHealthChange(old, HealthDisconnected)
+	}
+	m.OnTCPSilent()
+	return true
 }
 
 // inboundLost reports a dead inbound leg and, the first time, marks the link

@@ -27,7 +27,7 @@ func TestLaneGen_QUICDownAndStopBump(t *testing.T) {
 	kd := &KeibiDrop{logger: testkit.TestLogger(t)}
 	g := kd.laneGen.Load()
 	kd.quicControlClient = deadTransport(t)
-	kd.demoteQUICControl(errors.New("lane failed in test"))
+	kd.demoteQUICControl(kd.quicControlClient, errors.New("lane failed in test"))
 	require.Equal(t, g+1, kd.laneGen.Load(), "demote")
 	kd.StopQUICControlChannel()
 	require.Equal(t, g+1, kd.laneGen.Load(), "a stop with no lane up")

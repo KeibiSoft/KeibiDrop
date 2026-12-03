@@ -149,6 +149,10 @@ func (r *ReconnectManager) OnDisconnect() {
 	}()
 }
 
+// initiatorWait is the initiator's pause before it dials. The model in
+// tests/model gives the same pairings for 200 ms as for the 1 s it was.
+var initiatorWait = seam.New(200 * time.Millisecond)
+
 // Stop halts any ongoing reconnection attempts and prevents new ones.
 func (r *ReconnectManager) Stop() {
 	r.stopped.Store(true)
@@ -249,8 +253,9 @@ func (r *ReconnectManager) attemptReconnect() error {
 	// Step 2: Execute role-specific reconnection
 	var err error
 	if r.IsReconnectInitiator() {
-		// Wait 1 second to let responder start listening
-		time.Sleep(1 * time.Second)
+		// A moment for the responder, which starts at once too; its listener
+		// queues a dial that comes before it accepts.
+		time.Sleep(initiatorWait.Load())
 		err = r.reconnectAsInitiator()
 	} else {
 		err = r.reconnectAsResponder()

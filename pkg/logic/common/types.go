@@ -165,6 +165,10 @@ type KeibiDrop struct {
 	quicGen             atomic.Uint64             // Channel generation. Every lane log line carries it, so two cycles never read as one.
 	quicAccepted        atomic.Uint64             // Inbound QUIC control conns accepted. The half-lane that was invisible before.
 	quicLastDialErr     string                    // Reason the outbound lane is down, for kd status. Guarded by kd.mu.
+	quicClientGen       uint64                    // Generation of quicControlClient. Guarded by kd.mu.
+	quicServerFull      bool                      // The QUIC server carries KeibiService, not Ping alone. Guarded by kd.mu.
+	quicRetired         []*retiredLane            // Clients a newer lane replaced, open for their grace. Guarded by kd.mu.
+	quicPingOK          atomic.Int64              // Unix ns of the QUIC lane's last answered Ping.
 
 	// Non-FUSE fallback.
 	SyncTracker *synctracker.SyncTracker

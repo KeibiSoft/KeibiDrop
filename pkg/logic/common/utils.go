@@ -858,13 +858,31 @@ var quicReadsOff = os.Getenv("KEIBIDROP_QUIC_READS") == "0"
 // farther, a miss on TCP waits behind read-ahead bytes.
 const quicReadsMinRTT = 15 * time.Millisecond
 
-// missesOnQUIC reports whether cache misses ride the QUIC lane: a direct lane
-// is up and not switched off, and the link is far or its round trip unknown.
-func missesOnQUIC(laneUp, relayed, off bool, rtt time.Duration) bool {
+// readRoute is how a stream provider routes the reads a blocked reader waits on.
+type readRoute int
+
+const (
+	readsOnTCP      readRoute = iota // TCP alone: no direct lane, or reads kept off it
+	readsOnQUIC                      // QUIC first, TCP the fallback: a far link
+	readsOnTCPSpare                  // TCP first, QUIC the fallback: a near link
+)
+
+// routeReads picks the route: a direct lane that is up and not switched off
+// carries the misses when the link is far or its round trip unknown, and is
+// the fallback when the link is near.
+func routeReads(laneUp, relayed, off bool, rtt time.Duration) readRoute {
 	if !laneUp || relayed || off {
-		return false
+		return readsOnTCP
 	}
-	return rtt == 0 || rtt >= quicReadsMinRTT
+	if rtt == 0 || rtt >= quicReadsMinRTT {
+		return readsOnQUIC
+	}
+	return readsOnTCPSpare
+}
+
+// missesOnQUIC reports whether cache misses ride the QUIC lane first.
+func missesOnQUIC(laneUp, relayed, off bool, rtt time.Duration) bool {
+	return routeReads(laneUp, relayed, off, rtt) == readsOnQUIC
 }
 
 // openStreamProvider is the FUSE OpenStreamProvider callback. It snapshots the session under
@@ -890,8 +908,12 @@ func (kd *KeibiDrop) openStreamProvider() types.FileStreamProvider {
 	// (2026-09-06). KEIBIDROP_QUIC_READS=0 keeps every read on TCP with the lane up,
 	// for A/B: on an uncongested direct leg from an Intel Mac the lane moved bulk
 	// bytes slower than TCP (BUGS 28), which is why the window no longer rides it.
-	if missesOnQUIC(qcc != nil, relayed, quicReadsOff, kd.linkRTT()) {
+	switch routeReads(qcc != nil, relayed, quicReadsOff, kd.linkRTT()) {
+	case readsOnQUIC:
 		return NewImplStreamProviderDual(s.GRPCClient, bindings.NewKeibiServiceClient(qcc)).WithFetchHook(kd.noteFetch)
+	case readsOnTCPSpare:
+		// A near link reads on TCP; the direct lane carries the reads while TCP is down.
+		return NewImplStreamProviderSpare(s.GRPCClient, bindings.NewKeibiServiceClient(qcc)).WithFetchHook(kd.noteFetch)
 	}
 	return NewImplStreamProvider(s.GRPCClient).WithFetchHook(kd.noteFetch)
 }

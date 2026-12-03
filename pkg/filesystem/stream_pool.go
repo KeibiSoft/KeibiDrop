@@ -28,11 +28,15 @@ type StreamPool struct {
 	path      string
 	mu        sync.Mutex
 	bulk      [bulkLanes]types.RemoteFileStream // The window's lanes; nil until a fetch uses one.
+	bulkStop  [bulkLanes]context.CancelFunc     // Ends a lane's stream: its fetch in flight fails at once.
 	bulkSeq   [bulkLanes]uint64                 // When each lane opened, in bulkOpens.
 	bulkOpens uint64                            // Lanes opened so far.
 	closed    bool
 	// gen is the session's lane generation the pool opened on (Dir.lanes).
 	gen atomic.Uint64
+	// bulkFailed: a window fetch failed on this pool, so the lanes it opened
+	// since ride the lane that survived (QUIC when TCP died).
+	bulkFailed atomic.Bool
 }
 
 // bulkLanes is how many window fetches can be in flight on the bulk lane, one
@@ -91,18 +95,37 @@ func (p *StreamPool) ReadAtBulk(ctx context.Context, offset int64, size int64) (
 // they ride one connection, so when it dies they all do. The next window fetch
 // opens new ones, on QUIC when TCP is down.
 func (p *StreamPool) dropBulk(opens uint64) {
+	p.bulkFailed.Store(true)
 	var dead [bulkLanes]types.RemoteFileStream
+	var stops [bulkLanes]context.CancelFunc
 	p.mu.Lock()
 	for i, s := range p.bulk {
 		if s != nil && p.bulkSeq[i] <= opens {
-			dead[i] = s
-			p.bulk[i] = nil
+			dead[i], stops[i] = s, p.bulkStop[i]
+			p.bulk[i], p.bulkStop[i] = nil, nil
 		}
 	}
 	p.mu.Unlock()
-	for _, s := range dead {
+	endLanes(dead, stops)
+}
+
+// leaveBulk ends every window lane: the fetches in flight on them fail at once,
+// and the next window fetch opens new ones.
+func (p *StreamPool) leaveBulk() {
+	p.mu.Lock()
+	dead, stops := p.bulk, p.bulkStop
+	p.bulk, p.bulkStop = [bulkLanes]types.RemoteFileStream{}, [bulkLanes]context.CancelFunc{}
+	p.mu.Unlock()
+	endLanes(dead, stops)
+}
+
+func endLanes(lanes [bulkLanes]types.RemoteFileStream, stops [bulkLanes]context.CancelFunc) {
+	for i, s := range lanes {
 		if s != nil {
 			_ = s.Close()
+		}
+		if stops[i] != nil {
+			stops[i]()
 		}
 	}
 }
@@ -121,13 +144,14 @@ func (p *StreamPool) bulkStream(lane int) (types.RemoteFileStream, uint64) {
 		return nil, 0
 	}
 	if p.bulk[lane] == nil {
-		s, err := opener.OpenRemoteFileBulk(p.ctx, p.inode, p.path)
+		lctx, stop := context.WithCancel(p.ctx)
+		s, err := opener.OpenRemoteFileBulk(lctx, p.inode, p.path)
 		if err != nil {
+			stop()
 			return nil, 0 // This fetch takes the pool; the next one tries again.
 		}
 		p.bulkOpens++
-		p.bulk[lane] = s
-		p.bulkSeq[lane] = p.bulkOpens
+		p.bulk[lane], p.bulkStop[lane], p.bulkSeq[lane] = s, stop, p.bulkOpens
 	}
 	return p.bulk[lane], p.bulkOpens
 }
@@ -136,17 +160,18 @@ func (p *StreamPool) bulkStream(lane int) (types.RemoteFileStream, uint64) {
 func (p *StreamPool) Close() error {
 	p.mu.Lock()
 	p.closed = true
-	bulk := p.bulk
-	p.bulk = [bulkLanes]types.RemoteFileStream{}
+	bulk, stops := p.bulk, p.bulkStop
+	p.bulk, p.bulkStop = [bulkLanes]types.RemoteFileStream{}, [bulkLanes]context.CancelFunc{}
 	p.mu.Unlock()
 	var firstErr error
-	for _, s := range bulk {
+	for i, s := range bulk {
 		if s == nil {
 			continue
 		}
 		if err := s.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		stops[i]()
 	}
 	for _, s := range p.streams {
 		if err := s.Close(); err != nil && firstErr == nil {

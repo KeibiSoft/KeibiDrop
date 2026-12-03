@@ -146,3 +146,33 @@ func TestInboundGone_WiredIntoTheMonitor(t *testing.T) {
 	kd := &KeibiDrop{logger: testkit.TestLogger(t)}
 	require.NotNil(t, kd.newConfiguredHealthMonitor(nil, nil, kd.logger).OnInboundGone)
 }
+
+// A silent TCP leg with the QUIC lane answering starts the reconnect at once,
+// also with a fetch in flight: the fetch waits on the dead leg. The TCP client
+// closes, so that fetch fails now and its read moves to the QUIC lane.
+func TestTCPSilent_StartsTheReconnectThroughAFetch(t *testing.T) {
+	cc := liveTransport(t)
+	kd := verdictKD(t, cc)
+	kd.onTCPSilent()
+	require.Equal(t, session.ReconnectStateReconnecting, kd.ReconnectManager.State())
+	require.Zero(t, kd.disconnectDeferrals.Load())
+	require.Equal(t, connectivity.Shutdown, cc.GetState(), "the calls on the silent leg end now")
+}
+
+// The QUIC lane counts as answering for two heartbeat intervals after a Ping.
+func TestQUICLaneAnswered(t *testing.T) {
+	kd := &KeibiDrop{}
+	require.False(t, kd.quicLaneAnswered(), "never answered")
+	kd.quicPingOK.Store(time.Now().UnixNano())
+	require.True(t, kd.quicLaneAnswered())
+	kd.quicPingOK.Store(time.Now().Add(-2*quicHeartbeatInterval - time.Second).UnixNano())
+	require.False(t, kd.quicLaneAnswered(), "answered too long ago")
+}
+
+// Every monitor the engine builds carries the silent-leg verdict.
+func TestTCPSilent_WiredIntoTheMonitor(t *testing.T) {
+	kd := &KeibiDrop{logger: testkit.TestLogger(t)}
+	hm := kd.newConfiguredHealthMonitor(nil, nil, kd.logger)
+	require.NotNil(t, hm.OtherLaneAlive)
+	require.NotNil(t, hm.OnTCPSilent)
+}

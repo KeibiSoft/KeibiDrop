@@ -200,6 +200,7 @@ func TestEnsureQUICMaintainer_ArmsAfterAStaleMaintainerReleases(t *testing.T) {
 		BridgeAddr:     relay.addr(),
 	}
 
+	kd.quicGen.Store(7) // the bring-up being armed
 	// A previous generation's maintainer is parked and still holds the flag.
 	require.True(t, kd.quicRedialing.CompareAndSwap(false, true))
 	kd.mu.Lock()

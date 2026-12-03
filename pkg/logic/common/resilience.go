@@ -29,6 +29,8 @@ func (kd *KeibiDrop) newConfiguredHealthMonitor(sess *session.Session, client bi
 	hm.OnRekeyNeeded = kd.onRekeyNeeded
 	hm.OnClockSkew = kd.noteClockSkew
 	hm.OnInboundGone = kd.onInboundGone
+	hm.OtherLaneAlive = kd.quicLaneAnswered
+	hm.OnTCPSilent = kd.onTCPSilent
 	// Near-wrap rescue watches the QUIC lane too. The lane ratchets independently of the
 	// TCP pair, and the rescue re-handshake re-derives the QUIC keys.
 	hm.ExtraEpoch = kd.QUICWriterEpoch
@@ -352,6 +354,22 @@ func (kd *KeibiDrop) onInboundGone(leg *session.SecureConn) {
 	kd.disconnect("inbound_closed", true, leg)
 }
 
+// onTCPSilent starts the reconnect when the TCP leg received nothing while the
+// QUIC lane answered. The calls waiting on the silent leg end now, so reads and
+// metadata move to the QUIC lane.
+func (kd *KeibiDrop) onTCPSilent() {
+	if kd.tearingDown.Load() || kd.peerLeaving.Load() {
+		return
+	}
+	kd.mu.Lock()
+	dead := kd.grpcClientConn
+	kd.mu.Unlock()
+	kd.disconnect("tcp_silent", true, nil)
+	if dead != nil {
+		_ = dead.Close()
+	}
+}
+
 // onNetworkLost starts the reconnect at once when the loss is certain: this
 // machine moved to another network, or the friend announced that it moved.
 // The old connections are dead, so a transfer in flight is no reason to wait.
@@ -375,6 +393,11 @@ func (kd *KeibiDrop) disconnect(reason string, certain bool, leg *session.Secure
 	// reconnect replaced is stale. Read after the state, as a reconnect swaps
 	// the legs before it reports connected.
 	if leg != nil && !kd.isInboundLeg(leg) {
+		return
+	}
+	// A WebRTC lane swap closes the bridge legs it leaves and rebuilds the
+	// stack itself: a verdict during it is about legs on their way out.
+	if kd.rtcSwapping() {
 		return
 	}
 
@@ -438,6 +461,9 @@ func (kd *KeibiDrop) onReconnected() {
 		return
 	}
 	logger.Info("Connection restored")
+	// The QUIC conns of the old session leave the fold set before the new
+	// session's gRPC can take a fold; a kept lane goes on with its keys.
+	kd.retireQUICFoldMembers()
 
 	// Snapshot the resilience handles and session under kd.mu. Teardown rewrites them.
 	kd.mu.Lock()
@@ -503,9 +529,10 @@ func (kd *KeibiDrop) onReconnected() {
 		return
 	}
 
-	// The re-handshake derived fresh QUIC keys, so the old QUIC control pair is dead.
-	// Restart it. The restart stops the old one first.
-	kd.StartQUICControlChannel()
+	// The re-handshake derived fresh QUIC keys. A direct lane is kept: conns
+	// made from now on get the new keys, and the conns in use finish their
+	// work. Other lanes restart.
+	kd.restartQUICAfterReconnect()
 
 	// Restart health monitoring with the fresh client. Snapshot kd.session under kd.mu,
 	// because teardown writes it, and publish the new monitor under the lock.
@@ -548,6 +575,10 @@ func (kd *KeibiDrop) onReconnected() {
 
 	// Re-fold on the fresh session key to restore forward secrecy after the reconnect.
 	kd.maybeStartEagerFold()
+
+	// A session that paired on the WebRTC lane and came back on the bridge
+	// offers the lane again (rtc_leg.go).
+	rtcReofferHook.Load()(kd)
 }
 
 // announceLocalConflictSiblings re-announces the siblings this peer still

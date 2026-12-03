@@ -101,3 +101,33 @@ func TestReconnect_FirstAttemptStartsAtOnce(t *testing.T) {
 		t.Fatal("the first reconnect attempt waited")
 	}
 }
+
+// The initiator dials 200 ms after its attempt starts, not 1 s: the responder
+// starts at once too, and its listener queues an early dial.
+func TestReconnect_InitiatorDialsSoon(t *testing.T) {
+	r := newPolicyTestManager()
+	r.session = &Session{logger: testkit.DiscardLogger(), OwnFingerprint: "aaa"}
+	r.session.SetExpectedPeerFingerprint("bbb") // the lower fingerprint initiates
+	r.MaxAttempts = 1
+	r.BridgeAddr = "b:26600"
+	var refreshed time.Time
+	r.RelayRefresh = func() error { refreshed = time.Now(); return nil }
+	dialed := make(chan time.Duration, 1)
+	r.DialBridge = func(string) (net.Conn, error) {
+		select {
+		case dialed <- time.Since(refreshed):
+		default:
+		}
+		return nil, fmt.Errorf("bridge down in test")
+	}
+	r.OnDisconnect()
+	defer r.Stop()
+	select {
+	case gap := <-dialed:
+		if gap >= 700*time.Millisecond {
+			t.Fatalf("the initiator waited %v before its dial", gap)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the initiator never dialed")
+	}
+}

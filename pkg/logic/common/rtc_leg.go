@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 	"github.com/KeibiSoft/KeibiDrop/pkg/transport/rtc"
 )
@@ -441,9 +442,25 @@ const (
 	rtcReofferFlightWait = 8 * time.Second
 )
 
-// onReconnected does not call rtcAfterReconnect yet. This reference keeps the
-// hook live for the linter; delete it once the call exists.
-var _ = (*KeibiDrop).rtcAfterReconnect
+// rtcReofferHook is the re-offer at the end of onReconnected; a test swaps it.
+// init sets it: the re-offer leads back to onReconnected, an init cycle.
+var rtcReofferHook = new(seam.Value[func(*KeibiDrop)])
+
+func init() { rtcReofferHook.Store((*KeibiDrop).rtcAfterReconnect) }
+
+// rtcSwapping reports a lane swap in flight: it closes the bridge legs it
+// leaves and rebuilds the stack itself.
+func (kd *KeibiDrop) rtcSwapping() bool {
+	kd.mu.Lock()
+	h := kd.rtcLeg
+	kd.mu.Unlock()
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.swapping
+}
 
 // rtcNoteLane records, for the connect in flight, that its session came up on
 // the lane and which side offered, so a reconnect that lands on the bridge
@@ -476,7 +493,7 @@ func (kd *KeibiDrop) rtcForgetLane() {
 }
 
 // rtcAfterReconnect offers the lane again, once per reconnect, to a session
-// that paired on the lane and came back on the bridge. It belongs at the end of
+// that paired on the lane and came back on the bridge. It runs at the end of
 // onReconnected (resilience.go).
 func (kd *KeibiDrop) rtcAfterReconnect() {
 	kd.mu.Lock()

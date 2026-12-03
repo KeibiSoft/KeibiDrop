@@ -363,11 +363,9 @@ func TestQUICListenerAcceptHookFires(t *testing.T) {
 	defer c2.Close()
 	fired := 0
 	l := &quicControlListener{
-		Listener:  NewSingleConnListener(c1),
-		key:       make([]byte, 32),
-		suite:     kbc.CipherChaCha20,
-		keyUpdate: true,
-		onAccept:  func() { fired++ },
+		Listener: NewSingleConnListener(c1),
+		keying:   laneKeying{key: make([]byte, 32), suite: kbc.CipherChaCha20, keyUpdate: true},
+		onAccept: func() { fired++ },
 	}
 	got, err := l.Accept()
 	require.NoError(t, err)

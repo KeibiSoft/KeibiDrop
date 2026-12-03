@@ -38,6 +38,7 @@ func foldLanePeer(t *testing.T, s *session.Session) *KeibiDrop {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	kd := &KeibiDrop{logger: testkit.TestLogger(t), session: s, ctx: ctx}
+	kd.quicGen.Store(1) // the bring-up the tests' dials belong to
 	s.ExtraFoldConns = kd.quicFoldConns
 	t.Cleanup(func() {
 		cancel()

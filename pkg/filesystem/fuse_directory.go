@@ -2895,9 +2895,17 @@ func (f *File) finishFetch(bf *blockFetch, err error) {
 // fully written chunks are marked present, or a later read serves hole zeros.
 func (d *Dir) prefetchRange(f *File, pool *StreamPool, cacheFD *os.File, bitmap *ChunkBitmap, fromBlock, toBlock, remoteFileSize int64, ctx context.Context) {
 	failedFrom := int64(-1) // first span that failed to land
+	movedFrom := int64(-1)  // first block not issued because the lanes changed
 	defer func() {
 		f.raMu.Lock()
 		f.raPrefetching = false
+		if failedFrom < 0 && movedFrom >= 0 {
+			// The next refill runs on the new lanes, at once.
+			if b := movedFrom / int64(ReadAheadBlock); f.raPrefetchedTo > b {
+				f.raPrefetchedTo = b
+			}
+			f.raPrimed = false
+		}
 		if failedFrom >= 0 {
 			// The frontier moved past blocks that never landed. Pull it back, so
 			// the next read refills from there instead of crawling on demand.
@@ -2937,10 +2945,16 @@ func (d *Dir) prefetchRange(f *File, pool *StreamPool, cacheFD *os.File, bitmap 
 	land := func() {
 		w := queue[0]
 		queue = queue[1:]
-		r := <-w.done
+		r := d.awaitSpan(w, pool)
 		if failed || r.err != nil || len(r.data) == 0 {
-			if !failed && ctx.Err() == nil {
-				failedFrom = w.from // a seek's cancel is not a failure
+			switch {
+			case failed || ctx.Err() != nil: // a seek's cancel is not a failure
+			case pool.gen.Load() != d.lanes():
+				if movedFrom < 0 || w.from < movedFrom {
+					movedFrom = w.from // left for the new lanes: no hold
+				}
+			default:
+				failedFrom = w.from
 			}
 			failed = true
 			stopRange()
@@ -2984,6 +2998,12 @@ func (d *Dir) prefetchRange(f *File, pool *StreamPool, cacheFD *os.File, bitmap 
 		if !d.fetchAllowed() {
 			break // The disk is under the floor; a read that needs the block meets the guard itself.
 		}
+		if pool.gen.Load() != d.lanes() {
+			// The lanes changed (a reconnect): the window leaves the lanes this
+			// pool has, which may be the fallback, for the session's current ones.
+			movedFrom = blockStart
+			break
+		}
 		// Own the units of the block nobody holds yet, past the leading ones
 		// that landed or that a reader is fetching; a later unit owned or
 		// landed ends the range (the rest is theirs).
@@ -3005,6 +3025,29 @@ func (d *Dir) prefetchRange(f *File, pool *StreamPool, cacheFD *os.File, bitmap 
 // windowRetryHold spaces window refills after a failed one, so a link with
 // every lane down sees one attempt per hold, not one per read.
 const windowRetryHold = 500 * time.Millisecond
+
+// laneCheckEvery is how often a wait on a window span checks the session's
+// lanes (awaitSpan).
+const laneCheckEvery = 200 * time.Millisecond
+
+// awaitSpan waits for a window span. A pool whose window lanes failed opened
+// its lanes since on the lane that survived, QUIC when TCP died: when the
+// session's lanes change, it ends them, and the span is left for the new ones.
+func (d *Dir) awaitSpan(w *windowFetch, pool *StreamPool) windowResult {
+	tick := time.NewTicker(laneCheckEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case r := <-w.done:
+			return r
+		case <-tick.C:
+			if pool.bulkFailed.Load() && pool.gen.Load() != d.lanes() {
+				pool.leaveBulk()
+				return <-w.done // The fetch fails at once now.
+			}
+		}
+	}
+}
 
 // windowDepth is how many read-ahead spans prefetchRange keeps in flight. Two
 // hide a round trip plus the server's preparation, which is shorter than one 16

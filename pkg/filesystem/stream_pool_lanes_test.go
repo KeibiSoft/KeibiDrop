@@ -284,6 +284,9 @@ func TestStreamPool_FailedFetchDropsEveryLane(t *testing.T) {
 	if _, err := pool.ReadAtBulk(ctx, 0, size); err == nil {
 		t.Fatal("a lane on the dead connection served a fetch")
 	}
+	if !pool.bulkFailed.Load() {
+		t.Fatal("a failed window fetch did not mark the pool: its new lanes ride the fallback")
+	}
 	got, err := pool.ReadAtBulk(ctx, ra, size)
 	if err != nil {
 		t.Fatalf("the other lane still rode the dead connection: %v", err)
@@ -336,5 +339,215 @@ func TestStreamPool_LaneOpenedAfterTheFailedFetchStays(t *testing.T) {
 	}
 	if _, err := pool.ReadAtBulk(ctx, ra, size); err != nil || prov.bulkOpens.Load() != 2 {
 		t.Fatalf("lane 1 after the failure: err %v, opens %d, want nil and 2", err, prov.bulkOpens.Load())
+	}
+}
+
+// laneChangeProvider serves content; its first window fetch changes the
+// session's lanes, as a reconnect that lands during the fetch does.
+type laneChangeProvider struct {
+	content []byte
+	lanes   *atomic.Uint64
+	changed atomic.Bool
+	fetches atomic.Int64
+}
+
+func (p *laneChangeProvider) OpenRemoteFile(context.Context, uint64, string) (types.RemoteFileStream, error) {
+	return &countingStream{p: &countingProvider{content: p.content}}, nil
+}
+
+func (p *laneChangeProvider) StreamFile(context.Context, string, uint64) (types.StreamFileReceiver, error) {
+	return nil, errors.New("not used")
+}
+
+func (p *laneChangeProvider) OpenRemoteFileBulk(context.Context, uint64, string) (types.RemoteFileStream, error) {
+	return laneChangeStream{p}, nil
+}
+
+type laneChangeStream struct{ p *laneChangeProvider }
+
+func (s laneChangeStream) ReadAt(_ context.Context, offset, size int64) ([]byte, error) {
+	s.p.fetches.Add(1)
+	if s.p.changed.CompareAndSwap(false, true) {
+		s.p.lanes.Add(1)
+	}
+	return s.p.content[offset : offset+size], nil
+}
+
+func (laneChangeStream) Close() error { return nil }
+
+// A range in flight when the lanes change stops after the spans it issued and
+// pulls the frontier back with no hold. Before, it went on with its pool, whose
+// window lanes had fallen back to QUIC: 2 to 5 MB/s after the reconnect.
+func TestReadAhead_RangeLeavesLanesThatChanged(t *testing.T) {
+	content := makePattern(4 * int(ReadAheadBlock))
+	var lanes atomic.Uint64
+	prov := &laneChangeProvider{content: content, lanes: &lanes}
+	root, fh, cleanup := newReadAheadFileWith(t, int64(len(content)), prov)
+	defer cleanup()
+	root.ReadAheadWindowBlocks = 2
+	root.SetLaneGen(&lanes)
+	f := root.OpenFileHandlers[fh].File
+	pool, err := NewStreamPool(prov, context.Background(), fh, "/f.bin", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	f.StreamPool = pool
+	size, ra := int64(len(content)), int64(ReadAheadBlock)
+	f.raHeadOffset = ra  // the reader starts block 1: its span lands before the next is issued
+	f.raPrefetchedTo = 4 // what maybeReadAhead sets before the range runs
+	f.raPrimed = true
+
+	f.CacheWg.Add(1)
+	root.prefetchRange(f, pool, f.CacheFD, f.Bitmap, 1, 4, size, context.Background())
+	if !f.Bitmap.HasRange(ra, int(ra)) {
+		t.Fatal("the span issued before the lane change did not land")
+	}
+	if n := prov.fetches.Load(); n != 1 {
+		t.Fatalf("window fetches on the old lanes = %d, want 1", n)
+	}
+	if f.raPrefetchedTo != 2 {
+		t.Fatalf("frontier = block %d, want 2: the next refill fetches the rest", f.raPrefetchedTo)
+	}
+	if f.raHoldUntil != 0 {
+		t.Fatal("a lane change set a hold: the next refill would wait for nothing")
+	}
+}
+
+// slowLaneProvider's window lanes are a slow lane: a fetch waits until its
+// stream ends, or until release closes. The miss lane serves content.
+type slowLaneProvider struct {
+	content []byte
+	started chan struct{} // a window fetch began
+	release chan struct{} // closed: window fetches answer
+}
+
+func (p *slowLaneProvider) OpenRemoteFile(context.Context, uint64, string) (types.RemoteFileStream, error) {
+	return &countingStream{p: &countingProvider{content: p.content}}, nil
+}
+
+func (p *slowLaneProvider) StreamFile(context.Context, string, uint64) (types.StreamFileReceiver, error) {
+	return nil, errors.New("not used")
+}
+
+func (p *slowLaneProvider) OpenRemoteFileBulk(ctx context.Context, _ uint64, _ string) (types.RemoteFileStream, error) {
+	return &slowLaneStream{ctx: ctx, p: p}, nil
+}
+
+type slowLaneStream struct {
+	ctx context.Context
+	p   *slowLaneProvider
+}
+
+func (s *slowLaneStream) ReadAt(_ context.Context, offset, size int64) ([]byte, error) {
+	s.p.started <- struct{}{}
+	select {
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
+	case <-s.p.release:
+		return s.p.content[offset : offset+size], nil
+	}
+}
+
+func (s *slowLaneStream) Close() error { return nil }
+
+// Leaving the window lanes ends the fetch in flight on them at once.
+func TestStreamPool_LeaveBulkEndsAFetchInFlight(t *testing.T) {
+	prov := &slowLaneProvider{content: makePattern(int(ReadAheadBlock)), started: make(chan struct{}, 1), release: make(chan struct{})}
+	pool, err := NewStreamPool(prov, context.Background(), 1, "/f.bin", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := pool.ReadAtBulk(context.Background(), 0, 256*1024)
+		done <- err
+	}()
+	<-prov.started
+	pool.leaveBulk()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("the fetch on a lane that was left succeeded")
+		}
+	case <-time.After(3 * time.Second):
+		close(prov.release)
+		t.Fatal("leaving the lanes did not end the fetch in flight")
+	}
+}
+
+// slowSpanRange runs a window range on a pool of slowLaneProvider, with the
+// span of block 1 in flight when it returns.
+func slowSpanRange(t *testing.T, bulkFailed bool) (root *Dir, f *File, lanes *atomic.Uint64, prov *slowLaneProvider, rangeDone chan struct{}) {
+	t.Helper()
+	content := makePattern(4 * int(ReadAheadBlock))
+	prov = &slowLaneProvider{content: content, started: make(chan struct{}, 4), release: make(chan struct{})}
+	root, fh, cleanup := newReadAheadFileWith(t, int64(len(content)), prov)
+	t.Cleanup(cleanup)
+	root.ReadAheadWindowBlocks = 2
+	lanes = new(atomic.Uint64)
+	root.SetLaneGen(lanes)
+	f = root.OpenFileHandlers[fh].File
+	ctx, stop := context.WithCancel(context.Background())
+	pool, err := NewStreamPool(prov, ctx, fh, "/f.bin", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stop(); _ = pool.Close() })
+	pool.bulkFailed.Store(bulkFailed)
+	f.StreamPool = pool
+	ra := int64(ReadAheadBlock)
+	f.raHeadOffset = ra
+	f.raPrefetchedTo = 3
+	f.raPrimed = true
+	rangeDone = make(chan struct{})
+	f.CacheWg.Add(1)
+	go func() {
+		root.prefetchRange(f, pool, f.CacheFD, f.Bitmap, 1, 3, int64(len(content)), context.Background())
+		close(rangeDone)
+	}()
+	<-prov.started // the span of block 1 is in flight
+	return root, f, lanes, prov, rangeDone
+}
+
+// A span in flight on a window lane that fell back after a failure is left
+// when the lanes change: a reconnect brought the TCP lane back. Before, the
+// reader waited on it at QUIC speed, 7 s for one block on the real link.
+func TestReadAhead_SpanOnAFallbackLaneIsLeftWhenTheLanesChange(t *testing.T) {
+	_, f, lanes, prov, rangeDone := slowSpanRange(t, true)
+	lanes.Add(1) // the reconnect
+	select {
+	case <-rangeDone:
+	case <-time.After(3 * time.Second):
+		close(prov.release)
+		t.Fatal("the span on the fallback lane was not left")
+	}
+	if f.raPrefetchedTo != 1 {
+		t.Fatalf("frontier = block %d, want 1: the next refill fetches the span again", f.raPrefetchedTo)
+	}
+	if f.raHoldUntil != 0 {
+		t.Fatal("leaving a lane set a hold")
+	}
+}
+
+// A span on window lanes that never failed is kept through a lane change (the
+// QUIC lane coming up at the start of a session); only the next is not issued.
+func TestReadAhead_HealthySpanIsKeptWhenTheLanesChange(t *testing.T) {
+	_, f, lanes, prov, rangeDone := slowSpanRange(t, false)
+	lanes.Add(1)
+	select {
+	case <-rangeDone:
+		t.Fatal("a healthy span was left at a lane change")
+	case <-time.After(3 * laneCheckEvery):
+	}
+	close(prov.release)
+	<-rangeDone
+	ra := int64(ReadAheadBlock)
+	if !f.Bitmap.HasRange(ra, int(ra)) {
+		t.Fatal("the kept span did not land")
+	}
+	if f.raPrefetchedTo != 2 {
+		t.Fatalf("frontier = block %d, want 2", f.raPrefetchedTo)
 	}
 }

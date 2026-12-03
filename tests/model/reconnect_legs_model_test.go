@@ -73,7 +73,7 @@ func rcRun(p rcParams, join int) rcOutcome {
 }
 
 func rcParamsFor(oneWay int, closes bool) rcParams {
-	return rcParams{window: 300, wait: 10, backoff: []int{0, 20, 40, 80, 160, 300}, oneWay: oneWay, closes: closes}
+	return rcParams{window: 300, wait: 2, backoff: []int{0, 20, 40, 80, 160, 300}, oneWay: oneWay, closes: closes}
 }
 
 // The old protocol crosses the legs for every responder that joins after the

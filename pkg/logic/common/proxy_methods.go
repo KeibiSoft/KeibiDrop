@@ -32,6 +32,8 @@ func mapReadErr(err error) error {
 type ImplFileStreamProvider struct {
 	cli  bindings.KeibiServiceClient // Bulk channel (TCP): StreamFile prefetch.
 	fast bindings.KeibiServiceClient // Interactive channel (QUIC): on-demand reads and chunk hashes. Nil = use cli.
+	// tcpFirst puts the interactive calls on cli too: fast is only the fallback.
+	tcpFirst bool
 	// onFetch reports an on-demand block fetch in flight (true) and done (false).
 	// Nil when nobody listens. The health monitor uses it to defer a disconnect
 	// verdict while a block is streaming.
@@ -47,6 +49,13 @@ func NewImplStreamProvider(cli bindings.KeibiServiceClient) *ImplFileStreamProvi
 // does not queue behind a running prefetch or behind the window.
 func NewImplStreamProviderDual(bulk, fast bindings.KeibiServiceClient) *ImplFileStreamProvider {
 	return &ImplFileStreamProvider{cli: bulk, fast: fast}
+}
+
+// NewImplStreamProviderSpare keeps every call on TCP, with the direct QUIC lane
+// as the fallback when TCP is dead: a near link, where QUIC costs more per
+// packet than it saves.
+func NewImplStreamProviderSpare(tcp, quic bindings.KeibiServiceClient) *ImplFileStreamProvider {
+	return &ImplFileStreamProvider{cli: tcp, fast: quic, tcpFirst: true}
 }
 
 // WithFetchHook installs the fetch-in-flight callback and returns the provider.
@@ -133,6 +142,9 @@ func tryThen[T any](primary, secondary bindings.KeibiServiceClient, open func(bi
 // preferFast routes latency-sensitive opens: the QUIC client first, then the bulk
 // client. A dead QUIC channel degrades to bulk.
 func preferFast[T any](sp *ImplFileStreamProvider, open func(bindings.KeibiServiceClient) (T, error)) (T, error) {
+	if sp.tcpFirst {
+		return tryThen(sp.cli, sp.fast, open)
+	}
 	return tryThen(sp.fast, sp.cli, open)
 }
 
