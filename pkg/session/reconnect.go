@@ -5,12 +5,15 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 )
 
 // ReconnectState represents the current state of the reconnection manager.
@@ -404,21 +407,31 @@ func (r *ReconnectManager) dropInboundLeg(c net.Conn) {
 	}
 }
 
-// reconnectDirectInitiator dials the peer, then accepts the return leg.
+// reconnectDirectInitiator dials the peer, then accepts the return leg. A
+// failed attempt closes its dialed leg, which waits in the peer's accept
+// queue: a peer that joins late must not take it.
 func (r *ReconnectManager) reconnectDirectInitiator(logger *slog.Logger) error {
 	if err := r.dialPeerDirect(logger); err != nil {
 		return err
 	}
+	dropDialed := func() {
+		if out := r.session.OutboundConn(); out != nil {
+			r.dropOutboundLeg(out)
+		}
+	}
 
 	if r.AcceptConn == nil {
+		dropDialed()
 		return fmt.Errorf("no accept function for inbound")
 	}
 	inConn, err := r.AcceptConn(30 * time.Second)
 	if err != nil {
+		dropDialed()
 		return fmt.Errorf("accept inbound: %w", err)
 	}
 	if err := PerformInboundHandshake(r.session, inConn); err != nil {
 		inConn.Close()
+		dropDialed()
 		return fmt.Errorf("inbound handshake: %w", err)
 	}
 	logger.Info("Both directions reconnected (initiator)")
@@ -467,19 +480,51 @@ func (r *ReconnectManager) dialPeerDirect(logger *slog.Logger) error {
 	return nil
 }
 
-// reconnectDirectResponder accepts inbound, then dials outbound.
+// staleLegProbe bounds the wait for a close queued behind a handshake.
+var staleLegProbe = seam.New(50 * time.Millisecond)
+
+// legClosedByPeer reports whether the initiator closed c after its handshake:
+// a leg of an attempt that failed before this side joined. A live initiator
+// sends nothing until the dial back, and a byte here breaks the protocol.
+func legClosedByPeer(c net.Conn) bool {
+	_ = c.SetReadDeadline(time.Now().Add(staleLegProbe.Load()))
+	var b [1]byte
+	n, err := c.Read(b[:])
+	_ = c.SetReadDeadline(time.Time{})
+	if n > 0 {
+		return true
+	}
+	var ne net.Error
+	return !(errors.As(err, &ne) && ne.Timeout())
+}
+
+// reconnectDirectResponder accepts inbound, then dials outbound. It drops a
+// leg its initiator already closed and accepts the next one.
 func (r *ReconnectManager) reconnectDirectResponder(logger *slog.Logger) error {
 	if r.AcceptConn == nil {
 		return fmt.Errorf("no accept function configured")
 	}
 
-	conn, err := r.AcceptConn(30 * time.Second)
-	if err != nil {
-		return fmt.Errorf("accept failed: %w", err)
-	}
-	if err := PerformInboundHandshake(r.session, conn); err != nil {
-		conn.Close()
-		return fmt.Errorf("inbound handshake: %w", err)
+	deadline := time.Now().Add(30 * time.Second)
+	var conn net.Conn
+	for {
+		c, err := r.AcceptConn(time.Until(deadline))
+		if err != nil {
+			return fmt.Errorf("accept failed: %w", err)
+		}
+		if err := PerformInboundHandshake(r.session, c); err != nil {
+			c.Close()
+			return fmt.Errorf("inbound handshake: %w", err)
+		}
+		if !legClosedByPeer(c) {
+			conn = c
+			break
+		}
+		logger.Info("Dropped a leg its initiator already closed", "remote", c.RemoteAddr())
+		r.dropInboundLeg(c)
+		if time.Until(deadline) <= 0 {
+			return fmt.Errorf("accept failed: only closed legs within the window")
+		}
 	}
 
 	addr := ""
@@ -493,10 +538,12 @@ func (r *ReconnectManager) reconnectDirectResponder(logger *slog.Logger) error {
 		addr = net.JoinHostPort(peerIP, fmt.Sprintf("%d", r.CachedPeerPort))
 	}
 	if addr == "" {
+		r.dropInboundLeg(conn)
 		return fmt.Errorf("no peer address for outbound")
 	}
 
 	if err := PerformOutboundHandshake(r.session, addr); err != nil {
+		r.dropInboundLeg(conn)
 		return fmt.Errorf("outbound handshake: %w", err)
 	}
 	logger.Info("Both directions reconnected (responder)")

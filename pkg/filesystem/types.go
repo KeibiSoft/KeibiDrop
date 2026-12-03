@@ -337,6 +337,16 @@ func (d *Dir) OpenStreamProvider() types.FileStreamProvider {
 	return nil
 }
 
+// liveProvider returns the session's current provider, or the file's own when
+// no session is wired (tests). A reconnect closes the clients of the provider
+// a File got when it was made.
+func (d *Dir) liveProvider(f *File) types.FileStreamProvider {
+	if p := d.OpenStreamProvider(); p != nil {
+		return p
+	}
+	return f.StreamProvider
+}
+
 // StreamProviderFn returns the published factory itself, for callers that
 // wrap and restore it (tests).
 func (d *Dir) StreamProviderFn() func() types.FileStreamProvider {

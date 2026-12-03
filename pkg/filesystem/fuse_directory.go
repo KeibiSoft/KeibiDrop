@@ -3399,9 +3399,22 @@ func (d *Dir) maybeReadAhead(f *File, pool *StreamPool, cacheFD *os.File, bitmap
 	go d.prefetchRange(f, pool, cacheFD, bitmap, from, target, remoteFileSize, pctx)
 }
 
+// readLogger is Read's logger, carrying the read's identity.
+func (d *Dir) readLogger(path string, fh uint64, offset int64) *slog.Logger {
+	return d.logger.With("method", "read", "path", path, "fh", fh, "offset", offset)
+}
+
 func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode int) {
 	defer d.recoverPanic("Read", &errCode)
-	logger := d.logger.With("method", "read", "path", path, "fh", fh, "offset", offset)
+	// Built on the first line logged: a read that logs nothing allocates
+	// nothing for it (a cache hit logs nothing).
+	var readLog *slog.Logger
+	logger := func() *slog.Logger {
+		if readLog == nil {
+			readLog = d.readLogger(path, fh, offset)
+		}
+		return readLog
+	}
 
 	// Get file info briefly, release lock before I/O (RWMutex is write-preferring)
 	d.OpenMapLock.RLock()
@@ -3479,20 +3492,20 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 	// try to create a pool on-demand so we can fetch the missing data.
 	// f is nil without a handle (ClearFiles empties the map on disconnect
 	// while apps keep theirs open): such a read takes the fallback below.
+	// Ask for the provider only when a pool is due: the session's factory takes
+	// the engine lock and allocates.
+	needPool := ok && notLocalSynced && pool == nil && bitmap != nil && !bitmap.IsComplete()
 	var lazyProv types.FileStreamProvider
-	if ok {
-		lazyProv = f.StreamProvider
-		if lazyProv == nil {
-			lazyProv = d.OpenStreamProvider() // an entry made before the session (a restart) has none
-		}
+	if needPool {
+		lazyProv = d.liveProvider(f)
 	}
-	if ok && notLocalSynced && pool == nil && bitmap != nil && !bitmap.IsComplete() && lazyProv != nil {
+	if needPool && lazyProv != nil {
 		// logger.Info("Creating on-demand stream pool for incomplete remote file")
 		streamCtx, streamCancel := context.WithCancel(d.Ctx())
 		newPool, openErr := NewStreamPool(lazyProv, streamCtx, fh, path, poolSizeForFile(remoteFileSize))
 		if openErr != nil {
 			streamCancel()
-			logger.Warn("Failed to create on-demand stream pool", "error", openErr)
+			logger().Warn("Failed to create on-demand stream pool", "error", openErr)
 		} else {
 			d.OpenMapLock.Lock()
 			f.StreamPool = newPool
@@ -3520,18 +3533,25 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 			cacheFD = f.CacheFD
 			d.OpenMapLock.Unlock()
 		} else {
-			logger.Warn("Failed to open the cache fd for a handle that predates the peer's version", "error", cfdErr)
+			logger().Warn("Failed to open the cache fd for a handle that predates the peer's version", "error", cfdErr)
 		}
 	}
 
+	// The part of the request inside the file decides hit or miss, so a buffer
+	// past EOF is a hit when the file is all present. A read at or past the end
+	// is an empty hit.
+	want := len(buff)
+	if remoteFileSize > 0 && offset+int64(want) > remoteFileSize {
+		want = int(remoteFileSize - offset)
+	}
+	// A miss with no pool cannot reach the friend's bytes: fail it. The
+	// fallback below would serve the holes of the cache file as zeros.
+	if ok && notLocalSynced && pool == nil && bitmap != nil && remoteFileSize > offset && !bitmap.HasRange(offset, want) {
+		logger().Debug("Miss with no stream to the friend, returning EIO", "offset", offset)
+		return -winfuse.EIO
+	}
+
 	if ok && notLocalSynced && pool != nil {
-		// The part of the request inside the file decides hit or miss, so a
-		// buffer past EOF is a hit when the file is all present. A read at or
-		// past the end is an empty hit.
-		want := len(buff)
-		if remoteFileSize > 0 && offset+int64(want) > remoteFileSize {
-			want = int(remoteFileSize - offset)
-		}
 		// HYBRID READ: Check bitmap to decide local vs remote.
 		// If all chunks for this range are already downloaded (by prefetch or prior read),
 		// serve from local cache. Otherwise fetch on-demand from remote.
@@ -3554,7 +3574,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 			// d.logger.Info("FUSE read", "path", path, "offset", offset, "len", len(buff), "src", "bitmap")
 			n, preadErr := platPread(fd, buff, offset)
 			if preadErr != nil {
-				logger.Error("Local pread failed after bitmap hit", "error", preadErr)
+				logger().Error("Local pread failed after bitmap hit", "error", preadErr)
 				return int(convertOsErrToSyscallErrno("pread", preadErr))
 			}
 			// Clamp to remote file size — pre-allocated files may contain
@@ -3652,7 +3672,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 			// short range (remote truncation, EOF race, a failed owner) leaves
 			// chunks unmarked, so HasRange catches it and we never read a hole.
 			if err == nil && bitmap != nil && bitmap.HasRange(offset, want) {
-				return d.preadCached(logger, fd, buff, offset, remoteFileSize)
+				return d.preadCached(logger(), fd, buff, offset, remoteFileSize)
 			}
 			// The owner landed a range that does not cover this request, or it
 			// failed. What landed is in the bitmap now: recompute and go again,
@@ -3679,13 +3699,13 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 
 		// Every demand fetch, at debug: a byte census of a run ("every byte once")
 		// needs the ranges, and the slow-wait line below only shows the stalls.
-		logger.Debug("on-demand fetch", "start", fetchStart, "len", fetchLen, "key", fetchStart)
+		logger().Debug("on-demand fetch", "start", fetchStart, "len", fetchLen, "key", fetchStart)
 
 		// No fetch onto a disk under the floor: the reader gets ENOSPC now, not
 		// a half-written cache file later. The deferred backstop releases any
 		// waiters, and each one meets the same guard.
 		if !d.fetchAllowed() {
-			logger.Debug("on-demand fetch refused, save folder disk is almost full")
+			logger().Debug("on-demand fetch refused, save folder disk is almost full")
 			return -winfuse.ENOSPC
 		}
 
@@ -3709,19 +3729,21 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 			// logger.Warn("Remote read failed, attempting retry", "attempt", attempt+1, "error", readErr)
 			f.Download.RecordAttempt()
 
-			if !f.Download.CanRetry() {
-				logger.Error("Max retries exceeded for remote read", "path", path)
+			// A spent budget still opens one new pool per read: a reconnect
+			// may have replaced the link that spent it.
+			if !f.Download.CanRetry() && attempt > 0 {
+				logger().Error("Max retries exceeded for remote read", "path", path)
 				break
 			}
 
-			// Try to re-establish the stream pool.
-			if f.StreamProvider != nil {
+			// Try to re-establish the stream pool, on the session's provider.
+			if prov := d.liveProvider(f); prov != nil {
 				// logger.Info("Attempting to re-establish stream pool", "path", path, "attempt", attempt+1)
 				streamCtx, streamCancel := context.WithCancel(d.Ctx())
-				newPool, openErr := NewStreamPool(f.StreamProvider, streamCtx, fh, path, poolSizeForFile(remoteFileSize))
+				newPool, openErr := NewStreamPool(prov, streamCtx, fh, path, poolSizeForFile(remoteFileSize))
 				if openErr != nil {
 					streamCancel()
-					logger.Error("Failed to re-establish stream pool", "error", openErr)
+					logger().Error("Failed to re-establish stream pool", "error", openErr)
 					time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond) // Backoff.
 					continue
 				}
@@ -3767,7 +3789,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 			// .keep files): surface EOF so callers see an empty/absent file, as
 			// before. The proxy maps a gRPC NotFound status to this sentinel.
 			if errors.Is(readErr, types.ErrRemoteFileNotFound) {
-				logger.Warn("Remote file not found, returning EOF", "error", readErr, "path", path)
+				logger().Warn("Remote file not found, returning EOF", "error", readErr, "path", path)
 				return 0
 			}
 			// Transient fetch failure after exhausting retries (timeout, connection
@@ -3776,7 +3798,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 			// portable errno asks the kernel or a blocking reader to retry (EAGAIN
 			// is for non-blocking fds, EINTR for signals — read(2)), so EIO is the
 			// correct cross-platform signal. The deferred backstop releases waiters.
-			logger.Warn("Remote read stalled, returning EIO", "error", readErr, "path", path)
+			logger().Warn("Remote read stalled, returning EIO", "error", readErr, "path", path)
 			return -winfuse.EIO
 		}
 
@@ -3785,7 +3807,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 		// debug so a benchmark can count reader stalls without spamming normal
 		// operation. Read-ahead should make these rare on sequential access.
 		if waited := time.Since(waitBegin); waited > 50*time.Millisecond {
-			logger.Debug("on-demand read blocked on fetch", "offset", offset, "block", unitStart, "waited", waited)
+			logger().Debug("on-demand read blocked on fetch", "offset", offset, "block", unitStart, "waited", waited)
 			if waited > SlowFetchNotice {
 				d.noteSlowFetch(waited)
 			}
@@ -3798,7 +3820,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 			// landed. Land ours, wait for theirs, serve the request from cache.
 			// Never a short read mid-file.
 			if _, werr := markCached(cacheFD, bitmap, data, fetchStart, remoteFileSize); werr != nil {
-				logger.Error("Cache write failed", "error", werr)
+				logger().Error("Cache write failed", "error", werr)
 				if isLeader {
 					asyncWriterScheduled = true
 					f.finishFetch(bf, werr)
@@ -3830,18 +3852,18 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 					if d.Ctx().Err() != nil {
 						return 0
 					}
-					logger.Warn("Remote read stalled on the rest of the request, returning EIO", "error", rerr, "path", path)
+					logger().Warn("Remote read stalled on the rest of the request, returning EIO", "error", rerr, "path", path)
 					return -winfuse.EIO
 				}
 				f.WireBytes.Add(uint64(len(rest)))
-				logger.Debug("on-demand fetch rest", "start", fetchEnd, "len", len(rest))
+				logger().Debug("on-demand fetch rest", "start", fetchEnd, "len", len(rest))
 				if _, werr := markCached(cacheFD, bitmap, rest, fetchEnd, remoteFileSize); werr != nil {
-					logger.Error("Cache write failed", "error", werr)
+					logger().Error("Cache write failed", "error", werr)
 					return -winfuse.EIO
 				}
 				f.noteLanded()
 			}
-			return d.preadCached(logger, fd, buff, offset, remoteFileSize)
+			return d.preadCached(logger(), fd, buff, offset, remoteFileSize)
 		}
 
 		// Serve the requested [offset, offset+len(buff)) slice out of the range.
@@ -3878,7 +3900,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 					defer f.finishFetch(leaderBf, errBlockFetchIncomplete)
 				}
 				if _, werr := markCached(cacheFD, bm, block, base, fsz); werr != nil {
-					logger.Error("Async cache write failed", "error", werr)
+					d.readLogger(path, fh, offset).Error("Async cache write failed", "error", werr)
 					if leader {
 						f.finishFetch(leaderBf, werr)
 					}
@@ -3912,20 +3934,20 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 			cleanPath := filepath.Clean(filepath.Join(d.LocalDownloadFolder, path))
 			reopenFD, err2 := platOpen(cleanPath, syscall.O_RDONLY, 0)
 			if err2 != nil {
-				logger.Error("Fallback open failed", "error", err2, "cleanPath", cleanPath)
+				logger().Error("Fallback open failed", "error", err2, "cleanPath", cleanPath)
 				return int(convertOsErrToSyscallErrno("open", err2))
 			}
 			defer func() { _ = platClose(reopenFD) }()
 			n2, err2 := platPread(reopenFD, buff, offset)
 			if err2 != nil {
-				logger.Error("Fallback pread failed", "error", err2)
+				logger().Error("Fallback pread failed", "error", err2)
 				return int(convertOsErrToSyscallErrno("pread", err2))
 			}
 			// d.logger.Info("Fallback read OK", "bytes", n2)
 			return n2
 		}
 		// d.logger.Warn("FUSE Read LOCAL FAILED", "path", path, "error", err)
-		logger.Error("Failed to read local file", "error", err)
+		logger().Error("Failed to read local file", "error", err)
 		return int(convertOsErrToSyscallErrno("pread", err))
 	}
 

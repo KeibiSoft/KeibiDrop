@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"crypto/cipher"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 	"io"
@@ -418,6 +419,9 @@ type SecureConn struct {
 	done      atomic.Bool
 	closeOnce sync.Once
 	closed    chan struct{}
+	// peerGone: a read failed while this side had not closed the conn, so
+	// the friend closed or reset it. Set on the error path only.
+	peerGone atomic.Bool
 
 	// wMu serializes the writer and its inline ratchet: holding it across the ratchet keeps
 	// the epoch bump single-flight (nonce never reused) and the records ordered (so the
@@ -518,6 +522,23 @@ func (s *SecureConn) Close() error {
 	return err
 }
 
+// notePeerGone records a read failure this side did not cause. Close sets
+// done before it closes the socket, so a read that fails after our own close
+// sees done. A timeout is a deadline, not a dead leg.
+func (s *SecureConn) notePeerGone(err error) {
+	if s.done.Load() {
+		return
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return
+	}
+	s.peerGone.Store(true)
+}
+
+// PeerGone reports that the friend closed or reset this conn (notePeerGone).
+func (s *SecureConn) PeerGone() bool { return s.peerGone.Load() }
+
 // RemoteAddr returns the remote network address.
 func (s *SecureConn) RemoteAddr() net.Addr {
 	return s.conn.RemoteAddr()
@@ -543,6 +564,7 @@ func (s *SecureConn) Read(p []byte) (int, error) {
 	msg, err := s.r.Read()
 	s.keyMu.RUnlock()
 	if err != nil {
+		s.notePeerGone(err)
 		return 0, err
 	}
 

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/grpc/connectivity"
+
 	bindings "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 	synctracker "github.com/KeibiSoft/KeibiDrop/pkg/sync-tracker"
@@ -26,6 +28,7 @@ func (kd *KeibiDrop) newConfiguredHealthMonitor(sess *session.Session, client bi
 	hm.OnDisconnect = kd.onDisconnect
 	hm.OnRekeyNeeded = kd.onRekeyNeeded
 	hm.OnClockSkew = kd.noteClockSkew
+	hm.OnInboundGone = kd.onInboundGone
 	// Near-wrap rescue watches the QUIC lane too. The lane ratchets independently of the
 	// TCP pair, and the rescue re-handshake re-derives the QUIC keys.
 	hm.ExtraEpoch = kd.QUICWriterEpoch
@@ -41,6 +44,7 @@ func (kd *KeibiDrop) InitConnectionResilience() error {
 	}
 
 	logger := kd.logger.With("method", "init-connection-resilience")
+	kd.peerLeaving.Store(false)
 
 	// Debug-only: KD_REKEY_BYTES/KD_REKEY_MSGS lower the rotation thresholds, so tests
 	// force a rekey without moving a gigabyte. The clamp fires sooner only, never
@@ -326,7 +330,27 @@ func (kd *KeibiDrop) onRekeyNeeded() bool {
 }
 
 // onDisconnect runs when the health monitor loses the connection.
-func (kd *KeibiDrop) onDisconnect() { kd.disconnect("health_timeout", false) }
+func (kd *KeibiDrop) onDisconnect() { kd.disconnect("health_timeout", kd.tcpTransportGone()) }
+
+// tcpTransportGone reports whether the TCP session's gRPC transport is gone.
+// Its dialer hands out the socket once, so it cannot come back, and a transfer
+// that still moves rides QUIC. A starved live transport stays Ready.
+func (kd *KeibiDrop) tcpTransportGone() bool {
+	kd.mu.Lock()
+	cc := kd.grpcClientConn
+	kd.mu.Unlock()
+	return cc != nil && cc.GetState() != connectivity.Ready
+}
+
+// onInboundGone starts the reconnect when the friend closed this side's
+// inbound leg: a leg of a crossed reconnect, or a friend that went away. A
+// goodbye or this side's teardown ends the session instead.
+func (kd *KeibiDrop) onInboundGone() {
+	if kd.tearingDown.Load() || kd.peerLeaving.Load() {
+		return
+	}
+	kd.onNetworkLost("inbound_closed")
+}
 
 // onNetworkLost starts the reconnect at once when the loss is certain: this
 // machine moved to another network, or the friend announced that it moved.

@@ -200,7 +200,10 @@ type KeibiDrop struct {
 	// peerSaidGoodbye records that no reconnect is left to defer to: the peer
 	// said goodbye, or the reconnect manager gave up. No reconnect runs after
 	// one, so the auto-connect loop redials without the rearm grace.
-	peerSaidGoodbye  atomic.Bool
+	peerSaidGoodbye atomic.Bool
+	// peerLeaving: this session's friend said goodbye, so a closed inbound
+	// leg is its leaving, not a link to rebuild. Reset at each session start.
+	peerLeaving      atomic.Bool
 	autoConnectArmed atomic.Bool // StartAutoConnect started its loop; a give-up then ends the session so the loop redials.
 	// autoConnectPaused parks the watchdog after a person cancelled its dial,
 	// until a session exists again. PauseAutoConnect sets it.

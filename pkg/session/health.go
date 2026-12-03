@@ -78,6 +78,11 @@ type HealthMonitor struct {
 	// the trigger observes them. Without this a hot QUIC lane would hold at the wrap guard with
 	// no rescue. Called only on the monitor goroutine.
 	ExtraEpoch func() uint16
+	// OnInboundGone fires once when the friend closed or reset the inbound
+	// leg. Heartbeats ride the outbound leg and can still pass, so without
+	// it a session whose inbound leg died alone stays up and deaf.
+	OnInboundGone func()
+	inboundGone   atomic.Bool
 
 	// Control
 	ctx    context.Context
@@ -293,6 +298,9 @@ func (m *HealthMonitor) maybeRekey() bool {
 // is genuinely idle and past the rekey threshold, trigger a proactive rekey instead of a
 // heartbeat this tick; otherwise send a heartbeat.
 func (m *HealthMonitor) tick() {
+	if m.inboundLost() {
+		return
+	}
 	if m.activeTransfers.Load() > 0 {
 		m.consecutiveFails.Store(0)
 		if m.RekeyEnabled {
@@ -310,6 +318,23 @@ func (m *HealthMonitor) tick() {
 	if err := m.sendHeartbeat(); err != nil {
 		m.handleFailure(err)
 	}
+}
+
+// inboundLost reports a dead inbound leg and, the first time, marks the link
+// down and fires OnInboundGone. The loss is certain, so no transfer defers it.
+func (m *HealthMonitor) inboundLost() bool {
+	if m.OnInboundGone == nil || m.inbound == nil || !m.inbound.PeerGone() {
+		return false
+	}
+	if m.inboundGone.CompareAndSwap(false, true) {
+		old := ConnectionHealth(m.health.Swap(int32(HealthDisconnected)))
+		m.logger.Warn("Friend closed the inbound leg")
+		if old != HealthDisconnected && m.OnHealthChange != nil {
+			m.OnHealthChange(old, HealthDisconnected)
+		}
+		m.OnInboundGone()
+	}
+	return true
 }
 
 func (m *HealthMonitor) sendHeartbeat() error {

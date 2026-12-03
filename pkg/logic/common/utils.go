@@ -979,6 +979,7 @@ const (
 // which is still writing the response when this runs.
 func (kd *KeibiDrop) handleNotifyDisconnect() {
 	kd.peerSaidGoodbye.Store(true)
+	kd.peerLeaving.Store(true)
 	if kd.FS != nil {
 		// Keep the FUSE mount alive across the disconnect: cgofuse allows only one mount per
 		// process, so a remount on reconnect is fragile. CancelInFlight cancels in-flight reads
