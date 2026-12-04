@@ -51,11 +51,18 @@ func DialQUICControl(ctx context.Context, s *session.Session, peerUDPAddr string
 	if len(key) == 0 {
 		return nil, nil, fmt.Errorf("quic control: no outbound QUIC key (peer did not negotiate QUIC)")
 	}
+	if !s.PeerHas(session.CapSalt1) {
+		return nil, nil, errLaneUnsalted
+	}
 	mc, err := transport.DialQUICMigratable(ctx, peerUDPAddr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("quic control dial %s: %w", peerUDPAddr, err)
 	}
-	sc := session.NewSecureConn(mc, key, s.NegotiatedSuite(), session.NoncePrefixOutbound)
+	sc, err := session.NewLaneConn(mc, key, s.NegotiatedSuite(), session.NoncePrefixOutbound)
+	if err != nil {
+		_ = mc.Close()
+		return nil, nil, fmt.Errorf("quic control salt: %w", err)
+	}
 	// Opt into the negotiated ratchet before any I/O. The SessionSockets opt-in does
 	// not reach these conns.
 	sc.SetKeyUpdate(s.UseKeyUpdate())
@@ -78,14 +85,24 @@ func ListenQUICControl(s *session.Session, udpAddr string) (net.Listener, error)
 	return l, nil
 }
 
+// errLaneUnsalted keeps a friend on an older build off the QUIC lane. Every conn of a lane
+// starts from one lane key, so only conns that both sides salt (session.NewLaneConn) never
+// reuse a (key, nonce) pair. This build runs no unsalted lane at all, so a stripped cap can
+// switch the lane off, never bring the reuse back.
+var errLaneUnsalted = errors.New("quic control: the friend does not salt lane conns (an older build); staying on TCP")
+
 // inboundQUICKey returns the session's inbound QUIC key. It errors when the peer
-// negotiated no QUIC lane, so no listener binds for a channel that cannot key.
+// negotiated no QUIC lane, or does not salt lane conns, so no listener binds for a
+// channel that cannot key safely.
 func inboundQUICKey(s *session.Session) ([]byte, error) {
 	if s == nil {
 		return nil, fmt.Errorf("quic control: nil session")
 	}
 	if len(s.SEKInboundQUIC) == 0 {
 		return nil, fmt.Errorf("quic control: no inbound QUIC key (peer did not negotiate QUIC)")
+	}
+	if !s.PeerHas(session.CapSalt1) {
+		return nil, errLaneUnsalted
 	}
 	return s.SEKInboundQUIC, nil
 }
@@ -177,7 +194,12 @@ func (l *quicControlListener) Accept() (net.Conn, error) {
 	l.mu.Lock()
 	k, gen := l.keying, l.keyGen
 	l.mu.Unlock()
-	sc := session.NewSecureConn(&laneConn{Conn: c, closed: &l.live}, k.key, k.suite, session.NoncePrefixInbound)
+	lc := &laneConn{Conn: c, closed: &l.live}
+	sc, err := session.NewLaneConn(lc, k.key, k.suite, session.NoncePrefixInbound)
+	if err != nil {
+		_ = lc.Close()
+		return nil, fmt.Errorf("quic control salt: %w", err)
+	}
 	sc.SetKeyUpdate(k.keyUpdate)
 	l.mu.Lock()
 	current := l.keyGen == gen // A conn keyed before a reconnect stays out of the new fold set.
@@ -264,6 +286,9 @@ func (kd *KeibiDrop) dialQUICControlRelay(ctx context.Context, s *session.Sessio
 	if len(key) == 0 {
 		return nil, fmt.Errorf("quic control: no outbound QUIC key (peer did not negotiate QUIC)")
 	}
+	if !s.PeerHas(session.CapSalt1) {
+		return nil, errLaneUnsalted
+	}
 	udp, relayAddr, err := rs.pair(ctx, s, logger.With("half", "dial"))
 	if err != nil {
 		return nil, err
@@ -274,7 +299,11 @@ func (kd *KeibiDrop) dialQUICControlRelay(ctx context.Context, s *session.Sessio
 		return nil, fmt.Errorf("quic control relay dial %s: %w", room, err)
 	}
 	rs.release() // QUIC owns the socket now.
-	sc := session.NewSecureConn(conn, key, s.NegotiatedSuite(), session.NoncePrefixOutbound)
+	sc, err := session.NewLaneConn(conn, key, s.NegotiatedSuite(), session.NoncePrefixOutbound)
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("quic control salt: %w", err)
+	}
 	sc.SetKeyUpdate(s.UseKeyUpdate())
 	return sc, nil
 }
@@ -427,6 +456,10 @@ func (kd *KeibiDrop) StartQUICControlChannel() {
 	kd.mu.Unlock()
 	if s == nil || len(s.SEKInboundQUIC) == 0 {
 		logger.Info("peer did not negotiate a QUIC channel; staying TCP-only")
+		return
+	}
+	if !s.PeerHas(session.CapSalt1) {
+		logger.Info("friend runs a build that does not salt lane conns; staying TCP-only")
 		return
 	}
 	// KEIBIDROP_NO_QUIC=1 keeps every session TCP-only, for A/B measurements of the
@@ -906,6 +939,7 @@ func (kd *KeibiDrop) carryQUICLane() bool {
 	full := kd.quicServerFull
 	kd.mu.Unlock()
 	if ln == nil || !ln.direct || !full || s == nil || len(s.SEKOutboundQUIC) == 0 ||
+		!s.PeerHas(session.CapSalt1) ||
 		kd.ConnectionMode == "bridge" || os.Getenv("KEIBIDROP_NO_QUIC") == "1" {
 		return false
 	}

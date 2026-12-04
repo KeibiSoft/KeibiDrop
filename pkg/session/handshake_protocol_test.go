@@ -118,6 +118,10 @@ func TestHandshakeFieldsDoNotChangeTheKey(t *testing.T) {
 	bareConn := pipeWithMessage(t, bare)
 	defer bareConn.Close()
 	require.NoError(t, PerformInboundHandshake(alice, bareConn))
+	// The dressed flight carries the same seeds, so to this process it is a replay of the
+	// bare one, and the replay guard refuses it. This test is about the derivation, so it
+	// clears the guard, as a restart does.
+	resetReplayMemoriesForTest()
 	dressedConn := pipeWithMessage(t, dressed)
 	defer dressedConn.Close()
 	require.NoError(t, PerformInboundHandshake(twin, dressedConn))

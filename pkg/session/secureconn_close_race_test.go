@@ -19,11 +19,10 @@ import (
 // concurrently. Both pass the check-then-act on the non-atomic `done` (data race) and both run
 // close(s.closed) (panic). Start-barrier + high iteration make the window deterministic under -race.
 func TestSecureConnConcurrentClose(t *testing.T) {
-	key := testkit.RandBytes(t, 32)
 	const iters = 300
 	for i := 0; i < iters; i++ {
 		c1, c2 := net.Pipe()
-		sc := NewSecureConn(c1, key, kbc.CipherChaCha20, NoncePrefixOutbound)
+		sc := NewSecureConn(c1, testkit.RandBytes(t, 32), kbc.CipherChaCha20, NoncePrefixOutbound)
 
 		var start, done sync.WaitGroup
 		start.Add(1)

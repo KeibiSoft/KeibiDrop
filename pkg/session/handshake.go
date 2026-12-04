@@ -15,6 +15,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -45,6 +46,11 @@ const (
 	CapKnock1  = "knock1"  // knock and trusted-device auto-accept
 	CapSend1   = "send1"   // transfer offers, the send flow
 	CapRTC     = "rtc"     // WebRTC leg for a browser peer
+	// CapSalt1: the acceptor of a handshaken conn and both sides of a QUIC lane conn salt
+	// the key they write with (conn_salt.go). It changes a key, yet it is not bound: a
+	// binding needs both ends to know it, and an older acceptor does not. A friend that once
+	// proved it salts is pinned, and a later handshake of theirs without the cap is refused.
+	CapSalt1 = "salt1"
 )
 
 // Device kinds carried in "kind". Anything else decodes as unknown (empty).
@@ -69,7 +75,7 @@ const (
 // belongs to the binary, not to a session.
 var (
 	capsMu  sync.Mutex
-	ownCaps = map[string]struct{}{CapNames: {}}
+	ownCaps = map[string]struct{}{CapNames: {}, CapSalt1: {}}
 )
 
 // AdvertiseCap adds a capability to every handshake and registration sent from
@@ -408,14 +414,8 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 		msg.OutboundPort = config.InboundPort
 	}
 
-	session.PeerPubKeys = peerKeys
-	session.PeerPort = msg.OutboundPort
-	session.PeerIsPersistent = msg.Persistent
-	session.PeerSupportsKeyUpdate = msg.KeyUpdate
-	session.PeerInboundBlocked = msg.InboundBlocked
-	session.PeerMixedLegs = msg.MixedLegs
-	session.PeerReverseLeg = msg.ReverseLeg
-
+	// From here to the replay check the handshake only reads and derives: one refused on the
+	// way (a replay, a stripped cap, a cipher too old or unknown) leaves the session as it was.
 	seed1tr, ok := msg.EncSeeds["x25519"]
 	if !ok {
 		logger.Warn("Missing x25519 seed")
@@ -438,7 +438,7 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 		return err
 	}
 
-	seed1, err := kbc.X25519Decapsulate(seed1Bytes, session.OwnKeys.X25519Private, session.PeerPubKeys.X25519Public)
+	seed1, err := kbc.X25519Decapsulate(seed1Bytes, session.OwnKeys.X25519Private, peerKeys.X25519Public)
 	if err != nil {
 		logger.Error("Failed to decapsulate x2551 seed1", "error", err)
 		return err
@@ -463,9 +463,6 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 		return fmt.Errorf("%w: %q", ErrUnknownCipher, msg.Cipher)
 	}
 	suite := declared
-	session.CipherMu.Lock()
-	session.CipherSuite = suite
-	session.CipherMu.Unlock()
 
 	// What the peer says about itself. A 0.5.0 or 0.5.1 peer sends no version
 	// field; its declared cipher is what makes it version 1.
@@ -473,9 +470,6 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 	if version == 0 {
 		version = ProtocolVersion1
 	}
-	session.SetPeerInfo(version, msg.Caps, msg.Name, msg.Kind)
-	session.SetPeerBoot(msg.Boot)
-	logger.Info("Cipher adopted", "suite", suite, "peer-version", version, "peer-caps", msg.Caps, "peer-kind", CleanPeerKind(msg.Kind), "hardware-aes", kbc.HasHardwareAES())
 
 	// Bind the peer's advertised key-update capability into the key so a relay that strips the
 	// plaintext handshake bit derives a different key here (fail-closed).
@@ -485,16 +479,42 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 		return err
 	}
 
-	session.SEKInbound = inboundKey
-
 	// QUIC control-channel key from the extra seeds in the same payload.
 	// Optional: a browser peer sends none (OwnNoQUIC), and we simply do not
 	// bring up the QUIC channel.
-	quicInboundKey, err := deriveQUICInboundKey(session, msg.EncSeeds, suite)
+	quicInboundKey, err := deriveQUICInboundKey(session.OwnKeys, peerKeys, msg.EncSeeds, suite)
 	if err != nil {
 		logger.Error("Failed to derive quic inbound key", "error", err)
 		return err
 	}
+
+	// A friend that proved it salts always sends the cap: a handshake of theirs without it
+	// had the cap stripped on the way.
+	salted := slices.Contains(cleanPeerCaps(msg.Caps), CapSalt1)
+	if !salted && saltPinned(computed) {
+		logger.Warn("Refused a handshake without the salt cap from a friend that salts")
+		return ErrSaltDowngrade
+	}
+	// A real dialer draws new seeds every time, so a key seen before is a replay.
+	if err := admitInboundKey(inboundKey); err != nil {
+		logger.Warn("Refused a replayed handshake")
+		return err
+	}
+
+	session.PeerPubKeys = peerKeys
+	session.PeerPort = msg.OutboundPort
+	session.PeerIsPersistent = msg.Persistent
+	session.PeerSupportsKeyUpdate = msg.KeyUpdate
+	session.PeerInboundBlocked = msg.InboundBlocked
+	session.PeerMixedLegs = msg.MixedLegs
+	session.PeerReverseLeg = msg.ReverseLeg
+	session.CipherMu.Lock()
+	session.CipherSuite = suite
+	session.CipherMu.Unlock()
+	session.SetPeerInfo(version, msg.Caps, msg.Name, msg.Kind)
+	session.SetPeerBoot(msg.Boot)
+	logger.Info("Cipher adopted", "suite", suite, "peer-version", version, "peer-caps", msg.Caps, "peer-kind", CleanPeerKind(msg.Kind), "hardware-aes", kbc.HasHardwareAES())
+	session.SEKInbound = inboundKey
 	session.SEKInboundQUIC = quicInboundKey
 
 	// No user confirmation step here yet: the registered fingerprint is the
@@ -527,8 +547,19 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 	*/
 
 	// Upgrade to SecureConn. Acceptor role -> inbound nonce prefix, so this end and the
-	// dialer never share nonce space under the shared key.
-	secure := NewSecureConn(conn, session.SEKInbound, suite, NoncePrefixInbound)
+	// dialer never share nonce space. A dialer that salts gets replies under a key salted by
+	// this side, so even a replay that got past admitInboundKey (a restart clears it) never
+	// makes this side write under a key it wrote under before.
+	var secure *SecureConn
+	if salted {
+		secure, err = newAcceptorSaltedConn(conn, session.SEKInbound, suite, func() { pinSalted(computed) })
+		if err != nil {
+			logger.Error("Failed to salt the inbound conn", "error", err)
+			return err
+		}
+	} else {
+		secure = NewSecureConn(conn, session.SEKInbound, suite, NoncePrefixInbound)
+	}
 	if session.Session == nil {
 		session.Session = &SessionSockets{}
 	}
@@ -975,8 +1006,9 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 		logger.Info("Handshake sent, upgrading to encrypted connection")
 	}
 
-	// Upgrade to SecureConn. Dialer role -> outbound nonce prefix.
-	secure := NewSecureConn(conn, session.SEKOutbound, suite, NoncePrefixOutbound)
+	// Upgrade to SecureConn. Dialer role -> outbound nonce prefix. It writes with the key its
+	// fresh seeds made, and reads the acceptor behind a salt header if the acceptor salts.
+	secure := newDialerConn(conn, session.SEKOutbound, suite)
 	if session.Session == nil {
 		session.Session = &SessionSockets{}
 	}
@@ -990,7 +1022,7 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 // primary inbound path uses; only the seed fields differ. Returns (nil, nil) when the peer sent
 // no QUIC seeds (a browser, which has no UDP), so the caller degrades to a
 // TCP-only session.
-func deriveQUICInboundKey(session *Session, encSeeds map[string]string, suite kbc.CipherSuite) ([]byte, error) {
+func deriveQUICInboundKey(own *kbc.OwnKeys, peer *kbc.PeerKeys, encSeeds map[string]string, suite kbc.CipherSuite) ([]byte, error) {
 	x25519b64, ok1 := encSeeds["x25519_quic"]
 	mlkemb64, ok2 := encSeeds["mlkem_quic"]
 	if !ok1 || !ok2 {
@@ -1004,11 +1036,11 @@ func deriveQUICInboundKey(session *Session, encSeeds map[string]string, suite kb
 	if err != nil {
 		return nil, fmt.Errorf("decode quic mlkem seed: %w", err)
 	}
-	seed1, err := kbc.X25519Decapsulate(encX, session.OwnKeys.X25519Private, session.PeerPubKeys.X25519Public)
+	seed1, err := kbc.X25519Decapsulate(encX, own.X25519Private, peer.X25519Public)
 	if err != nil {
 		return nil, fmt.Errorf("decapsulate quic x25519 seed: %w", err)
 	}
-	seed2, err := session.OwnKeys.MlKemPrivate.Decapsulate(encK)
+	seed2, err := own.MlKemPrivate.Decapsulate(encK)
 	if err != nil {
 		return nil, fmt.Errorf("decapsulate quic mlkem seed: %w", err)
 	}
@@ -1079,7 +1111,7 @@ func FinalizeInboundSession(session *Session, conn net.Conn, encSeeds map[string
 	session.SEKInbound = sek
 
 	// QUIC control-channel key from the extra seeds in the same payload (optional).
-	quicInboundKey, err := deriveQUICInboundKey(session, encSeeds, suite)
+	quicInboundKey, err := deriveQUICInboundKey(session.OwnKeys, session.PeerPubKeys, encSeeds, suite)
 	if err != nil {
 		logger.Error("Failed to derive quic inbound key", "error", err)
 		return err

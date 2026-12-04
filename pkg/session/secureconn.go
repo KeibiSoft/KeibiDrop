@@ -92,6 +92,14 @@ type SecureWriter struct {
 	prefix uint32
 	ck     []byte
 	epoch  uint16
+
+	// header goes out once, in clear, in the same write as the first frame: the salt header
+	// of a salted writer (conn_salt.go). Nil for an unsalted writer and after the first frame.
+	header []byte
+	// refused is set when another writer of this process already started from this key in
+	// this direction (admitWriteKey). Every Write then fails with it, so a caller that hands
+	// in a reused key gets a dead conn instead of repeated nonces.
+	refused error
 }
 
 // NewSecureWriterWithPrefix creates a writer with the given direction nonce prefix. The
@@ -102,7 +110,7 @@ func NewSecureWriterWithPrefix(w io.Writer, kek []byte, suite kbc.CipherSuite, p
 	if err != nil {
 		panic("secureconn: invalid key: " + err.Error())
 	}
-	return &SecureWriter{
+	sw := &SecureWriter{
 		w:      w,
 		aead:   aead,
 		nonce:  kbc.NewNonceGenerator(prefix),
@@ -110,6 +118,10 @@ func NewSecureWriterWithPrefix(w io.Writer, kek []byte, suite kbc.CipherSuite, p
 		prefix: prefix,
 		ck:     append([]byte(nil), kek...),
 	}
+	if !admitWriteKey(kek, prefix) {
+		sw.refused = ErrWriteKeyReused
+	}
+	return sw
 }
 
 // ratchet advances this direction to the next key epoch: derives new chaining and message
@@ -143,15 +155,19 @@ func zeroize(b []byte) {
 }
 
 func (s *SecureWriter) Write(p []byte) (int, error) {
+	if s.refused != nil {
+		return 0, s.refused
+	}
 	nonce, err := s.nonce.Next()
 	if err != nil {
 		return 0, err
 	}
 
-	// Layout: [4-byte length header][nonce][ciphertext+tag]
+	// Layout: [salt header, first frame only][4-byte length header][nonce][ciphertext+tag]
 	// Single allocation, single write to avoid wasting a TCP segment on the header.
+	hdr := s.header
 	encSize := kbc.NonceSize + len(p) + s.aead.Overhead()
-	totalSize := lengthHeaderSize + encSize
+	totalSize := len(hdr) + lengthHeaderSize + encSize
 
 	var buf []byte
 	if bp, ok := encBufPool.Get().(*[]byte); ok && cap(*bp) >= totalSize {
@@ -160,15 +176,18 @@ func (s *SecureWriter) Write(p []byte) (int, error) {
 		buf = make([]byte, totalSize)
 	}
 
+	copy(buf, hdr)
+	frame := buf[len(hdr):]
 	//#nosec:G115 // safe cast, no TCP stream frame will be 5GB.
-	binary.BigEndian.PutUint32(buf[:lengthHeaderSize], uint32(encSize))
-	copy(buf[lengthHeaderSize:], nonce[:])
-	s.aead.Seal(buf[lengthHeaderSize+kbc.NonceSize:lengthHeaderSize+kbc.NonceSize], nonce[:], p, nil)
+	binary.BigEndian.PutUint32(frame[:lengthHeaderSize], uint32(encSize))
+	copy(frame[lengthHeaderSize:], nonce[:])
+	s.aead.Seal(frame[lengthHeaderSize+kbc.NonceSize:lengthHeaderSize+kbc.NonceSize], nonce[:], p, nil)
 
 	defer func() { b := buf[:0]; encBufPool.Put(&b) }()
 	if _, err := s.w.Write(buf); err != nil {
 		return 0, fmt.Errorf("write failed: %w", err)
 	}
+	s.header = nil // the salt header went out with the first frame
 
 	return len(p), nil // number of plaintext bytes consumed
 }
@@ -198,6 +217,20 @@ type SecureReader struct {
 	epoch     uint16
 	lastNonce uint64
 	keyUpdate atomic.Bool
+
+	// Salt header state (conn_salt.go), used once by the first Read on the reading
+	// goroutine. With saltMode set, the friend's salt header leads its first frame; the key
+	// then opened with is DeriveConnKey(saltBase, that salt, saltLabel, prefix). saltCheck,
+	// when set, can refuse the salt. headTaken says s.head already holds a first frame's
+	// length, read while looking for a header an older friend does not send.
+	saltMode  saltMode
+	saltBase  []byte
+	saltLabel string
+	saltMagic [lengthHeaderSize]byte
+	saltCheck func(salt []byte) error
+	headTaken bool
+	// onAuth runs once, after the first frame opens: proof the friend holds the key.
+	onAuth func()
 
 	// Entropy-fold state, guarded by foldMu. foldStaged keeps every un-retired KEM secret
 	// (oldest first); the reader tries them all, so a fold burst cannot overflow it.
@@ -292,8 +325,67 @@ func NewSecureReader(r io.Reader, kek []byte, suite kbc.CipherSuite, prefix uint
 	}
 }
 
-func (s *SecureReader) Read() ([]byte, error) {
+// expectSalt makes the reader take the friend's salt header before its first frame.
+func (s *SecureReader) expectSalt(mode saltMode, base []byte, label string, magic [lengthHeaderSize]byte, check func([]byte) error) {
+	s.saltMode = mode
+	s.saltBase = append([]byte(nil), base...)
+	s.saltLabel = label
+	s.saltMagic = magic
+	s.saltCheck = check
+}
+
+// takeSaltHeader reads what leads the friend's first frame. A salt header installs the key
+// the friend writes with. With the salt optional, four bytes that are not the magic are an
+// older friend's first frame length, kept for Read. Runs once, on the reading goroutine.
+func (s *SecureReader) takeSaltHeader() error {
+	mode := s.saltMode
+	s.saltMode = saltNone
+	base := s.saltBase
+	s.saltBase = nil
+	defer zeroize(base)
+
 	if _, err := io.ReadFull(s.r, s.head[:]); err != nil {
+		return fmt.Errorf("read salt header failed: %w", err)
+	}
+	if s.head != s.saltMagic {
+		if mode == saltRequired {
+			return ErrNoSaltHeader
+		}
+		s.headTaken = true // an older friend: these are its first frame's length bytes
+		return nil
+	}
+	salt := make([]byte, kbc.ConnSaltSize)
+	if _, err := io.ReadFull(s.r, salt); err != nil {
+		return fmt.Errorf("read salt failed: %w", err)
+	}
+	if s.saltCheck != nil {
+		if err := s.saltCheck(salt); err != nil {
+			return err
+		}
+	}
+	key, err := kbc.DeriveConnKey(base, salt, s.saltLabel, s.prefix)
+	if err != nil {
+		return err
+	}
+	aead, err := kbc.NewAEAD(s.suite, key)
+	if err != nil {
+		return err
+	}
+	s.aead = aead
+	zeroize(s.ck)
+	s.ck = key // the receive chain starts from the salted key
+	return nil
+}
+
+func (s *SecureReader) Read() ([]byte, error) {
+	if s.saltMode != saltNone {
+		if err := s.takeSaltHeader(); err != nil {
+			return nil, err
+		}
+	}
+	if s.headTaken {
+		s.headTaken = false
+	} else if _, err := io.ReadFull(s.r, s.head[:]); err != nil {
 		return nil, fmt.Errorf("read length failed: %w", err)
 	}
 	length := binary.BigEndian.Uint32(s.head[:])
@@ -320,16 +412,23 @@ func (s *SecureReader) Read() ([]byte, error) {
 		return nil, fmt.Errorf("nonce direction prefix %#x does not match expected %#x", got, s.prefix)
 	}
 
+	var plaintext []byte
+	var err error
 	if !s.keyUpdate.Load() {
 		// Old-peer / epoch-0 path: decrypt with the current key, no epoch tracking, so
 		// the wire behaviour is exactly as before the ratchet existed.
-		plaintext, err := s.aead.Open(ciphertext[:0], nonce, ciphertext, nil)
+		plaintext, err = s.aead.Open(ciphertext[:0], nonce, ciphertext, nil)
 		if err != nil {
 			return nil, fmt.Errorf("decryption failed: %w", err)
 		}
-		return plaintext, nil
+	} else if plaintext, err = s.openRatcheted(nonce, ciphertext); err != nil {
+		return nil, err
 	}
-	return s.openRatcheted(nonce, ciphertext)
+	if f := s.onAuth; f != nil {
+		s.onAuth = nil
+		f()
+	}
+	return plaintext, nil
 }
 
 // openRatcheted decrypts a frame under the receive ratchet. Enforces the epoch and replay
@@ -473,13 +572,21 @@ const epochRehandshakeThreshold uint16 = epochWrapGuard - 16
 // default to the same prefix and reuse nonces.
 func NewSecureConn(conn net.Conn, kek []byte, suite kbc.CipherSuite, writerPrefix uint32) *SecureConn {
 	readerPrefix := oppositePrefix(writerPrefix)
+	return newSecureConnParts(conn, suite, writerPrefix,
+		NewSecureReader(conn, kek, suite, readerPrefix),
+		NewSecureWriterWithPrefix(conn, kek, suite, writerPrefix))
+}
+
+// newSecureConnParts assembles a SecureConn from a reader and a writer built for it: the
+// reader on the friend's prefix, the writer on writerPrefix.
+func newSecureConnParts(conn net.Conn, suite kbc.CipherSuite, writerPrefix uint32, r *SecureReader, w *SecureWriter) *SecureConn {
 	sc := &SecureConn{
 		conn:         conn,
 		suite:        suite,
 		writerPrefix: writerPrefix,
-		readerPrefix: readerPrefix,
-		r:            NewSecureReader(conn, kek, suite, readerPrefix),
-		w:            NewSecureWriterWithPrefix(conn, kek, suite, writerPrefix),
+		readerPrefix: oppositePrefix(writerPrefix),
+		r:            r,
+		w:            w,
 		closed:       make(chan struct{}),
 	}
 	sc.lastRatchetNano.Store(nowNano())

@@ -24,10 +24,9 @@ func readOnce(c *SecureConn) error {
 
 // Only the friend's close marks the leg: not this side's close, not a deadline.
 func TestSecureConn_PeerGoneOnlyForTheFriendsClose(t *testing.T) {
-	key := testkit.RandBytes(t, 32)
 	t.Run("the friend closes", func(t *testing.T) {
 		near, far := net.Pipe()
-		sc := NewSecureConn(near, key, kbc.CipherChaCha20, NoncePrefixInbound)
+		sc := NewSecureConn(near, testkit.RandBytes(t, 32), kbc.CipherChaCha20, NoncePrefixInbound)
 		_ = far.Close()
 		require.Error(t, readOnce(sc))
 		require.True(t, sc.PeerGone())
@@ -35,7 +34,7 @@ func TestSecureConn_PeerGoneOnlyForTheFriendsClose(t *testing.T) {
 	t.Run("this side closes", func(t *testing.T) {
 		near, far := net.Pipe()
 		defer far.Close()
-		sc := NewSecureConn(near, key, kbc.CipherChaCha20, NoncePrefixInbound)
+		sc := NewSecureConn(near, testkit.RandBytes(t, 32), kbc.CipherChaCha20, NoncePrefixInbound)
 		errc := make(chan error, 1)
 		go func() { errc <- readOnce(sc) }()
 		_ = sc.Close()
@@ -46,7 +45,7 @@ func TestSecureConn_PeerGoneOnlyForTheFriendsClose(t *testing.T) {
 		near, far := net.Pipe()
 		defer far.Close()
 		defer near.Close()
-		sc := NewSecureConn(near, key, kbc.CipherChaCha20, NoncePrefixInbound)
+		sc := NewSecureConn(near, testkit.RandBytes(t, 32), kbc.CipherChaCha20, NoncePrefixInbound)
 		_ = sc.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
 		require.Error(t, readOnce(sc))
 		require.False(t, sc.PeerGone())
@@ -110,11 +109,10 @@ func TestHealthMonitor_InboundGoneFiresAtTheClose(t *testing.T) {
 // the responder of a reconnect does: that close is no loss. Before, the old
 // monitor took it for one and started a second reconnect right after the first.
 func TestHealthMonitor_ClosedLegAReconnectReplacedIsNoLoss(t *testing.T) {
-	key := testkit.RandBytes(t, 32)
 	leg := func() (*SecureConn, net.Conn) {
 		near, far := net.Pipe()
 		t.Cleanup(func() { _ = near.Close(); _ = far.Close() })
-		return NewSecureConn(near, key, kbc.CipherChaCha20, NoncePrefixInbound), far
+		return NewSecureConn(near, testkit.RandBytes(t, 32), kbc.CipherChaCha20, NoncePrefixInbound), far
 	}
 	monitorOn := func(s *Session, in *SecureConn, fired *int) *HealthMonitor {
 		m := &HealthMonitor{session: s, inbound: in, logger: testkit.DiscardLogger()}
