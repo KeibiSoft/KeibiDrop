@@ -115,3 +115,44 @@ func TestHealthMonitor_SilentTCPWithTheOtherLaneDownWaits(t *testing.T) {
 	require.Zero(t, *fired)
 	require.Equal(t, HealthDegraded, m.Health())
 }
+
+// earlyRun ticks m once with the early mark at 50 ms, and reports whether the
+// silent verdict came while the heartbeat still waited.
+func earlyRun(t *testing.T, m *HealthMonitor, hb *waitingHeartbeatClient, fired *int, before func()) bool {
+	prev := tcpEarlyQuiet.Load()
+	tcpEarlyQuiet.Store(50 * time.Millisecond)
+	t.Cleanup(func() { tcpEarlyQuiet.Store(prev) })
+	called := make(chan struct{})
+	m.OnTCPSilent = func() { *fired++; close(called) }
+	early := make(chan bool, 1)
+	hb.during = func(ctx context.Context) {
+		if before != nil {
+			before()
+		}
+		select {
+		case <-called:
+			early <- true
+		case <-ctx.Done():
+			early <- false
+		}
+	}
+	m.tick()
+	return <-early
+}
+
+// A heartbeat that heard nothing at all by the early mark gives the verdict
+// then. Before, the verdict waited for its timeout, 5 s.
+func TestHealthMonitor_SilentLegIsCalledBeforeTheHeartbeatTimesOut(t *testing.T) {
+	m, hb, _, _, fired := silentMonitor(t, true)
+	m.Timeout = 5 * time.Second
+	require.True(t, earlyRun(t, m, hb, fired, nil), "the verdict waited for the heartbeat to time out")
+	require.Equal(t, 1, *fired)
+}
+
+// A leg that received bytes after the heartbeat began is alive: no early
+// verdict, whatever the heartbeat does later.
+func TestHealthMonitor_LegThatHeardBytesIsNotCalledEarly(t *testing.T) {
+	m, hb, out, far, fired := silentMonitor(t, true)
+	m.Timeout = 400 * time.Millisecond
+	require.False(t, earlyRun(t, m, hb, fired, func() { receive(t, out, far) }), "an early verdict on a leg that heard bytes")
+}

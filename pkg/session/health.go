@@ -10,6 +10,7 @@ import (
 	"time"
 
 	bindings "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 	"github.com/KeibiSoft/KeibiDrop/internal/wallclock"
 )
 
@@ -333,11 +334,25 @@ func (m *HealthMonitor) tick() {
 	}
 	// The bytes the leg received by the last part of the heartbeat: a timer
 	// samples them there, and a heartbeat that answers stops it.
+	start := m.outboundRecv()
 	var late atomic.Uint64
-	late.Store(m.outboundRecv())
+	late.Store(start)
 	sample := time.AfterFunc(m.Timeout-min(tcpQuietWindow, m.Timeout/2), func() { late.Store(m.outboundRecv()) })
+	// A heartbeat that heard nothing at all by the early mark is a silent leg
+	// now, not at its timeout.
+	var early *time.Timer
+	if wait := max(tcpEarlyQuiet.Load(), 4*m.AvgRTT()); wait < m.Timeout {
+		early = time.AfterFunc(wait, func() {
+			if m.outboundRecv() == start {
+				m.tcpSilentLost()
+			}
+		})
+	}
 	err := m.sendHeartbeat()
 	sample.Stop()
+	if early != nil {
+		early.Stop()
+	}
 	if err == nil {
 		return
 	}
@@ -352,6 +367,10 @@ func (m *HealthMonitor) tick() {
 // must receive nothing to count as silent. A heartbeat in flight at the loss
 // saw the last bytes before it in its first part.
 const tcpQuietWindow = 2 * time.Second
+
+// tcpEarlyQuiet is how long a heartbeat may hear nothing at all before its leg
+// counts as silent, at least four round trips: a live leg answers in one.
+var tcpEarlyQuiet = seam.New(1500 * time.Millisecond)
 
 // outboundRecv is the bytes the outbound leg received: replies to this side's
 // calls, heartbeats included.
