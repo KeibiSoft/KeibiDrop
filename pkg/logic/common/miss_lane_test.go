@@ -16,29 +16,30 @@ import (
 	"github.com/KeibiSoft/KeibiDrop/pkg/transport"
 )
 
-// Cache misses ride QUIC on a far link and TCP on a near one. With no round
-// trip known yet they ride QUIC; no lane, a relayed lane or the switch keeps
-// them on TCP.
-func TestMissesOnQUIC_ByTheRoundTrip(t *testing.T) {
+// Cache misses ride QUIC on a far link, and TCP with QUIC as the spare on a
+// near one. With no round trip known yet they ride QUIC. No lane, a relayed
+// lane or the switch keeps them on TCP alone, near or far.
+func TestRouteReads_ByTheRoundTrip(t *testing.T) {
 	type c struct {
 		name                 string
 		laneUp, relayed, off bool
 		rtt                  time.Duration
-		want                 bool
+		want                 readRoute
 	}
+	const far, near = 190 * time.Millisecond, 2 * time.Millisecond
 	testkit.RunTable(t, []c{
-		{"far link", true, false, false, 190 * time.Millisecond, true},
-		{"at the line", true, false, false, quicReadsMinRTT, true},
-		{"near link", true, false, false, 2 * time.Millisecond, false},
-		{"no round trip yet", true, false, false, 0, true},
-		{"no lane", false, false, false, 190 * time.Millisecond, false},
-		{"relayed lane", true, true, false, 190 * time.Millisecond, false},
-		{"KEIBIDROP_QUIC_READS=0", true, false, true, 190 * time.Millisecond, false},
+		{"far link", true, false, false, far, readsOnQUIC},
+		{"at the line", true, false, false, quicReadsMinRTT, readsOnQUIC},
+		{"near link", true, false, false, near, readsOnTCPSpare},
+		{"no round trip yet", true, false, false, 0, readsOnQUIC},
+		{"no lane", false, false, false, far, readsOnTCP},
+		{"no lane, near", false, false, false, near, readsOnTCP},
+		{"relayed lane", true, true, false, far, readsOnTCP},
+		{"relayed lane, near", true, true, false, near, readsOnTCP},
+		{"KEIBIDROP_QUIC_READS=0", true, false, true, far, readsOnTCP},
+		{"KEIBIDROP_QUIC_READS=0, near", true, false, true, near, readsOnTCP},
 	}, func(x c) string { return x.name }, func(t *testing.T, x c) error {
-		if got := missesOnQUIC(x.laneUp, x.relayed, x.off, x.rtt); got != x.want {
-			return fmt.Errorf("missesOnQUIC(%v, %v, %v, %s) = %v, want %v", x.laneUp, x.relayed, x.off, x.rtt, got, x.want)
-		}
-		return nil
+		return fp.Equal("route", routeReads(x.laneUp, x.relayed, x.off, x.rtt), x.want)
 	})
 }
 
@@ -73,6 +74,6 @@ func TestLinkRTT_TheLaneHandshakeStandsInUntilAHeartbeat(t *testing.T) {
 		if rtt <= 0 || rtt >= quicReadsMinRTT {
 			return fmt.Errorf("round trip on the loopback before a heartbeat = %v, want above 0 and under %v", rtt, quicReadsMinRTT)
 		}
-		return fp.Equal("first misses of a loopback session on QUIC", missesOnQUIC(true, false, false, rtt), false)
+		return fp.Equal("route of the first misses of a loopback session", routeReads(true, false, false, rtt), readsOnTCPSpare)
 	})
 }

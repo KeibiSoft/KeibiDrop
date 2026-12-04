@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	bindings "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
 	"github.com/stretchr/testify/require"
@@ -136,24 +135,4 @@ func TestProviderRouting_NearLinkSpare(t *testing.T) {
 	_, err = sp.OpenRemoteFileBulk(ctx, 1, "/f")
 	require.NoError(t, err)
 	require.Equal(t, []string{"tcp.Read", "quic.Read", "tcp.Read", "quic.Read"}, *calls, "TCP dead: both fall back")
-}
-
-// The factory's route: far or unknown links read on QUIC, near ones on TCP
-// with QUIC spare, and a relayed, switched-off or absent lane carries no reads.
-func TestRouteReads(t *testing.T) {
-	for _, c := range []struct {
-		laneUp, relayed, off bool
-		rtt                  time.Duration
-		want                 readRoute
-	}{
-		{true, false, false, 0, readsOnQUIC},
-		{true, false, false, 200 * time.Millisecond, readsOnQUIC},
-		{true, false, false, 2 * time.Millisecond, readsOnTCPSpare},
-		{true, true, false, 2 * time.Millisecond, readsOnTCP},
-		{true, false, true, 2 * time.Millisecond, readsOnTCP},
-		{false, false, false, 2 * time.Millisecond, readsOnTCP},
-		{true, true, false, 200 * time.Millisecond, readsOnTCP},
-	} {
-		require.Equal(t, c.want, routeReads(c.laneUp, c.relayed, c.off, c.rtt), "%+v", c)
-	}
 }

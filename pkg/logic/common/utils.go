@@ -880,11 +880,6 @@ func routeReads(laneUp, relayed, off bool, rtt time.Duration) readRoute {
 	return readsOnTCPSpare
 }
 
-// missesOnQUIC reports whether cache misses ride the QUIC lane first.
-func missesOnQUIC(laneUp, relayed, off bool, rtt time.Duration) bool {
-	return routeReads(laneUp, relayed, off, rtt) == readsOnQUIC
-}
-
 // openStreamProvider is the FUSE OpenStreamProvider callback. It snapshots the session under
 // kd.mu and returns nil if the session (or its gRPC client) is gone, so a goroutine waking from
 // PrefetchSem during teardown can't deref a nil session. Callers handle the nil return.
