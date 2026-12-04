@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
@@ -44,6 +45,7 @@ type FS struct {
 	PreserveMetadata   bool                 // Unused on Android (no FUSE writer path). Present so shared setup code compiles.
 	OnRootReady        func()               // Unused on Android (no mount, so no root). Present so shared setup code compiles.
 	LinkRTT            func() time.Duration // Unused on Android (no FUSE warm-up). Present so shared setup code compiles.
+	LaneGen            *atomic.Uint64       // Unused on Android (no stream pools). Present so shared setup code compiles.
 }
 
 func NewFS(_ *slog.Logger) *FS { return &FS{} }
