@@ -842,7 +842,7 @@ func KD_GetConnectionMode() *C.char {
 	if kd == nil {
 		return C.CString("")
 	}
-	return C.CString(kd.ConnectionMode)
+	return C.CString(string(kd.ConnectionMode))
 }
 
 // KD_GetQUICLane reports the QUIC control lane as "up" or "down (<reason>)". On a bridge

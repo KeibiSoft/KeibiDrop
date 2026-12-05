@@ -366,7 +366,7 @@ func runBoundedConnect(kd *common.KeibiDrop, d time.Duration, connect func() err
 		return okResponse(map[string]string{
 			"status":  "connected",
 			"peer_ip": kd.PeerIPv6IP,
-			"mode":    kd.ConnectionMode,
+			"mode":    string(kd.ConnectionMode),
 		})
 	case <-timer.C:
 		expired.Store(true)

@@ -45,6 +45,10 @@ func (host *FileSystemHost) SetDirectIO(value bool) {}
 // SetUseIno does nothing in this build.
 func (host *FileSystemHost) SetUseIno(value bool) {}
 
+// SetOpWatchdog keeps the cgo host's API; this host never mounts, so it has no
+// call to watch.
+func (host *FileSystemHost) SetOpWatchdog(w *OpWatchdog) {}
+
 // Mount reports false: this build has no FUSE. It says why on stderr, as the
 // cgo host does for a backend the platform lacks.
 func (host *FileSystemHost) Mount(mountpoint string, opts []string) bool {

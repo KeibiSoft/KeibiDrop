@@ -133,8 +133,8 @@ func TestLAN_AJoinerBehindAClosedInboundPairsOnAReverseLeg(t *testing.T) {
 	defer cancel()
 	require.NoError(t, testkit.WithinCtx(ctx, "bob JoinRoom", bobDone))
 	require.NoError(t, testkit.WithinCtx(ctx, "alice CreateRoom", aliceDone))
-	require.Equal(t, "lan", alice.ConnectionMode)
-	require.Equal(t, "lan", bob.ConnectionMode)
+	require.Equal(t, ModeLAN, alice.ConnectionMode)
+	require.Equal(t, ModeLAN, bob.ConnectionMode)
 
 	// A call each way on each leg: alice's outbound is the reverse leg, bob's
 	// is his LAN dial.

@@ -37,9 +37,10 @@ const (
 	ProtocolVersion = ProtocolVersion2
 )
 
-// Capability strings, sent in "caps", read with Session.PeerHas. None is bound
-// into the key derivation, so a stripped cap costs only its feature. A cap that
-// changes the keys or the ratchet must be bound.
+// Capability strings, sent in "caps", read with Session.PeerHas. A version-1
+// handshake binds none of them into the key derivation, so a stripped cap costs
+// only its feature; a version-2 handshake (CapHS2) binds the whole message, caps
+// included. A cap that changes the keys or the ratchet must be bound.
 const (
 	CapNames   = "names"   // name and kind are sent and read
 	CapInvite1 = "invite1" // one-sided invites on the relay
@@ -51,6 +52,15 @@ const (
 	// binding needs both ends to know it, and an older acceptor does not. A friend that once
 	// proved it salts is pinned, and a later handshake of theirs without the cap is refused.
 	CapSalt1 = "salt1"
+	// CapLaneShare1: this side's QUIC listener takes every stream of a connection as a
+	// lane of its own, so the friend can open its next lane on a connection that is
+	// already warm (transport.MigratableConn.OpenLane). It changes no key.
+	CapLaneShare1 = "laneshare1"
+	// CapHS2: this side takes the version-2 handshake (handshake_v2.go): a one-time X25519
+	// key per seed wrap, and the dialer's whole message bound into the keys. A dialer
+	// sends it only to a friend known to take it, from its registration or an earlier
+	// handshake; every other friend gets version 1.
+	CapHS2 = "hs2"
 )
 
 // Device kinds carried in "kind". Anything else decodes as unknown (empty).
@@ -75,7 +85,7 @@ const (
 // belongs to the binary, not to a session.
 var (
 	capsMu  sync.Mutex
-	ownCaps = map[string]struct{}{CapNames: {}, CapSalt1: {}}
+	ownCaps = map[string]struct{}{CapNames: {}, CapSalt1: {}, CapHS2: {}}
 )
 
 // AdvertiseCap adds a capability to every handshake and registration sent from
@@ -217,6 +227,10 @@ type PeerHandshakeMessage struct {
 	// restarted, so the receiver resends. Not bound into the key: a flipped
 	// value costs one re-send or a missed one.
 	Boot string `json:"boot,omitempty"`
+	// HS is the handshake version: HandshakeV2, or 0 for version 1. Version 2
+	// binds the whole message into the keys, so in it no field above is advisory
+	// to an attacker: a changed one fails the session closed.
+	HS int `json:"hs,omitempty"`
 }
 
 // MaxPeerBootLen is the length of a per-start id: 16 random bytes in hex.
@@ -416,6 +430,15 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 
 	// From here to the replay check the handshake only reads and derives: one refused on the
 	// way (a replay, a stripped cap, a cipher too old or unknown) leaves the session as it was.
+	if msg.HS != 0 && msg.HS != HandshakeV2 {
+		logger.Warn("Unknown handshake version", "hs", msg.HS)
+		return fmt.Errorf("%w: %d", ErrUnknownHandshake, msg.HS)
+	}
+	v2 := msg.HS == HandshakeV2
+	unwrap := kbc.X25519Decapsulate
+	if v2 {
+		unwrap = kbc.UnwrapSeedX25519
+	}
 	seed1tr, ok := msg.EncSeeds["x25519"]
 	if !ok {
 		logger.Warn("Missing x25519 seed")
@@ -438,7 +461,7 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 		return err
 	}
 
-	seed1, err := kbc.X25519Decapsulate(seed1Bytes, session.OwnKeys.X25519Private, peerKeys.X25519Public)
+	seed1, err := unwrap(seed1Bytes, session.OwnKeys.X25519Private, peerKeys.X25519Public)
 	if err != nil {
 		logger.Error("Failed to decapsulate x2551 seed1", "error", err)
 		return err
@@ -472,8 +495,10 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 	}
 
 	// Bind the peer's advertised key-update capability into the key so a relay that strips the
-	// plaintext handshake bit derives a different key here (fail-closed).
-	inboundKey, err := kbc.DeriveKey(suite, seed1, seed2, keyUpdateBinding(msg.KeyUpdate))
+	// plaintext handshake bit derives a different key here (fail-closed). Version 2 also
+	// binds the bytes as received: a field changed on the way changes the keys.
+	bound := handshakeBinding(v2, msgBuf)
+	inboundKey, err := kbc.DeriveKey(suite, append([][]byte{seed1, seed2, keyUpdateBinding(msg.KeyUpdate)}, bound...)...)
 	if err != nil {
 		logger.Error("Failed to derive inbound key", "error", err)
 		return err
@@ -482,7 +507,7 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 	// QUIC control-channel key from the extra seeds in the same payload.
 	// Optional: a browser peer sends none (OwnNoQUIC), and we simply do not
 	// bring up the QUIC channel.
-	quicInboundKey, err := deriveQUICInboundKey(session.OwnKeys, peerKeys, msg.EncSeeds, suite)
+	quicInboundKey, err := deriveQUICInboundKey(session.OwnKeys, peerKeys, msg.EncSeeds, suite, unwrap, bound)
 	if err != nil {
 		logger.Error("Failed to derive quic inbound key", "error", err)
 		return err
@@ -871,8 +896,17 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 
 	logger := session.logger.With("phase", "outbound-handshake")
 
+	// Version 2 to a friend known to take it (its registration or an earlier handshake
+	// said so): every X25519 seed gets a one-time key, and the message is bound into the
+	// keys. Any other friend gets version 1.
+	v2 := session.PeerHas(CapHS2)
+	wrap := kbc.X25519Encapsulate
+	if v2 {
+		wrap = kbc.WrapSeedX25519
+	}
+
 	seed1 := kbc.GenerateSeed()
-	encSeed1X25519, err := kbc.X25519Encapsulate(seed1, session.OwnKeys.X25519Private, session.PeerPubKeys.X25519Public)
+	encSeed1X25519, err := wrap(seed1, session.OwnKeys.X25519Private, session.PeerPubKeys.X25519Public)
 	if err != nil {
 		logger.Error("Failed to encapsulate x25519 seed", "error", err)
 		return err
@@ -892,13 +926,6 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 	// binds what it received, so a tampered bit yields a key mismatch (fail-closed). Snapshot
 	// once so the bound value and the advertised field below cannot diverge under the off-switch.
 	own := ownSupportsKeyUpdate()
-	outboundKey, err := kbc.DeriveKey(suite, seed1, seed2, keyUpdateBinding(own))
-	if err != nil {
-		logger.Error("Failed to derive outbound key", "error", err)
-		return err
-	}
-
-	session.SEKOutbound = outboundKey
 
 	// Additional seed for the QUIC control channel, encapsulated to the SAME already-validated
 	// peer keys and carried in this SAME payload so the handshake gains no round trip. Derives
@@ -907,22 +934,15 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 	// sends none, and the far side stays TCP-only instead of re-registering UDP
 	// rooms for nobody. Desktop builds from 0.5.0 on send them, so no seeds
 	// means a browser.
-	var encQuicSeed1X25519, encQuicSeed2MLKEM []byte
+	var quicSeed1, quicSeed2, encQuicSeed1X25519, encQuicSeed2MLKEM []byte
 	if !session.OwnNoQUIC {
-		quicSeed1 := kbc.GenerateSeed()
-		encQuicSeed1X25519, err = kbc.X25519Encapsulate(quicSeed1, session.OwnKeys.X25519Private, session.PeerPubKeys.X25519Public)
+		quicSeed1 = kbc.GenerateSeed()
+		encQuicSeed1X25519, err = wrap(quicSeed1, session.OwnKeys.X25519Private, session.PeerPubKeys.X25519Public)
 		if err != nil {
 			logger.Error("Failed to encapsulate x25519 quic seed", "error", err)
 			return err
 		}
-		var quicSeed2 []byte
 		quicSeed2, encQuicSeed2MLKEM = session.PeerPubKeys.MlKemPublic.Encapsulate()
-		quicOutboundKey, kerr := kbc.DeriveKey(suite, quicSeed1, quicSeed2)
-		if kerr != nil {
-			logger.Error("Failed to derive quic outbound key", "error", kerr)
-			return kerr
-		}
-		session.SEKOutboundQUIC = quicOutboundKey
 	}
 
 	pubKeys := map[string]string{
@@ -964,6 +984,9 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 		Kind:             CleanPeerKind(session.OwnKind),
 		Boot:             CleanPeerBoot(session.OwnBoot),
 	}
+	if v2 {
+		msg.HS = HandshakeV2
+	}
 
 	// Write handshake: 4-byte big-endian length prefix, then JSON payload.
 	// Must match PerformInboundHandshake's length-prefixed read.
@@ -971,6 +994,25 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 	if err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("marshal handshake: %w", err)
+	}
+
+	// The keys come after the message: version 2 binds its exact bytes in.
+	bound := handshakeBinding(v2, msgBytes)
+	outboundKey, err := kbc.DeriveKey(suite, append([][]byte{seed1, seed2, keyUpdateBinding(own)}, bound...)...)
+	if err != nil {
+		_ = conn.Close()
+		logger.Error("Failed to derive outbound key", "error", err)
+		return err
+	}
+	session.SEKOutbound = outboundKey
+	if quicSeed1 != nil {
+		quicOutboundKey, kerr := kbc.DeriveKey(suite, append([][]byte{quicSeed1, quicSeed2}, bound...)...)
+		if kerr != nil {
+			_ = conn.Close()
+			logger.Error("Failed to derive quic outbound key", "error", kerr)
+			return kerr
+		}
+		session.SEKOutboundQUIC = quicOutboundKey
 	}
 	var lenBuf [4]byte
 	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(msgBytes))) //nolint:gosec // G115: safe, msg is small
@@ -1022,7 +1064,9 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 // primary inbound path uses; only the seed fields differ. Returns (nil, nil) when the peer sent
 // no QUIC seeds (a browser, which has no UDP), so the caller degrades to a
 // TCP-only session.
-func deriveQUICInboundKey(own *kbc.OwnKeys, peer *kbc.PeerKeys, encSeeds map[string]string, suite kbc.CipherSuite) ([]byte, error) {
+func deriveQUICInboundKey(own *kbc.OwnKeys, peer *kbc.PeerKeys, encSeeds map[string]string, suite kbc.CipherSuite,
+	unwrap seedUnwrap, bound [][]byte,
+) ([]byte, error) {
 	x25519b64, ok1 := encSeeds["x25519_quic"]
 	mlkemb64, ok2 := encSeeds["mlkem_quic"]
 	if !ok1 || !ok2 {
@@ -1036,7 +1080,7 @@ func deriveQUICInboundKey(own *kbc.OwnKeys, peer *kbc.PeerKeys, encSeeds map[str
 	if err != nil {
 		return nil, fmt.Errorf("decode quic mlkem seed: %w", err)
 	}
-	seed1, err := kbc.X25519Decapsulate(encX, own.X25519Private, peer.X25519Public)
+	seed1, err := unwrap(encX, own.X25519Private, peer.X25519Public)
 	if err != nil {
 		return nil, fmt.Errorf("decapsulate quic x25519 seed: %w", err)
 	}
@@ -1044,7 +1088,7 @@ func deriveQUICInboundKey(own *kbc.OwnKeys, peer *kbc.PeerKeys, encSeeds map[str
 	if err != nil {
 		return nil, fmt.Errorf("decapsulate quic mlkem seed: %w", err)
 	}
-	return kbc.DeriveKey(suite, seed1, seed2)
+	return kbc.DeriveKey(suite, append([][]byte{seed1, seed2}, bound...)...)
 }
 
 // FinalizeInboundSession completes the inbound session setup after peer is verified.
@@ -1111,7 +1155,8 @@ func FinalizeInboundSession(session *Session, conn net.Conn, encSeeds map[string
 	session.SEKInbound = sek
 
 	// QUIC control-channel key from the extra seeds in the same payload (optional).
-	quicInboundKey, err := deriveQUICInboundKey(session.OwnKeys, session.PeerPubKeys, encSeeds, suite)
+	// Version 1 only: this path reads the seeds, not the message bytes version 2 binds.
+	quicInboundKey, err := deriveQUICInboundKey(session.OwnKeys, session.PeerPubKeys, encSeeds, suite, kbc.X25519Decapsulate, nil)
 	if err != nil {
 		logger.Error("Failed to derive quic inbound key", "error", err)
 		return err

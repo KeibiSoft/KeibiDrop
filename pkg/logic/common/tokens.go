@@ -1078,7 +1078,7 @@ func (kd *KeibiDrop) BridgeInfo() BridgeStatus {
 		st.Notice = kd.busyNotice
 	}
 	kd.mu.Unlock()
-	if kd.ConnectionMode == "bridge" || kd.mixedLegs() {
+	if kd.ConnectionMode == ModeBridge || kd.mixedLegs() {
 		st.Addr = kd.effectiveBridgeAddr()
 		if host, _, err := net.SplitHostPort(st.Addr); err == nil {
 			st.Via = host

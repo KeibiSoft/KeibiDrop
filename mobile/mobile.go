@@ -786,7 +786,7 @@ func (api *API) GetConnectionMode() string {
 	if api.kd == nil {
 		return ""
 	}
-	return api.kd.ConnectionMode
+	return string(api.kd.ConnectionMode)
 }
 
 // RTCLane reports whether the session runs on the WebRTC lane. Phone builds

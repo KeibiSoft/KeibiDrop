@@ -1267,9 +1267,9 @@ func (kd *KeibiDrop) joinAfterKeyExchange(logger *slog.Logger) error {
 				break
 			}
 			if lanConnected {
-				kd.ConnectionMode = "lan"
+				kd.ConnectionMode = ModeLAN
 				if kd.OnEvent != nil {
-					kd.OnEvent("connection_mode:lan")
+					kd.OnEvent(modeEvent(ModeLAN))
 				}
 				goto connected
 			}
@@ -1400,9 +1400,9 @@ func (kd *KeibiDrop) joinAfterKeyExchange(logger *slog.Logger) error {
 					}
 				} else {
 					kd.markInboundReachable()
-					kd.ConnectionMode = "direct"
+					kd.ConnectionMode = ModeDirect
 					if kd.OnEvent != nil {
-						kd.OnEvent("connection_mode:direct")
+						kd.OnEvent(modeEvent(ModeDirect))
 					}
 				}
 			}
@@ -1430,7 +1430,7 @@ func (kd *KeibiDrop) joinAfterKeyExchange(logger *slog.Logger) error {
 				}
 				kd.ConnectionMode = ModeDirectOut
 				if kd.OnEvent != nil {
-					kd.OnEvent("connection_mode:" + ModeDirectOut)
+					kd.OnEvent(modeEvent(ModeDirectOut))
 				}
 			}
 		case kd.BridgeAddr != "":
@@ -1462,9 +1462,9 @@ func (kd *KeibiDrop) joinAfterKeyExchange(logger *slog.Logger) error {
 			if err := kd.joinBridgeInbound(inConn); err != nil {
 				return fmt.Errorf("bridge inbound handshake: %w", err)
 			}
-			kd.ConnectionMode = "bridge"
+			kd.ConnectionMode = ModeBridge
 			if kd.OnEvent != nil {
-				kd.OnEvent("connection_mode:bridge")
+				kd.OnEvent(modeEvent(ModeBridge))
 			}
 		}
 	}
@@ -2001,7 +2001,7 @@ func (kd *KeibiDrop) createRendezvousRound(logger *slog.Logger, round int) (bool
 			return false, fmt.Errorf("create-room: %w", ErrConnectCancelled)
 		}
 		switch {
-		case a.err != nil && a.via == "direct":
+		case a.err != nil && a.via == viaDirect:
 			pending--
 			if !isTimeout(a.err) {
 				logger.Warn("Inbound accept failed this round", "error", a.err)
@@ -2021,7 +2021,7 @@ func (kd *KeibiDrop) createRendezvousRound(logger *slog.Logger, round int) (bool
 			default:
 				logger.Warn("Bridge leg unavailable this round", "error", a.err)
 			}
-		case a.via == "direct":
+		case a.via == viaDirect:
 			// The public internet delivers junk connections: the relay's
 			// reachability probe and port scanners connect and close. A failed
 			// handshake must not kill the room; the acceptor keeps accepting.
@@ -2140,9 +2140,9 @@ func (kd *KeibiDrop) finishDirectInbound(logger *slog.Logger, conn net.Conn) (bo
 	switch {
 	case dialErr == nil:
 		if kd.IsLocalMode {
-			kd.ConnectionMode = "lan"
+			kd.ConnectionMode = ModeLAN
 		} else {
-			kd.ConnectionMode = "direct"
+			kd.ConnectionMode = ModeDirect
 		}
 	case kd.IsLocalMode && kd.session.PeerReverseLeg && reverseLegAccept.Load():
 		// The joiner's listener cannot be reached and local mode has no bridge:
@@ -2152,7 +2152,7 @@ func (kd *KeibiDrop) finishDirectInbound(logger *slog.Logger, conn net.Conn) (bo
 		if err := kd.acceptReverseLeg(logger); err != nil {
 			return false, fmt.Errorf("lan reverse leg: %w (dial back: %v)", err, dialErr)
 		}
-		kd.ConnectionMode = "lan"
+		kd.ConnectionMode = ModeLAN
 	case mixed:
 		// Keep the accepted leg (it carries the joiner's reads) and take only
 		// our outbound from the bridge. No crypto reset: the outbound
@@ -2190,7 +2190,7 @@ func (kd *KeibiDrop) finishDirectInbound(logger *slog.Logger, conn net.Conn) (bo
 		return false, dialErr
 	}
 	if kd.OnEvent != nil {
-		kd.OnEvent("connection_mode:" + kd.ConnectionMode)
+		kd.OnEvent(modeEvent(kd.ConnectionMode))
 	}
 	return true, nil
 }
@@ -2198,9 +2198,9 @@ func (kd *KeibiDrop) finishDirectInbound(logger *slog.Logger, conn net.Conn) (bo
 // finishBridgeInbound completes a round whose inbound leg is on the bridge: the
 // outbound leg is dialed on pair2.
 func (kd *KeibiDrop) finishBridgeInbound(logger *slog.Logger) (bool, error) {
-	kd.ConnectionMode = "bridge"
+	kd.ConnectionMode = ModeBridge
 	if kd.OnEvent != nil {
-		kd.OnEvent("connection_mode:bridge")
+		kd.OnEvent(modeEvent(ModeBridge))
 	}
 	outConn, err := kd.dialBridgeDir("pair2", logger)
 	if err != nil {

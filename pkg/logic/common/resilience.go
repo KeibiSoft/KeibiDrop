@@ -113,10 +113,10 @@ func (kd *KeibiDrop) InitConnectionResilience() error {
 		// The lane has no address to redial and no leg to accept on; a
 		// reconnect of a WebRTC session takes the bridge, and the next connect
 		// offers again.
-		kd.connectMode = "bridge"
+		kd.connectMode = ModeBridge
 	}
 	kd.ReconnectManager.PreferDirect = func() bool {
-		if kd.connectMode == "bridge" {
+		if kd.connectMode == ModeBridge {
 			return false
 		}
 		return !kd.InboundBlocked() && !kd.PeerInboundBlocked()
@@ -584,17 +584,17 @@ func (kd *KeibiDrop) onReconnected() {
 // announceLocalConflictSiblings re-announces the siblings this peer still
 // owns. A drop can strand one on this side; re-announcing is idempotent.
 func (kd *KeibiDrop) announceLocalConflictSiblings(logger *slog.Logger) {
-	if kd.FS == nil || kd.FS.Root() == nil {
-		return
-	}
+	// InitConnectionResilience starts this before setupFilesystem publishes
+	// kd.FS, so the field is read under kd.mu, as publishFS writes it.
 	kd.mu.Lock()
+	fs := kd.FS
 	client := kd.KDClient
 	ctx := kd.ctx
 	kd.mu.Unlock()
-	if client == nil || ctx == nil {
+	if fs == nil || fs.Root() == nil || client == nil || ctx == nil {
 		return
 	}
-	for _, s := range kd.FS.Root().UnsyncedConflictSiblings() {
+	for _, s := range fs.Root().UnsyncedConflictSiblings() {
 		if ctx.Err() != nil {
 			return
 		}

@@ -560,7 +560,7 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 			}
 			return errResponse(err.Error())
 		}
-		return okResponse(map[string]string{"status": "connected", "peer_ip": kd.PeerIPv6IP, "mode": kd.ConnectionMode})
+		return okResponse(map[string]string{"status": "connected", "peer_ip": kd.PeerIPv6IP, "mode": string(kd.ConnectionMode)})
 
 	case "discover":
 		return cmdDiscover(kd)
@@ -1282,7 +1282,7 @@ func cmdConnect(kd *common.KeibiDrop) Response {
 		return okResponse(map[string]string{
 			"status":  "connected",
 			"peer_ip": kd.PeerIPv6IP,
-			"mode":    kd.ConnectionMode,
+			"mode":    string(kd.ConnectionMode),
 		})
 	}
 
@@ -1293,7 +1293,7 @@ func cmdConnect(kd *common.KeibiDrop) Response {
 	return okResponse(map[string]string{
 		"status":  "connected",
 		"peer_ip": kd.PeerIPv6IP,
-		"mode":    kd.ConnectionMode,
+		"mode":    string(kd.ConnectionMode),
 	})
 }
 

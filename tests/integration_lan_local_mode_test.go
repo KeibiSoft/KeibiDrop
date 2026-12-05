@@ -132,8 +132,8 @@ func connectLocalModePair(t *testing.T, creatorLead, joinerLead time.Duration) {
 	})
 	t.Logf("connected in %s (alice %s, bob %s)", time.Since(began).Round(time.Millisecond),
 		kdAlice.ConnectionMode, kdBob.ConnectionMode)
-	require.Equal("lan", kdAlice.ConnectionMode, "the creator took the LAN dial, probe verdict or not")
-	require.Equal("lan", kdBob.ConnectionMode, "the joiner got the dial back inside its LAN window")
+	require.Equal(common.ModeLAN, kdAlice.ConnectionMode, "the creator took the LAN dial, probe verdict or not")
+	require.Equal(common.ModeLAN, kdBob.ConnectionMode, "the joiner got the dial back inside its LAN window")
 
 	WaitForCondition(t, 5*time.Second, 10*time.Millisecond, func() bool {
 		return kdAlice.IsRunning() && kdBob.IsRunning()

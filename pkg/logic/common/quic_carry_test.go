@@ -18,6 +18,7 @@ import (
 
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
+	"github.com/KeibiSoft/KeibiDrop/pkg/transport"
 	cpb "github.com/KeibiSoft/KeibiDrop/pkg/transport/proto/control"
 )
 
@@ -127,4 +128,90 @@ func TestDemoteQUICControl_LeavesANewerClient(t *testing.T) {
 	kd.demoteQUICControl(deadTransport(t), errors.New("the replaced lane failed"))
 	require.Same(t, cur, kd.quicControlClient)
 	require.NotEqual(t, connectivity.Shutdown, cur.GetState())
+}
+
+// reconnectLane runs the reconnect a carried lane goes through, new keys on both
+// ends, and brings the new lane up. It returns the kept lane's client and
+// connection handle as they were before.
+func reconnectLane(t *testing.T, kdD, kdL *KeibiDrop, alice, bob *session.Session, peer string) (*grpc.ClientConn, *transport.MigratableConn) {
+	t.Helper()
+	kdD.mu.Lock()
+	old, oldMig := kdD.quicControlClient, kdD.quicControlMig
+	kdD.mu.Unlock()
+	kdD.retireQUICFoldMembers()
+	kdL.retireQUICFoldMembers()
+	k := testkit.RandBytes(t, 32)
+	alice.SEKOutboundQUIC, bob.SEKInboundQUIC = k, k
+	require.True(t, kdL.carryQUICLane(), "a direct lane with the full server is kept")
+	ok, err := kdD.dialQUICControlWithRetry(kdD.ctx, kdD.quicGen.Load(), peer)
+	require.NoError(t, err)
+	require.True(t, ok, "the new lane verifies on the new keys")
+	return old, oldMig
+}
+
+// After a reconnect the new lane opens on the kept lane's connection, whose
+// congestion window has grown. A new connection starts in slow start: at a 200
+// ms round trip its first 2 MiB fetch took 1.4 s, a warm one 0.3 s (Andrei,
+// 2026-12-04). The kept lane's close later leaves the shared connection up.
+func TestQUICLane_NewLaneAfterAReconnectRidesTheKeptConnection(t *testing.T) {
+	grace := quicRetireGrace.Load()
+	quicRetireGrace.Store(200 * time.Millisecond)
+	t.Cleanup(func() { quicRetireGrace.Store(grace) })
+	kdD, kdL, alice, bob, peer, _ := carriedLane(t)
+	require.True(t, alice.PeerHas(session.CapLaneShare1), "this build advertises lane sharing")
+
+	old, oldMig := reconnectLane(t, kdD, kdL, alice, bob, peer)
+	kdD.mu.Lock()
+	cur, curMig := kdD.quicControlClient, kdD.quicControlMig
+	kdD.mu.Unlock()
+	require.NotSame(t, old, cur)
+	require.NotSame(t, oldMig, curMig, "the new lane has a handle of its own")
+	require.Equal(t, oldMig.LocalAddr().String(), curMig.LocalAddr().String(),
+		"the new lane rides the kept lane's connection, not a new socket")
+
+	require.NoError(t, testkit.Poll(5*time.Second, 20*time.Millisecond, func() bool {
+		return old.GetState() == connectivity.Shutdown
+	}, "the kept client to close after its grace"))
+	require.NoError(t, pingLane(cur), "the kept lane's close leaves the shared connection up")
+}
+
+// A friend that does not take a second lane on one connection gets a new
+// connection, as before lane sharing.
+func TestQUICLane_FriendWithoutLaneShareGetsAConnectionOfItsOwn(t *testing.T) {
+	session.WithdrawCap(session.CapLaneShare1)
+	t.Cleanup(func() { session.AdvertiseCap(session.CapLaneShare1) })
+	kdD, kdL, alice, bob, peer, _ := carriedLane(t)
+	require.False(t, alice.PeerHas(session.CapLaneShare1))
+
+	_, oldMig := reconnectLane(t, kdD, kdL, alice, bob, peer)
+	kdD.mu.Lock()
+	cur, curMig := kdD.quicControlClient, kdD.quicControlMig
+	kdD.mu.Unlock()
+	require.NotEqual(t, oldMig.LocalAddr().String(), curMig.LocalAddr().String(),
+		"without the friend's cap the new lane dials a connection of its own")
+	require.NoError(t, pingLane(cur))
+}
+
+// When the kept connection is gone, the new lane dials a connection of its own
+// in the same burst.
+func TestQUICLane_KeptConnectionGoneDialsItsOwn(t *testing.T) {
+	kdD, kdL, alice, bob, peer, _ := carriedLane(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dead, err := transport.DialQUICMigratable(ctx, peer)
+	require.NoError(t, err)
+	require.NoError(t, dead.Close())
+	kdD.mu.Lock()
+	kept := kdD.quicControlMig
+	kdD.quicControlMig = dead // The kept lane's connection, closed.
+	kdD.mu.Unlock()
+	t.Cleanup(func() { _ = kept.Close() })
+
+	reconnectLane(t, kdD, kdL, alice, bob, peer)
+	kdD.mu.Lock()
+	cur, curMig := kdD.quicControlClient, kdD.quicControlMig
+	kdD.mu.Unlock()
+	require.NotSame(t, dead, curMig)
+	require.NotEqual(t, dead.LocalAddr().String(), curMig.LocalAddr().String())
+	require.NoError(t, pingLane(cur))
 }

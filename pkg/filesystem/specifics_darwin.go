@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"syscall"
 
 	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
@@ -122,6 +123,11 @@ func syscallStatfs(path string, stat *syscall.Statfs_t) error {
 // returns ENOENT before the file exists. With negative_vncache, the kernel
 // keeps returning ENOENT after the file appears. Git status then shows
 // "deleted" files and ls misses files.
+// macDaemonTimeoutSeconds bounds one call in the kernel. Reads end in data or
+// EIO well inside it; the op watchdog (stuck_mount.go) reports a call long
+// before it.
+const macDaemonTimeoutSeconds = 60
+
 func getMountOptions(autoCache bool) []string {
 	// The FSKit backend takes only its own options; it ignores the macFUSE
 	// ones below.
@@ -135,6 +141,11 @@ func getMountOptions(autoCache bool) []string {
 		// noappledouble removed: Finder needs .DS_Store writes to succeed
 		// for drag-and-drop. Peer sync filters .DS_Store out instead.
 		"-o", "iosize=524288", // 512KB: matches ChunkSize, best throughput in benchmarks.
+		// No call may freeze a program on this volume: past this many seconds
+		// macFUSE fails the call (ENOTCONN) and every later one, whatever this
+		// process does. A forced unmount from here does not free a stuck caller
+		// (measured on macFUSE 5.3.3, 2026-12-05); this does (stuck_mount_test.go).
+		"-o", "daemon_timeout="+strconv.Itoa(macDaemonTimeoutSeconds),
 	)
 	// auto_cache (opt-in via live_collab) flushes the page cache on open when
 	// mtime/size changed, so a peer's same-size in-place edit shows live.

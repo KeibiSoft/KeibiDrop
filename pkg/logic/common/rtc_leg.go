@@ -31,8 +31,6 @@ func init() {
 }
 
 const (
-	// viaRTC names the leg in a round's arrivals, beside "direct" and "bridge".
-	viaRTC = "rtc"
 	// rtcJoinTimeout bounds the joiner's whole attempt: offer, answer, ICE and
 	// the channels opening. Past it the joiner takes the bridge, as the browser
 	// does (rtc.OfferMaxAge is longer on purpose).
@@ -417,10 +415,10 @@ func (kd *KeibiDrop) tryRTCJoin(logger *slog.Logger) (bool, error) {
 func (kd *KeibiDrop) rtcConnected(logger *slog.Logger, legs *rtc.Legs, offerer bool) {
 	kd.rtcNoteLane(offerer)
 	kd.rtcLane.Store(true)
-	kd.ConnectionMode = "direct"
+	kd.ConnectionMode = ModeDirect
 	logger.Info("WebRTC data channels up; the session is direct", "remote", legs.Remote)
 	if kd.OnEvent != nil {
-		kd.OnEvent("connection_mode:direct")
+		kd.OnEvent(modeEvent(ModeDirect))
 	}
 }
 
@@ -505,7 +503,7 @@ func (kd *KeibiDrop) rtcAfterReconnect() {
 	h.mu.Lock()
 	lane, offerer, swapping := h.lane, h.offerer, h.swapping
 	h.mu.Unlock()
-	if !lane || swapping || kd.rtcLane.Load() || rm.LastTransport() != "bridge" {
+	if !lane || swapping || kd.rtcLane.Load() || rm.LastTransport() != session.TransportBridge {
 		return
 	}
 	if !kd.rtcEnabled() || !kd.rtcPeerIsBrowser() {

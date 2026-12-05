@@ -165,7 +165,7 @@ func TestRendezvousRound_BridgeWinnerKeepsItsLeg(t *testing.T) {
 	done, err := kd.createRendezvousRound(kd.logger, 0)
 	require.NoError(t, err)
 	require.True(t, done, "the joiner spoke on the bridge leg")
-	require.Equal(t, "bridge", kd.ConnectionMode)
+	require.Equal(t, ModeBridge, kd.ConnectionMode)
 	select {
 	case err := <-joinerDone:
 		require.NoError(t, err)

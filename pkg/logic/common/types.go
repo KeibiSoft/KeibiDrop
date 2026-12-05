@@ -92,9 +92,9 @@ type KeibiDrop struct {
 
 	IsFUSE         bool
 	IsLocalMode    bool
-	BridgeAddr     string // TCP bridge relay address for firewall traversal
-	StrictMode     bool   // Disables the data relay fallback: direct connections only.
-	ConnectionMode string // "lan", "direct", or "bridge". Set after a successful connection.
+	BridgeAddr     string   // TCP bridge relay address for firewall traversal
+	StrictMode     bool     // Disables the data relay fallback: direct connections only.
+	ConnectionMode ConnMode // Set after a successful connection (conn_mode.go).
 	OpInProgress   atomic.Int32
 
 	bridgeBase     string      // Bridge address as configured at room entry, the dial failover target.
@@ -353,7 +353,7 @@ type KeibiDrop struct {
 	peerMixedLegs atomic.Bool
 	// connectMode is the mode the session was made with. The reconnect order follows
 	// it, so a session that fell back to the bridge retries its shape next outage.
-	connectMode      string
+	connectMode      ConnMode
 	inboundBlockedOn atomic.Value // string
 	probedOn         atomic.Value // string: the local address the relay probe last ran on
 	probedAt         atomic.Int64 // Unix nano of that probe, so the verdict expires.

@@ -65,7 +65,7 @@ func (kd *KeibiDrop) SessionState() SessionState {
 	sess := kd.session
 	kd.mu.Unlock()
 
-	st := SessionState{Mode: kd.ConnectionMode, DiskLow: kd.diskLow.Load()}
+	st := SessionState{Mode: string(kd.ConnectionMode), DiskLow: kd.diskLow.Load()}
 	st.SentBps, st.RecvBps = kd.throughput()
 	if skew, ok := kd.ClockSkew(); ok {
 		ms := skew.Milliseconds()
@@ -78,7 +78,7 @@ func (kd *KeibiDrop) SessionState() SessionState {
 	running := kd.IsRunning()
 	if running {
 		st.Paid = kd.BridgeInfo().Paid
-		st.Throttled = st.Mode == "bridge" && !st.Paid && kd.relayThrottled.Load()
+		st.Throttled = st.Mode == string(ModeBridge) && !st.Paid && kd.relayThrottled.Load()
 		// IsMounted lags an eject by the time the host takes to return (10 s
 		// measured), so ask the OS as well.
 		st.MountReady = kd.IsFUSE && kd.FS != nil && kd.FS.IsMounted() && MountIsLive(kd.ToMount)
@@ -117,7 +117,7 @@ func (kd *KeibiDrop) SessionState() SessionState {
 			st.Text = "Connected, but the folder is not mounted. Remounting"
 		default:
 			st.State = StateConnected
-			st.Text = connectedText(st.Mode, st.Paid, health == session.HealthDegraded.String(), st.Throttled)
+			st.Text = connectedText(ConnMode(st.Mode), st.Paid, health == session.HealthDegraded.String(), st.Throttled)
 		}
 	case kd.connectStatusText() != "":
 		st.State = StateWaitingForPeer
@@ -142,14 +142,14 @@ func awayLabel(peer string) string {
 
 // connectedText names the lane. A shared free lane says so before a slow
 // link does: the person can act on the first, only wait out the second.
-func connectedText(mode string, paid, degraded, throttled bool) string {
+func connectedText(mode ConnMode, paid, degraded, throttled bool) string {
 	var text string
 	switch mode {
-	case "lan":
+	case ModeLAN:
 		text = "Connected on the local network"
-	case "direct":
+	case ModeDirect:
 		text = "Connected directly"
-	case "bridge":
+	case ModeBridge:
 		if paid {
 			text = "Connected via relay, paid lane"
 		} else {

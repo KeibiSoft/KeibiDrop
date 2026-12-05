@@ -240,6 +240,7 @@ func (fs *FS) Mount(mountPoint string, isSecond bool, downloadPath string) error
 	}
 
 	host := winfuse.NewFileSystemHost(root)
+	host.SetOpWatchdog(fs.newOpWatchdog()) // no call keeps a program frozen (stuck_mount.go)
 	host.SetCapReaddirPlus(true)
 	host.SetUseIno(true)
 	hostDone := make(chan struct{})

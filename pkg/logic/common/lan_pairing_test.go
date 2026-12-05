@@ -57,7 +57,7 @@ func requireUpLAN(t *testing.T, alice, bob *KeibiDrop, aliceDone, bobDone func()
 	require.NoError(t, testkit.WithinCtx(ctx, "bob JoinRoom", bobDone))
 	require.NoError(t, testkit.WithinCtx(ctx, "alice CreateRoom", aliceDone))
 	for _, kd := range []*KeibiDrop{alice, bob} {
-		require.Equal(t, "lan", kd.ConnectionMode)
+		require.Equal(t, ModeLAN, kd.ConnectionMode)
 		testkit.Eventually(t, 5*time.Second, 10*time.Millisecond, func() bool { return kd.IsRunning() && kd.KDClient != nil },
 			"the session and its client are up")
 		hctx, hcancel := context.WithTimeout(context.Background(), 5*time.Second)

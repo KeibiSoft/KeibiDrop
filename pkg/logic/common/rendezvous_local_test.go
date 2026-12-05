@@ -143,7 +143,7 @@ func requireJoined(t *testing.T, joinerDone <-chan error) {
 // carrying traffic: the joiner's dial into the creator and the creator's dial back.
 func requireLANSession(t *testing.T, kd *KeibiDrop, joiner *localModePeer) {
 	t.Helper()
-	require.Equal(t, "lan", kd.ConnectionMode)
+	require.Equal(t, ModeLAN, kd.ConnectionMode)
 	requireLegAlive(t, joiner.s.OutboundConn(), kd.session.InboundConn(), "the joiner's LAN dial")
 	requireLegAlive(t, kd.session.OutboundConn(), joiner.s.InboundConn(), "the creator's dial back")
 }
@@ -273,7 +273,7 @@ func TestRendezvousRound_LocalModeBridgeFallbackPairsOneRoom(t *testing.T) {
 	done, err := kd.createRendezvousRound(kd.logger, 0)
 	require.NoError(t, err)
 	require.True(t, done, "the joiner spoke on the bridge leg")
-	require.Equal(t, "bridge", kd.ConnectionMode)
+	require.Equal(t, ModeBridge, kd.ConnectionMode)
 	requireJoined(t, joinerDone)
 	requireLegAlive(t, joiner.s.OutboundConn(), creator.s.InboundConn(), "pair1")
 	requireLegAlive(t, creator.s.OutboundConn(), joiner.s.InboundConn(), "pair2")

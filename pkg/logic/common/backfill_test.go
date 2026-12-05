@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2025 KeibiSoft S.R.L.
 
+//go:build !android
+
 // ABOUTME: Announces that arrive before the mount wait in the tracker; the fold-in
 // ABOUTME: must put them in the tree, new folders included, once the root exists.
 

@@ -2,7 +2,7 @@
 // Copyright (c) 2025 KeibiSoft S.R.L.
 
 // ABOUTME: quicListener adapts a quic.Listener to net.Listener, accepting each
-// ABOUTME: connection's first stream as one net.Conn without head-of-line blocking.
+// ABOUTME: stream of a connection as one net.Conn without head-of-line blocking.
 
 package transport
 
@@ -14,7 +14,7 @@ import (
 )
 
 // quicListener adapts a *quic.Listener to net.Listener so grpc.Server.Serve can consume
-// it. Each accepted QUIC connection contributes its first stream as one net.Conn.
+// it. Each stream of an accepted QUIC connection is one net.Conn, a lane.
 //
 // Streams are accepted in a per-connection goroutine so a client that connects but
 // stalls before opening its stream cannot head-of-line block Accept for other clients.
@@ -50,18 +50,33 @@ func (l *quicListener) acceptLoop() {
 			}
 			return
 		}
-		go func(conn *quic.Conn) {
-			stream, err := conn.AcceptStream(context.Background())
-			if err != nil {
-				_ = conn.CloseWithError(0, "")
-				return
-			}
-			select {
-			case l.conns <- newQUICConn(conn, stream):
-			case <-l.closed:
-				_ = conn.CloseWithError(0, "")
-			}
-		}(conn)
+		go l.acceptLanes(conn)
+	}
+}
+
+// acceptLanes hands every stream the peer opens on conn to Accept, each as a
+// lane of its own: a friend opens its next lane on a connection that is
+// already warm. The connection closes with its last lane, or when the peer
+// opens no stream before the idle timeout.
+func (l *quicListener) acceptLanes(conn *quic.Conn) {
+	shared := &sharedQUIC{conn: conn}
+	for {
+		stream, err := conn.AcceptStream(context.Background())
+		if err != nil {
+			_ = conn.CloseWithError(0, "")
+			return
+		}
+		if !shared.acquire() { // The last lane closed the connection meanwhile.
+			stream.CancelRead(0)
+			stream.CancelWrite(0)
+			return
+		}
+		select {
+		case l.conns <- &quicConn{Stream: stream, shared: shared}:
+		case <-l.closed:
+			_ = conn.CloseWithError(0, "")
+			return
+		}
 	}
 }
 

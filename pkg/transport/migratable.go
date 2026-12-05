@@ -3,11 +3,13 @@
 
 // ABOUTME: MigratableConn is a QUIC net.Conn that migrates to a fresh local UDP
 // ABOUTME: socket (Wi-Fi to LTE) while the stream and layers above it keep working.
+// ABOUTME: OpenLane adds a lane on the same, already warm connection.
 
 package transport
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -22,15 +24,50 @@ import (
 // everything layered on it (SecureConn, gRPC) survive untouched. The plain
 // Transport.Dial uses quic.DialAddr, whose connection cannot AddPath.
 type MigratableConn struct {
-	net.Conn // the one-stream adapter (quicConn, or Network.framework's stream)
+	net.Conn // this lane's stream adapter (quicConn, or Network.framework's stream)
 
 	qconn      *quic.Conn // nil on Network.framework
 	serverAddr *net.UDPAddr
 	nwRTT      time.Duration // Network.framework: the handshake's round trip (or the dial time)
-
-	mu         sync.Mutex
-	transports []*quic.Transport // kept alive: quic-go ties the conn's lifetime to them
+	paths      *quicPaths    // quic-go: shared by every lane on qconn
 }
+
+// quicPaths holds the UDP transports a connection used. quic-go ties the
+// connection's lifetime to them, so they close with its last lane.
+type quicPaths struct {
+	mu         sync.Mutex
+	transports []*quic.Transport
+	closed     bool
+}
+
+// add keeps tr for the connection's lifetime. It closes tr at once when the
+// connection already closed.
+func (p *quicPaths) add(tr *quic.Transport) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = tr.Close()
+		return
+	}
+	p.transports = append(p.transports, tr)
+	p.mu.Unlock()
+}
+
+// closeAll closes every transport. It runs once the connection closed.
+func (p *quicPaths) closeAll() {
+	p.mu.Lock()
+	trs := p.transports
+	p.transports = nil
+	p.closed = true
+	p.mu.Unlock()
+	for _, tr := range trs {
+		_ = tr.Close()
+	}
+}
+
+// errOneLane: Network.framework gives the lane one stream, so a new lane needs
+// its own connection.
+var errOneLane = errors.New("quic: this engine carries one lane per connection")
 
 // DialQUICMigratable dials addr over QUIC as a migratable net.Conn: through
 // Network.framework on a Mac, else quic-go. When Network.framework does not
@@ -87,12 +124,50 @@ func dialQUICGo(ctx context.Context, addr string) (*MigratableConn, error) {
 		_ = tr.Close()
 		return nil, err
 	}
+	paths := &quicPaths{transports: []*quic.Transport{tr}}
+	shared := &sharedQUIC{conn: qc, lanes: 1, onLast: paths.closeAll}
 	return &MigratableConn{
-		Conn:       newQUICConn(qc, st),
+		Conn:       &quicConn{Stream: st, shared: shared},
 		qconn:      qc,
 		serverAddr: serverAddr,
-		transports: []*quic.Transport{tr},
+		paths:      paths,
 	}, nil
+}
+
+// OpenLane opens one more lane on this connection: a new stream. It shares the
+// connection's congestion window and round-trip estimate, so its first fetch
+// does not start from slow start, as a fresh connection's does. The connection
+// stays up until its last lane closes; Migrate moves every lane on it.
+// quic-go only: on Network.framework it returns errOneLane.
+func (m *MigratableConn) OpenLane(ctx context.Context) (*MigratableConn, error) {
+	qc, ok := m.Conn.(*quicConn)
+	if m.qconn == nil || !ok {
+		return nil, errOneLane
+	}
+	if !qc.shared.acquire() { // Before the open: the last lane cannot close it meanwhile.
+		return nil, net.ErrClosed
+	}
+	st, err := m.qconn.OpenStreamSync(ctx)
+	if err != nil {
+		_ = qc.shared.release()
+		return nil, err
+	}
+	return &MigratableConn{
+		Conn:       &quicConn{Stream: st, shared: qc.shared},
+		qconn:      m.qconn,
+		serverAddr: m.serverAddr,
+		paths:      m.paths,
+	}, nil
+}
+
+// Reaches reports whether this lane's connection was dialed to addr, an IP
+// literal with a port. False on Network.framework, which keeps no address.
+func (m *MigratableConn) Reaches(addr string) bool {
+	if m == nil || m.serverAddr == nil {
+		return false
+	}
+	a, err := net.ResolveUDPAddr("udp", addr)
+	return err == nil && a.IP.Equal(m.serverAddr.IP) && a.Port == m.serverAddr.Port
 }
 
 // Engine names the QUIC engine of this conn, for logs.
@@ -142,25 +217,16 @@ func (m *MigratableConn) Migrate(ctx context.Context) (oldAddr, newAddr net.Addr
 	if err != nil {
 		return oldAddr, nil, err
 	}
-	m.mu.Lock()
-	m.transports = append(m.transports, tr)
-	m.mu.Unlock()
+	m.paths.add(tr)
 	// Report the new socket's own address: qconn.LocalAddr() reflects the new path
 	// only after traffic flows on it.
 	return oldAddr, tr.Conn.LocalAddr(), nil
 }
 
-// Close tears down the stream, the connection, and every transport it ever used.
+// Close ends this lane. The last lane on the connection also tears down the
+// connection and every transport it ever used.
 func (m *MigratableConn) Close() error {
-	err := m.Conn.Close()
-	m.mu.Lock()
-	trs := m.transports
-	m.transports = nil
-	m.mu.Unlock()
-	for _, tr := range trs {
-		_ = tr.Close()
-	}
-	return err
+	return m.Conn.Close()
 }
 
 // migratePath is the one migration mechanism (shared by Manager.Migrate and

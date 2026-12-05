@@ -277,12 +277,12 @@ func (r *ReconnectManager) reconnectAsInitiator() error {
 	logger := r.logger.With("role", "initiator")
 
 	if r.useBridgeFirst() {
-		return r.finishTransport(transportBridge, r.reconnectBridge(logger, true))
+		return r.finishTransport(TransportBridge, r.reconnectBridge(logger, true))
 	}
 	if r.mixedFirst() {
-		return r.finishTransport(transportMixed, r.noteDirectFailure(logger, r.reconnectMixed(logger, true)))
+		return r.finishTransport(TransportMixed, r.noteDirectFailure(logger, r.reconnectMixed(logger, true)))
 	}
-	return r.finishTransport(transportDirect, r.noteDirectFailure(logger, r.reconnectDirectInitiator(logger)))
+	return r.finishTransport(TransportDirect, r.noteDirectFailure(logger, r.reconnectDirectInitiator(logger)))
 }
 
 // noteDirectFailure flips the outage to bridge-first after a failed direct or mixed
@@ -297,7 +297,7 @@ func (r *ReconnectManager) noteDirectFailure(logger *slog.Logger, err error) err
 }
 
 // finishTransport records which transport a successful attempt used.
-func (r *ReconnectManager) finishTransport(transport string, err error) error {
+func (r *ReconnectManager) finishTransport(transport Transport, err error) error {
 	if err == nil {
 		r.lastTransport.Store(transport)
 	}
@@ -305,8 +305,8 @@ func (r *ReconnectManager) finishTransport(transport string, err error) error {
 }
 
 // LastTransport is the transport of the last successful reconnect, or "" before one.
-func (r *ReconnectManager) LastTransport() string {
-	v, _ := r.lastTransport.Load().(string)
+func (r *ReconnectManager) LastTransport() Transport {
+	v, _ := r.lastTransport.Load().(Transport)
 	return v
 }
 
@@ -449,12 +449,12 @@ func (r *ReconnectManager) reconnectAsResponder() error {
 	logger := r.logger.With("role", "responder")
 
 	if r.useBridgeFirst() {
-		return r.finishTransport(transportBridge, r.reconnectBridge(logger, false))
+		return r.finishTransport(TransportBridge, r.reconnectBridge(logger, false))
 	}
 	if r.mixedFirst() {
-		return r.finishTransport(transportMixed, r.noteDirectFailure(logger, r.reconnectMixed(logger, false)))
+		return r.finishTransport(TransportMixed, r.noteDirectFailure(logger, r.reconnectMixed(logger, false)))
 	}
-	return r.finishTransport(transportDirect, r.noteDirectFailure(logger, r.reconnectDirectResponder(logger)))
+	return r.finishTransport(TransportDirect, r.noteDirectFailure(logger, r.reconnectDirectResponder(logger)))
 }
 
 // dialPeerDirect runs the outbound handshake against the cached peer address, and

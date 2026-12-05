@@ -474,6 +474,15 @@ func (kd *KeibiDrop) cancelRemoveOnLocalContent(action types.FileAction, path st
 	}
 }
 
+// publishFS sets kd.FS under kd.mu. setupFilesystem calls it once; the
+// conflict-sibling re-announce, which InitConnectionResilience starts before
+// it, reads the field under the same lock.
+func (kd *KeibiDrop) publishFS(fs *filesystem.FS) {
+	kd.mu.Lock()
+	kd.FS = fs
+	kd.mu.Unlock()
+}
+
 func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) error {
 	if kd.session == nil || kd.session.GRPCClient == nil {
 		logger.Warn("Session or gRPC client not initialized")
@@ -484,7 +493,7 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 	if fs == nil {
 		fs = filesystem.NewFS(logger)
 		kd.wireFS(fs)
-		kd.FS = fs
+		kd.publishFS(fs)
 	}
 
 	// Set collab sync options.

@@ -6,14 +6,10 @@
 
 package common
 
-import "errors"
+import (
+	"errors"
 
-// Connection modes of the mixed shape. direct-out is the joiner's view: its outbound
-// leg (its reads) is direct and its inbound comes from the bridge. direct-in is the
-// creator's: it accepted the direct leg and dialed the bridge for its outbound.
-const (
-	ModeDirectOut = "direct-out"
-	ModeDirectIn  = "direct-in"
+	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 )
 
 var errPeerInboundBlocked = errors.New("joiner advertises a blocked inbound")
@@ -33,7 +29,7 @@ func (kd *KeibiDrop) PeerMixedLegs() bool { return kd.peerMixedLegs.Load() }
 // accounting and the slow-lane notice follow the mode), a mixed one that came back
 // mixed keeps its shape. The order of the next outage's attempts follows the shape
 // the session was made with (connectMode), not this, so a fallback is retried.
-func (kd *KeibiDrop) setModeAfterReconnect(transport string) {
+func (kd *KeibiDrop) setModeAfterReconnect(transport session.Transport) {
 	if transport != "" {
 		// A reconnect comes up on TCP legs or the bridge, never on the WebRTC
 		// lane (rtc_leg.go): the lane flag is off until the next connect.
@@ -42,15 +38,15 @@ func (kd *KeibiDrop) setModeAfterReconnect(transport string) {
 		// policy follows them (empty when the peer stopped advertising).
 		kd.setCodecPolicy()
 	}
-	var mode string
+	var mode ConnMode
 	switch transport {
-	case "bridge":
-		mode = "bridge"
-	case "direct":
+	case session.TransportBridge:
+		mode = ModeBridge
+	case session.TransportDirect:
 		if kd.IsLocalMode {
-			mode = "lan"
+			mode = ModeLAN
 		} else {
-			mode = "direct"
+			mode = ModeDirect
 		}
 	default:
 		return // "" before any reconnect; "mixed" keeps direct-out or direct-in.
@@ -60,5 +56,5 @@ func (kd *KeibiDrop) setModeAfterReconnect(transport string) {
 	}
 	kd.logger.Info("Connection mode changed by the reconnect", "from", kd.ConnectionMode, "to", mode)
 	kd.ConnectionMode = mode
-	kd.emitEvent("connection_mode:" + mode)
+	kd.emitEvent(modeEvent(mode))
 }
