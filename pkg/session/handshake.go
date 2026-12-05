@@ -233,6 +233,11 @@ type PeerHandshakeMessage struct {
 	// binds the whole message into the keys, so in it no field above is advisory
 	// to an attacker: a changed one fails the session closed.
 	HS int `json:"hs,omitempty"`
+	// Ctr is the dialer's handshake counter for a friend saved as a contact,
+	// version 2 only and bound by the transcript: the acceptor takes only a value
+	// above the last one it confirmed, so a recording replays never, also after a
+	// restart. 0 for a friend that is not saved.
+	Ctr uint64 `json:"ctr,omitempty"`
 }
 
 // MaxPeerBootLen is the length of a per-start id: 16 random bytes in hex.
@@ -522,6 +527,19 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 		logger.Warn("Refused a handshake without the salt cap from a friend that salts")
 		return ErrSaltDowngrade
 	}
+	// A friend saved as a contact counts its handshakes: a value not above the last one
+	// confirmed is a recording, also after this process restarted and forgot the keys it
+	// saw. Version 1 carries none, so a friend that counts cannot be talked down to it.
+	ctr := uint64(0)
+	if v2 {
+		ctr = msg.Ctr
+	}
+	if session.HSCounterIn != nil {
+		if err := session.HSCounterIn(ctr, false); err != nil {
+			logger.Warn("Refused a handshake with a stale counter", "ctr", ctr, "v2", v2)
+			return fmt.Errorf("%w: %v", ErrHandshakeReplay, err)
+		}
+	}
 	// A real dialer draws new seeds every time, so a key seen before is a replay.
 	if err := admitInboundKey(inboundKey); err != nil {
 		logger.Warn("Refused a replayed handshake")
@@ -599,6 +617,12 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 		if err := secure.readKeyConfirmation(); err != nil {
 			logger.Warn("The dialer's first frame did not open; its handshake changes nothing", "error", err)
 			return fmt.Errorf("%w: %v", ErrKeyNotConfirmed, err)
+		}
+		// Only a confirmed handshake raises the counter mark: a forged one never can.
+		if session.HSCounterIn != nil && ctr > 0 {
+			if err := session.HSCounterIn(ctr, true); err != nil {
+				return fmt.Errorf("%w: %v", ErrHandshakeReplay, err)
+			}
 		}
 		apply()
 	}
@@ -1014,6 +1038,14 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 	}
 	if v2 {
 		msg.HS = HandshakeV2
+		if session.HSCounterOut != nil {
+			ctr, err := session.HSCounterOut() // on disk before the message leaves
+			if err != nil {
+				_ = conn.Close()
+				return fmt.Errorf("handshake counter: %w", err)
+			}
+			msg.Ctr = ctr
+		}
 	}
 
 	// Write handshake: 4-byte big-endian length prefix, then JSON payload.
@@ -1042,16 +1074,19 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 		}
 		session.SEKOutboundQUIC = quicOutboundKey
 	}
-	var lenBuf [4]byte
-	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(msgBytes))) //nolint:gosec // G115: safe, msg is small
-	if _, err := conn.Write(lenBuf[:]); err != nil {
-		_ = conn.Close()
-		return fmt.Errorf("write handshake length: %w", err)
-	}
-	if _, err := conn.Write(msgBytes); err != nil {
-		_ = conn.Close()
-		logger.Error("Failed to send handshake", "error", err)
-		return fmt.Errorf("failed to send handshake: %w", err)
+	// The length prefix and the message go out as one buffer. In version 2 without the
+	// mixed-leg ack they ride with the key confirmation instead: the whole flight is one
+	// write, one syscall, one segment when it fits.
+	flight := make([]byte, 4, 4+len(msgBytes))
+	binary.BigEndian.PutUint32(flight, uint32(len(msgBytes))) //nolint:gosec // G115: safe, msg is small
+	flight = append(flight, msgBytes...)
+	withConfirmation := v2 && !msg.MixedLegs
+	if !withConfirmation {
+		if _, err := conn.Write(flight); err != nil {
+			_ = conn.Close()
+			logger.Error("Failed to send handshake", "error", err)
+			return fmt.Errorf("failed to send handshake: %w", err)
+		}
 	}
 
 	// The handshake is one message: nothing comes back, so a successful write only
@@ -1078,7 +1113,11 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 
 	// Upgrade to SecureConn. Dialer role -> outbound nonce prefix. It writes with the key its
 	// fresh seeds made, and reads the acceptor behind a salt header if the acceptor salts.
-	secure := newDialerConn(conn, session.SEKOutbound, suite)
+	var first []byte // The handshake still to send, in front of the confirmation.
+	if withConfirmation {
+		first = flight
+	}
+	secure := newDialerConnFlight(conn, session.SEKOutbound, suite, first)
 	if v2 {
 		// The key confirmation: one empty frame, the first of this conn, in the same
 		// flight as the handshake. The acceptor applies nothing of the handshake

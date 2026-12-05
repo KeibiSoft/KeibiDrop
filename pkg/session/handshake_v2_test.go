@@ -241,3 +241,23 @@ func TestHandshakeV2_AFriendWithTheUnconfirmedCapGetsVersion1(t *testing.T) {
 	_, _, err := deliverHandshake(t, alice, wire)
 	require.NoError(t, err)
 }
+
+// Version 2 with the mixed-leg ack: the message cannot ride with the key
+// confirmation, because the acceptor acks the message first. The order is message,
+// the acceptor's ack, the dialer's ack, then the confirmation; both ends finish with
+// the same keys and the acceptor applies the fields after the confirmation.
+func TestHandshakeV2_MixedLegsAckThenConfirmation(t *testing.T) {
+	alice, bob := v2Pair(t)
+	bob.OwnMixedLegs = true
+	bob.OwnInboundBlocked = true
+	bobEnd, aliceEnd := net.Pipe()
+	defer bobEnd.Close()
+	defer aliceEnd.Close()
+	errCh := make(chan error, 1)
+	go func() { errCh <- performOutboundHandshake(bob, bobEnd, true) }()
+	require.NoError(t, PerformInboundHandshake(alice, aliceEnd))
+	require.NoError(t, <-errCh)
+	require.True(t, alice.PeerMixedLegs, "the fields applied after the confirmation")
+	require.Equal(t, bob.SEKOutbound, alice.SEKInbound)
+	require.NotNil(t, alice.InboundConn())
+}

@@ -149,6 +149,22 @@ func (kd *KeibiDrop) stampSession(s *session.Session) {
 	s.OwnName = kd.Name()
 	s.OwnKind = kd.Kind()
 	s.OwnBoot = kd.bootID
+	kd.wireHandshakeCounters(s)
+}
+
+// wireHandshakeCounters gives a session the handshake counters of the friend it
+// is for, kept with the contact in the address book: a recorded handshake then
+// never replays, also after a restart. The friend is read at each call, since a
+// pairing names it late; a friend that is not saved gets no counter and no rule.
+func (kd *KeibiDrop) wireHandshakeCounters(s *session.Session) {
+	ab := kd.AddressBook
+	if s == nil || ab == nil {
+		return
+	}
+	s.HSCounterOut = func() (uint64, error) { return ab.NextHandshakeCounter(s.PeerFingerprint()) }
+	s.HSCounterIn = func(ctr uint64, commit bool) error {
+		return ab.CheckHandshakeCounter(s.PeerFingerprint(), ctr, commit)
+	}
 }
 
 // stampCurrentSession stamps the session in use, under kd.mu.

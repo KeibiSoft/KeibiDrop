@@ -8,6 +8,7 @@ package identity
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -56,7 +57,19 @@ type Contact struct {
 	TheirName    string    `json:"their_name,omitempty"`
 	AlwaysAccept bool      `json:"always_accept,omitempty"`
 	BlockedAt    time.Time `json:"blocked_at,omitzero"`
+	// HSOut is the counter this device's next version-2 handshake to the
+	// contact carries; HSIn the highest one of the contact's handshakes this
+	// device confirmed. A replayed recording carries an old value and is
+	// refused, also after a restart. Both only grow; a new pairing starts them
+	// again.
+	HSOut uint64 `json:"hs_out,omitempty"`
+	HSIn  uint64 `json:"hs_in,omitempty"`
 }
+
+// ErrHandshakeCounter refuses a handshake from a contact whose counter is not
+// above the last one this device confirmed: a replayed recording, or a contact
+// that counts sending none.
+var ErrHandshakeCounter = errors.New("handshake counter is not above the last one confirmed from this contact")
 
 // Blocked reports whether the contact is blocked.
 func (c Contact) Blocked() bool { return !c.BlockedAt.IsZero() }
@@ -205,6 +218,49 @@ func (ab *AddressBook) Lookup(fingerprint string) *Contact {
 		if ab.contacts[i].Fingerprint == fingerprint {
 			c := ab.contacts[i]
 			return &c
+		}
+	}
+	return nil
+}
+
+// NextHandshakeCounter advances the counter of this device's next handshake to
+// the contact and saves it before the handshake is sent, so a crash never sends
+// one value twice. It returns 0, no counter, when the fingerprint is not saved.
+func (ab *AddressBook) NextHandshakeCounter(fingerprint string) (uint64, error) {
+	var next uint64
+	if err := ab.Update(fingerprint, func(c *Contact) { c.HSOut++; next = c.HSOut }); err != nil {
+		return 0, nil // not a saved contact: no counter
+	}
+	if err := ab.Save(); err != nil {
+		return 0, fmt.Errorf("save the handshake counter: %w", err)
+	}
+	return next, nil
+}
+
+// CheckHandshakeCounter accepts ctr from the contact when it is above the last
+// value this device confirmed. A contact that never counted may send none (0).
+// With commit it records ctr and saves: call it after the handshake's key was
+// confirmed, so a forged handshake can never raise it. A fingerprint that is not
+// saved has no counter rule.
+func (ab *AddressBook) CheckHandshakeCounter(fingerprint string, ctr uint64, commit bool) error {
+	refused, raised := false, false
+	if err := ab.Update(fingerprint, func(c *Contact) {
+		switch {
+		case ctr == 0 && c.HSIn == 0: // neither side counts yet
+		case ctr <= c.HSIn:
+			refused = true
+		case commit:
+			c.HSIn, raised = ctr, true
+		}
+	}); err != nil {
+		return nil // not a saved contact: no counter rule
+	}
+	if refused {
+		return ErrHandshakeCounter
+	}
+	if raised {
+		if err := ab.Save(); err != nil {
+			return fmt.Errorf("save the handshake counter: %w", err)
 		}
 	}
 	return nil

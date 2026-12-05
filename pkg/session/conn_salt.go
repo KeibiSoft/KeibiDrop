@@ -216,9 +216,18 @@ func newAcceptorSaltedConn(conn net.Conn, kek []byte, suite kbc.CipherSuite, onA
 // what the acceptor writes: behind a salt header from a build that salts, as it is from an
 // older build.
 func newDialerConn(conn net.Conn, kek []byte, suite kbc.CipherSuite) *SecureConn {
+	return newDialerConnFlight(conn, kek, suite, nil)
+}
+
+// newDialerConnFlight is newDialerConn whose first frame carries flight in front of it,
+// in the same write: the version-2 handshake leaves with its key confirmation. The
+// header is set before the conn exists, so no other goroutine can see it change.
+func newDialerConnFlight(conn net.Conn, kek []byte, suite kbc.CipherSuite, flight []byte) *SecureConn {
 	r := NewSecureReader(conn, kek, suite, NoncePrefixInbound)
 	r.expectSalt(saltOptional, kek, kbc.LabelAcceptorWrite, acceptorSaltMagic, nil)
-	return newSecureConnParts(conn, suite, NoncePrefixOutbound, r, NewSecureWriterWithPrefix(conn, kek, suite, NoncePrefixOutbound))
+	w := NewSecureWriterWithPrefix(conn, kek, suite, NoncePrefixOutbound)
+	w.header = flight
+	return newSecureConnParts(conn, suite, NoncePrefixOutbound, r, w)
 }
 
 // NewLaneConn wraps one QUIC lane conn. Every conn of a lane starts from the same lane key,

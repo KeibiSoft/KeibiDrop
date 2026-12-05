@@ -132,6 +132,15 @@ type Session struct {
 	// removes it.
 	OwnNoQUIC bool
 
+	// Handshake counters, for a friend saved as a contact (the engine sets them
+	// from identity.AddressBook; nil for a session without one). HSCounterOut
+	// returns the value this side's next version-2 handshake carries, already
+	// saved, or 0 for a friend that is not saved. HSCounterIn checks a received
+	// value, and records it when commit is set, after the key confirmation; a
+	// friend that is not saved has no rule.
+	HSCounterOut func() (uint64, error)
+	HSCounterIn  func(ctr uint64, commit bool) error
+
 	// Internal timeout deadline
 	Deadline time.Time
 
