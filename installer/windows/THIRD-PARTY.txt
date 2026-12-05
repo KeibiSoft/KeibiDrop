@@ -1,0 +1,19 @@
+Third-party software in the KeibiDrop Windows installer
+
+WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos
+https://github.com/winfsp/winfsp
+
+This installer carries the unmodified WinFsp installer (winfsp-2.2.26323.msi,
+as released by the WinFsp project) and runs it when WinFsp is missing from
+the computer or older than that version. Teleport, the mode that shows a
+friend's files as a folder, uses the WinFsp driver. Without WinFsp, KeibiDrop
+still sends and receives files.
+
+WinFsp is licensed under the GPLv3 with a special exception for Free/Libre and
+Open Source Software. KeibiDrop is free software under the GNU Affero General
+Public License, version 3 only, so it links the WinFsp DLL and redistributes
+the WinFsp installer under that exception. The full licence text is in
+winfsp\LICENSE-WinFsp.txt in the installation folder.
+
+Uninstalling KeibiDrop leaves WinFsp in place, because other programs may use
+it. Remove it from Apps & features when you no longer need it.

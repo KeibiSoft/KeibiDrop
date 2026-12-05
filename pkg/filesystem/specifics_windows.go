@@ -8,7 +8,7 @@ package filesystem
 import (
 	"path/filepath"
 
-	winfuse "github.com/winfsp/cgofuse/fuse"
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"golang.org/x/sys/windows"
 )
 
@@ -47,5 +47,6 @@ func getMountOptions(_ bool) []string {
 	// "allow_other,defer_permissions". Without it, WinFSP treats the current
 	// user as "other" (mode 0755: no write), and every Create/Write call
 	// returns ERROR_ACCESS_DENIED.
-	return []string{"-o", "uid=-1,gid=-1"}
+	// volname: the name Explorer shows for the drive, "KeibiDrop (T:)".
+	return []string{"-o", "uid=-1,gid=-1,volname=KeibiDrop"}
 }

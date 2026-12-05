@@ -9,13 +9,16 @@ package tests
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,24 +41,19 @@ const (
 	uxlatMinBumps = 10
 )
 
-// uxlatPattern builds size bytes of deterministic seed-dependent content (never zero, so a
-// sparse-hole read is distinguishable).
+// uxlatPattern builds size bytes of deterministic seed-dependent content,
+// incompressible so the forced ratchet sees the whole payload on the wire (a
+// sparse-hole read, all zeros, is still told apart).
 func uxlatPattern(seed, size int) []byte {
-	b := make([]byte, size)
-	for j := range b {
-		b[j] = byte((seed*7+j)%251 + 1)
-	}
-	return b
+	return incompressibleBytes(uint64(seed), size) //nolint:gosec // G115: seed is a small non-negative counter
 }
 
 // uxlatRevision builds a same-size file body whose first 8 bytes encode rev, so a peer can
-// tell which in-place revision it fetched (the hard same-size in-place-edit case).
+// tell which in-place revision it fetched (the hard same-size in-place-edit
+// case); the rest is incompressible, as in uxlatPattern.
 func uxlatRevision(rev, size int) []byte {
-	b := make([]byte, size)
-	binary.BigEndian.PutUint64(b, uint64(rev)) //nolint:gosec // G115: rev is a small non-negative counter
-	for j := 8; j < len(b); j++ {
-		b[j] = byte((rev*7+j)%251 + 1)
-	}
+	b := incompressibleBytes(uint64(rev)+1<<32, size) //nolint:gosec // G115: rev is a small non-negative counter
+	binary.BigEndian.PutUint64(b, uint64(rev))        //nolint:gosec // G115: rev is a small non-negative counter
 	return b
 }
 
@@ -298,6 +296,48 @@ func TestUXLatency_InteractiveFirstByte(t *testing.T) {
 	t.Run("FUSE", func(t *testing.T) { skipIfNoFUSE(t); run(t, true) })
 }
 
+// uxlatBurstOrder is the phase order of the burst runs: F forced, B baseline. The forced
+// runs sit at both ends, so a slow stretch that covers both covers both baselines too.
+const uxlatBurstOrder = "FBBF"
+
+// uxlatBurstRun is one timed burst: its phase, total transfer time and writer-epoch bumps.
+type uxlatBurstRun struct {
+	forced bool
+	total  time.Duration
+	bumps  int
+}
+
+// uxlatBurstVerdict compares the fastest forced run with the fastest baseline. A real
+// per-rotation cost slows every forced run, so it survives the minimum; one-off noise
+// does not. Every forced run must rotate at least uxlatMinBumps times.
+func uxlatBurstVerdict(runs []uxlatBurstRun) (base, forced uxlatBurstRun, err error) {
+	for _, r := range runs {
+		best := &base
+		if r.forced {
+			best = &forced
+			if r.bumps < uxlatMinBumps {
+				err = fmt.Errorf("forced rekey must actually rotate, got %d bumps", r.bumps)
+			}
+		}
+		if best.total == 0 || r.total < best.total {
+			*best = r
+		}
+	}
+	if err != nil {
+		return base, forced, err
+	}
+	if base.total == 0 || forced.total == 0 {
+		return base, forced, errors.New("burst needs a baseline run and a forced run")
+	}
+	// The total over a large N is stable, so a 1.5x bound holds. The 50 ms slack absorbs
+	// one-off setup jitter.
+	if forced.total > 3*base.total/2+50*time.Millisecond {
+		return base, forced, fmt.Errorf("forced-rekey burst total regressed: forced=%s vs baseline=%s",
+			forced.total, base.total)
+	}
+	return base, forced, nil
+}
+
 // TestUXLatency_ManySmallFiles syncs a burst of many small files with the ratchet forced versus
 // a baseline and asserts the total transfer time stays within noise while confirming rekeys
 // fired: a per-rotation stall or forced flush would inflate the forced total across a large N.
@@ -307,50 +347,84 @@ func TestUXLatency_ManySmallFiles(t *testing.T) {
 	}
 
 	run := func(t *testing.T, fuse bool, nFiles int) {
-		// Two runs per phase, compared on the MIN: the metric is one wall-clock total over
-		// hundreds of sequential loopback pulls, and a single scheduler/GC stall swings it by
-		// ~2x. A real per-rotation cost inflates every run and survives the min; one-off noise
-		// does not.
-		var baseTotal, forcedTotal time.Duration
-		var forcedBumps int
-		minPhase := func(name string, forced bool) (time.Duration, int, bool) {
-			best := time.Duration(0)
-			bumps := 0
-			for i := 1; i <= 2; i++ {
-				var total time.Duration
-				var b int
-				ok := t.Run(fmt.Sprintf("%s-%d", name, i), func(t *testing.T) {
-					_, total, b = uxlatSyncSmallFiles(t, fuse, nFiles, forced)
-				})
-				if !ok {
-					return 0, 0, false
-				}
-				if best == 0 || total < best {
-					best, bumps = total, b
-				}
+		// A scheduler or GC stall swings one wall-clock total by ~2x. Each phase runs
+		// twice in uxlatBurstOrder and the verdict compares the fastest run of each.
+		runs := make([]uxlatBurstRun, len(uxlatBurstOrder))
+		seen := map[rune]int{}
+		for i, phase := range uxlatBurstOrder {
+			r := &runs[i]
+			r.forced = phase == 'F'
+			seen[phase]++
+			name := fmt.Sprintf("baseline-%d", seen[phase])
+			if r.forced {
+				name = fmt.Sprintf("forced-%d", seen[phase])
 			}
-			return best, bumps, true
-		}
-		var okBase, okForced bool
-		baseTotal, _, okBase = minPhase("baseline", false)
-		forcedTotal, forcedBumps, okForced = minPhase("forced", true)
-		if !okBase || !okForced {
-			t.Fatal("a phase subtest failed; skipping the cross-phase comparison (its inputs are zero values)")
+			if !t.Run(name, func(t *testing.T) {
+				_, r.total, r.bumps = uxlatSyncSmallFiles(t, fuse, nFiles, r.forced)
+				t.Logf("total=%s (%d ratchets)", r.total, r.bumps)
+			}) {
+				t.Fatal("a phase subtest failed; skipping the cross-phase comparison (its inputs are zero values)")
+			}
 		}
 
+		base, forced, err := uxlatBurstVerdict(runs)
 		t.Logf("burst of %d files: baseline total=%s, forced total=%s (%d ratchets), ratio forced/base=%.2f",
-			nFiles, baseTotal, forcedTotal, forcedBumps, float64(forcedTotal)/float64(baseTotal))
-
-		require.GreaterOrEqualf(t, forcedBumps, uxlatMinBumps, "forced rekey must actually rotate, got %d bumps", forcedBumps)
-		// Aggregate over a large N is stable, so a tighter 1.5x bound holds; the +50ms slack
-		// absorbs one-off setup jitter without letting a real regression through.
-		require.LessOrEqualf(t, forcedTotal, 3*baseTotal/2+50*time.Millisecond,
-			"forced-rekey burst total regressed: forced=%s vs baseline=%s", forcedTotal, baseTotal)
+			nFiles, base.total, forced.total, forced.bumps, float64(forced.total)/float64(base.total))
+		require.NoError(t, err)
 	}
 
 	// FUSE mount ops are heavier per file, so it uses a smaller burst; non-FUSE runs the full burst.
 	t.Run("NoFUSE", func(t *testing.T) { run(t, false, 300) })
 	t.Run("FUSE", func(t *testing.T) { skipIfNoFUSE(t); run(t, true, 150) })
+}
+
+// TestUXLatency_BurstVerdict runs the burst verdict on made-up totals in uxlatBurstOrder.
+// No single slow stretch of the machine may fail it, and a real per-rotation cost must.
+func TestUXLatency_BurstVerdict(t *testing.T) {
+	const ms = time.Millisecond
+	type tc struct {
+		name string
+		runs []uxlatBurstRun
+		pass bool
+	}
+	// burst gives a baseline 400 ms and a forced run the forced total with 299 bumps.
+	// The runs from..to (1-based, 0 for none) then take slowPct percent of that.
+	burst := func(forced time.Duration, from, to int, slowPct int64) []uxlatBurstRun {
+		runs := make([]uxlatBurstRun, len(uxlatBurstOrder))
+		for i, phase := range uxlatBurstOrder {
+			r := uxlatBurstRun{total: 400 * ms}
+			if phase == 'F' {
+				r = uxlatBurstRun{forced: true, total: forced, bumps: 299}
+			}
+			if from <= i+1 && i+1 <= to {
+				r.total = r.total * time.Duration(slowPct) / 100
+			}
+			runs[i] = r
+		}
+		return runs
+	}
+	few := burst(410*ms, 0, 0, 100)
+	few[strings.LastIndexByte(uxlatBurstOrder, 'F')].bumps = uxlatMinBumps - 1
+
+	cases := []tc{
+		{"quiet machine", burst(410*ms, 0, 0, 100), true},
+		{"forced at the bound", burst(650*ms, 0, 0, 100), true},
+		{"forced 1 ms over the bound", burst(651*ms, 0, 0, 100), false},
+		{"every forced run at 1.8x its neighbour", burst(720*ms, 0, 0, 100), false},
+		{"one forced run with too few rotations", few, false},
+	}
+	for from := 1; from <= len(uxlatBurstOrder); from++ {
+		for to := from; to <= len(uxlatBurstOrder); to++ {
+			cases = append(cases, tc{fmt.Sprintf("runs %d to %d slowed 1.8x", from, to),
+				burst(410*ms, from, to, 180), true})
+		}
+	}
+	testkit.RunTable(t, cases, func(c tc) string { return c.name }, func(t *testing.T, c tc) error {
+		if _, _, err := uxlatBurstVerdict(c.runs); (err == nil) != c.pass {
+			return fmt.Errorf("want pass=%v, got err=%v", c.pass, err)
+		}
+		return nil
+	})
 }
 
 // TestUXLatency_LiveEditPropagation repeatedly edits one file in place on the sharer (each

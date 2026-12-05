@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	winfuse "github.com/winfsp/cgofuse/fuse"
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 )
 
 func TestRead_UnknownHandleFallsBackToCache(t *testing.T) {

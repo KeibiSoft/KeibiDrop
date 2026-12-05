@@ -52,8 +52,8 @@ func sockBufs(c syscall.Conn) (snd, rcv int) {
 	return snd, rcv
 }
 
-func setGSO(c syscall.Conn, segSize int) error                       { return errUnsupported }
-func setGRO(c syscall.Conn) error                                    { return errUnsupported }
+func setGSO(c syscall.Conn, segSize int) error                         { return errUnsupported }
+func setGRO(c syscall.Conn) error                                      { return errUnsupported }
 func recvGRO(c syscall.Conn, p, oob []byte) (n, stride int, err error) { return 0, 0, errUnsupported }
 
 const (

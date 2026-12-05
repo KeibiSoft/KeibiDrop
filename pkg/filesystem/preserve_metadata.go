@@ -10,7 +10,7 @@ import (
 	"os"
 	"time"
 
-	winfuse "github.com/winfsp/cgofuse/fuse"
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 )
 
 // captureOriginMeta records the origin's mode and times from an adopted

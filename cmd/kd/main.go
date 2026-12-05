@@ -10,7 +10,9 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/KeibiSoft/KeibiDrop/pkg/identity"
 	"io"
 	"log/slog"
 	"net"
@@ -25,9 +27,11 @@ import (
 	"time"
 
 	"github.com/KeibiSoft/KeibiDrop/cmd/internal/checkfuse"
+	"github.com/KeibiSoft/KeibiDrop/pkg/codec"
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 	"github.com/KeibiSoft/KeibiDrop/pkg/discovery"
 	"github.com/KeibiSoft/KeibiDrop/pkg/feedback"
+	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/KeibiSoft/KeibiDrop/pkg/logic/common"
 	"golang.org/x/term"
 )
@@ -51,14 +55,6 @@ var discMu sync.Mutex
 // shutdownWait bounds how long stop and SIGTERM wait for the engine's teardown.
 // The FUSE unmount alone may take 3 s, then a forced unmount.
 const shutdownWait = 10 * time.Second
-
-// socketPath returns the Unix socket path for daemon<->client communication.
-func socketPath() string {
-	if s := os.Getenv("KD_SOCKET"); s != "" {
-		return s
-	}
-	return filepath.Join(os.TempDir(), "kd.sock")
-}
 
 // --- JSON protocol ---
 
@@ -105,7 +101,11 @@ func promptPassphraseFromTTY() (string, error) {
 // --- Daemon ---
 
 func runDaemon() {
-	sock := socketPath()
+	sock, err := socketPath()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, `{"ok":false,"error":%q}`+"\n", err.Error())
+		os.Exit(1)
+	}
 
 	// Remove a stale socket from a dead daemon.
 	if _, err := os.Stat(sock); err == nil {
@@ -169,7 +169,23 @@ func runDaemon() {
 	}
 	kd.IsLocalMode = isLocal
 	kd.Surface = "kd" // names this daemon's purchases
+	// 0.6.0: what this daemon says it is (KD_KIND=nas on a NAS; headless
+	// otherwise), the wizard's answer and the inbox, from the config.
+	kd.DeviceKind = "headless"
+	if k := os.Getenv("KD_KIND"); k != "" {
+		kd.DeviceKind = k
+	}
+	kd.Usage = cfg.Usage
+	kd.Inbox = cfg.InboxPath
+	kd.RTCOff = !cfg.RTC
+	kd.STUN = cfg.STUN
+	codec.SetEnabled(cfg.Compression) // packs for friends that decode, advertises the codecs
 	kd.BridgeAddr = cfg.BridgeAddr
+	if isLocal {
+		// A LAN-only daemon stays off the internet: no leg on the public
+		// bridge.
+		kd.BridgeAddr = ""
+	}
 	kd.StrictMode = cfg.StrictMode
 	kd.AutoCache = cfg.LiveCollab // live_collab sets macFUSE auto_cache for same-size live edits on macOS.
 	kd.PrefetchAutoMB = cfg.PrefetchAutoMB
@@ -215,8 +231,8 @@ func runDaemon() {
 		}
 	}
 
-	if !cfg.Incognito && kd.Identity != nil && kd.AddressBook != nil && kd.AddressBook.Count() > 0 {
-		go kd.StartPresenceHeartbeat(ctx)
+	if !cfg.Incognito && !isLocal && kd.Identity != nil && kd.AddressBook != nil && kd.AddressBook.Count() > 0 {
+		go kd.StartPresenceHeartbeat(ctx) // not in local mode: the heartbeat is a relay round trip
 	}
 
 	go kd.Run()
@@ -234,6 +250,8 @@ func runDaemon() {
 		fmt.Fprintf(os.Stderr, `{"ok":false,"error":"socket listen: %s"}`+"\n", err)
 		os.Exit(1)
 	}
+	// Only this user can connect to the daemon.
+	_ = os.Chmod(sock, 0o600)
 	defer ln.Close()
 	defer os.Remove(sock)
 
@@ -249,6 +267,7 @@ func runDaemon() {
 		"fuse":                  isFuse,
 		"save_path":             cfg.SavePath,
 		"mount_path":            cfg.MountPath,
+		"share_path":            shareOf(isFuse, cfg.MountPath),
 		"log_file":              cfg.LogFile,
 		"config_path":           config.ConfigPath(),
 		"scan_shared_on_start":  cfg.ScanSharedOnStart,
@@ -257,9 +276,12 @@ func runDaemon() {
 		"share_read_only":       cfg.ShareReadOnly,
 		"mount_read_only":       cfg.MountReadOnly,
 		"preserve_metadata":     cfg.PreserveMetadata,
+		"rtc":                   cfg.RTC,
+		"stun":                  cfg.STUN,
+		"compression":           cfg.Compression,
 	}
 	if isLocal {
-		addr, _ := common.GetLinkLocalAddress(kd.InboundPort())
+		addr, _ := common.ShareableLANAddress(kd.InboundPort())
 		startData["local_mode"] = true
 		startData["local_address"] = addr
 	}
@@ -322,19 +344,22 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 			if err != nil {
 				return errResponse(err.Error())
 			}
-			// Look up the peer name from discovery results for the role tiebreak.
+			// The peer's name decides the connect role (the name tiebreak).
 			discMu.Lock()
-			if name, ok := discoveredPeerMap[req.Args[0]]; ok {
-				localPeerName = name
-			} else if len(req.Args) >= 2 {
-				localPeerName = req.Args[1]
-			}
+			localPeerName = peerNameFor(req.Args, discoveredPeerMap)
 			discMu.Unlock()
 			return okResponse(map[string]string{"registered_address": req.Args[0]})
 		}
+		switch common.ParsePeerInput(req.Args[0]).Kind {
+		case common.PeerInputLink, common.PeerInputTyped:
+			return errCoded(codeInvalidArgument, "this is an invite, not a code: kd join <link-or-code>")
+		}
+		if kd.IsOwnCode(req.Args[0]) {
+			return errCoded(codeInvalidArgument, common.ErrOwnCode.Error())
+		}
 		err := kd.AddPeerFingerprint(req.Args[0])
 		if err != nil {
-			return errResponse(err.Error())
+			return errResponseFor(err)
 		}
 		// The code, not the link that carried it.
 		return okResponse(map[string]string{"registered": common.NormalizePeerCode(req.Args[0])})
@@ -343,6 +368,17 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 		if kd.IsLocalMode {
 			return Response{OK: false, Error: "invite links are for the internet path; on a local network use discover",
 				Code: codeUnsupported}
+		}
+		if form, trust, rest := inviteFlags(req.Args); form != "" {
+			inv, err := kd.InviteCreate(form, trust)
+			if err != nil {
+				return errResponseFor(err)
+			}
+			if len(rest) > 0 && strings.TrimSpace(rest[0]) != "" && inv.Link != "" {
+				inv.Link = common.InviteLink("i="+inv.Secret, rest[0])
+				inv.QR = inv.Link
+			}
+			return okResponse(inv)
 		}
 		fp, err := kd.ExportFingerprint()
 		if err != nil {
@@ -354,6 +390,177 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 			links.Page = common.InviteLink(fp, req.Args[0])
 		}
 		return okResponse(links)
+
+	case "invite-wait":
+		ctx, cancel := context.WithTimeout(daemonCtxOrBackground(), timeoutOrDefault(req, 10*time.Minute))
+		defer cancel()
+		ans, err := kd.InviteAwait(ctx)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return errCoded(codeTimeout, "nobody answered the invite in time")
+			}
+			return errResponse(err.Error())
+		}
+		return okResponse(ans)
+
+	case "invite-cancel":
+		for _, id := range kd.OpenInvites() {
+			if len(req.Args) == 0 || req.Args[0] == id {
+				kd.InviteCancel(id)
+			}
+		}
+		return okResponse(map[string]any{"open": kd.OpenInvites()})
+
+	case "invites":
+		// The invites this daemon still waits on, links and codes included,
+		// also the ones an earlier run made (they survive a restart).
+		return okResponse(map[string]any{"invites": kd.OpenInviteList()})
+
+	case "requests":
+		return okResponse(map[string]any{"requests": kd.Requests()})
+
+	case "accept":
+		fp := ""
+		if len(req.Args) > 0 {
+			fp = req.Args[0]
+		}
+		reqs := kd.Requests()
+		if fp == "" && len(reqs) > 0 {
+			fp = reqs[0].Fingerprint
+		}
+		if fp == "" {
+			return errCoded(codeNotFound, common.ErrNoSuchRequest.Error())
+		}
+		if err := kd.AcceptBlocked(fp); err != nil {
+			return errResponseFor(err)
+		}
+		// The accept runs the connect, which blocks: answer now, let
+		// wait-connected follow.
+		go func() {
+			if err := kd.AcceptRequest(fp); err != nil {
+				kd.OnEvent("connect_status:" + err.Error())
+			}
+		}()
+		return okResponse(map[string]string{"status": "accepting", "fingerprint": fp})
+
+	case "decline":
+		fp := ""
+		if len(req.Args) > 0 {
+			fp = req.Args[0]
+		}
+		if err := kd.DeclineRequest(fp); err != nil {
+			return errCoded(codeNotFound, err.Error())
+		}
+		return okResponse(map[string]string{"status": "declined"})
+
+	case "set-name":
+		if len(req.Args) < 1 || strings.TrimSpace(strings.Join(req.Args, " ")) == "" {
+			return errResponse("usage: kd set-name <name>")
+		}
+		if err := kd.SetName(strings.Join(req.Args, " ")); err != nil {
+			return errResponse(err.Error())
+		}
+		return okResponse(map[string]string{"name": kd.Name(), "kind": kd.Kind()})
+
+	case "set-kind":
+		if len(req.Args) < 1 {
+			return errResponse("usage: kd set-kind <desktop|phone|nas|browser|headless>")
+		}
+		if err := kd.SetDeviceKind(req.Args[0]); err != nil {
+			return errResponse(err.Error())
+		}
+		return okResponse(map[string]string{"name": kd.Name(), "kind": kd.Kind()})
+
+	case "set-usage":
+		if len(req.Args) < 1 {
+			return errResponse("usage: kd set-usage <mine|friends|work>")
+		}
+		if err := kd.SetUsage(req.Args[0]); err != nil {
+			return errResponse(err.Error())
+		}
+		cfg, err := config.Load()
+		if err == nil {
+			cfg.Usage = kd.Usage
+			err = config.Save(cfg)
+		}
+		if err != nil {
+			return errResponse(err.Error())
+		}
+		return okResponse(map[string]string{"usage": kd.Usage, "new_contacts": kd.DefaultTrust()})
+
+	case "set-trust":
+		if len(req.Args) < 2 {
+			return errResponse("usage: kd set-trust <contact> <mine|friend>")
+		}
+		fp, err := kd.ResolveContact(req.Args[0])
+		if err != nil {
+			return errCoded(codeNotFound, err.Error())
+		}
+		if err := kd.SetContactTrust(fp, req.Args[1]); err != nil {
+			return errResponse(err.Error())
+		}
+		return okResponse(map[string]string{"fingerprint": fp, "trust": req.Args[1]})
+
+	case "always-accept", "block":
+		if len(req.Args) < 2 {
+			return errResponse("usage: kd " + req.Command + " <contact> <on|off>")
+		}
+		fp, err := kd.ResolveContact(req.Args[0])
+		if err != nil {
+			return errCoded(codeNotFound, err.Error())
+		}
+		on := req.Args[1] == "on" || req.Args[1] == "true" || req.Args[1] == "1"
+		if req.Command == "block" {
+			err = kd.SetContactBlocked(fp, on)
+		} else {
+			err = kd.SetContactAlwaysAccept(fp, on)
+		}
+		if err != nil {
+			return errResponse(err.Error())
+		}
+		return okResponse(map[string]any{"fingerprint": fp, req.Command: on})
+
+	case "send":
+		paths, note := noteFlag(req.Args)
+		if len(paths) < 2 {
+			return errResponse("usage: kd send <contact> <paths...> [--note <text>]")
+		}
+		if err := kd.Send(paths[0], paths[1:], note); err != nil {
+			// From the error, not its text: "Bob did not answer." is the
+			// timeout code (ErrNoAnswer), whatever the friend is called.
+			return errResponseFor(err)
+		}
+		return okResponse(map[string]any{"status": "offered", "files": len(paths) - 1})
+
+	case "offers":
+		return okResponse(map[string]any{"offer": kd.Offer(), "inbox": kd.Inbox, "received": kd.InboxEntries()})
+
+	case "tray":
+		// The lines the desktop's tray shows, from the same engine call.
+		return okResponse(kd.TrayModel())
+
+	case "accept-offer":
+		if err := kd.AcceptOffer(); err != nil {
+			return errResponse(err.Error())
+		}
+		return okResponse(map[string]string{"status": "pulling", "inbox": kd.Inbox})
+
+	case "decline-offer":
+		if err := kd.DeclineOffer(); err != nil {
+			return errResponse(err.Error())
+		}
+		return okResponse(map[string]string{"status": "declined"})
+
+	case "listen-lan":
+		ctx, cancel := context.WithTimeout(daemonCtxOrBackground(), timeoutOrDefault(req, 10*time.Minute))
+		defer cancel()
+		if err := kd.ListenLAN(ctx); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, common.ErrConnectCancelled) {
+				return errCoded(codeTimeout, "nobody tapped this device in time")
+			}
+			return errResponse(err.Error())
+		}
+		return okResponse(map[string]string{"status": "connected", "peer_ip": kd.PeerIPv6IP, "mode": string(kd.ConnectionMode)})
 
 	case "discover":
 		return cmdDiscover(kd)
@@ -396,6 +603,9 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 		return cmdCreateOrJoin(kd, "create")
 
 	case "join":
+		if len(req.Args) > 0 && strings.TrimSpace(req.Args[0]) != "" {
+			return cmdJoinInvite(kd, req)
+		}
 		if req.TimeoutS > 0 {
 			return runBoundedConnect(kd, timeoutOrDefault(req, defaultConnectTimeout), kd.JoinRoom)
 		}
@@ -435,9 +645,13 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 		if len(req.Args) < 1 {
 			return errResponse("usage: kd add <filepath>")
 		}
-		err := kd.AddFile(filepath.Clean(req.Args[0]))
-		if err != nil {
-			return errResponse(err.Error())
+		path := filepath.Clean(req.Args[0])
+		if st, err := os.Stat(path); err == nil && st.IsDir() {
+			return errCoded(codeInvalidArgument, path+" is a folder, and kd add takes one file. "+
+				"To share a folder, copy it into the Teleport mount (a daemon started without KD_NO_FUSE).")
+		}
+		if err := kd.AddFile(path); err != nil {
+			return errResponseFor(err)
 		}
 		return okResponse(map[string]string{"added": req.Args[0]})
 
@@ -453,11 +667,13 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 		if len(req.Args) >= 2 {
 			localPath = filepath.Clean(req.Args[1])
 		}
-		err := kd.PullFile(remoteName, localPath)
+		// "to" is where the file landed: another name when the folder ignores
+		// case and holds a file of the same name in another case.
+		to, err := kd.PullFileTo(remoteName, localPath)
 		if err != nil {
-			return errResponse(err.Error())
+			return errResponseFor(err)
 		}
-		return okResponse(map[string]string{"pulled": remoteName, "to": localPath})
+		return okResponse(map[string]string{"pulled": remoteName, "to": to})
 
 	case "bench-pull":
 		if len(req.Args) < 1 {
@@ -527,7 +743,7 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 		})
 
 	case "export-logs":
-		dest := "keibidrop-sanitized.log"
+		dest := sanitizedLogName
 		if len(req.Args) > 0 {
 			dest = req.Args[0]
 		}
@@ -550,13 +766,27 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 			Fingerprint string `json:"fingerprint"`
 			Online      bool   `json:"online"`
 			LastSeen    string `json:"last_seen,omitempty"`
+			// 0.6.0: the trust level and the two switches, what the contact
+			// said about itself, and its safety words.
+			Trust        string `json:"trust,omitempty"`
+			Kind         string `json:"kind,omitempty"`
+			TheirName    string `json:"their_name,omitempty"`
+			AlwaysAccept bool   `json:"always_accept,omitempty"`
+			Blocked      bool   `json:"blocked,omitempty"`
+			SafetyWords  string `json:"safety_words,omitempty"`
 		}
 		out := make([]contactInfo, len(contacts))
 		for i, c := range contacts {
 			ci := contactInfo{
-				Name:        c.Name,
-				Fingerprint: c.Fingerprint,
-				Online:      kd.CheckContactPresence(c.Fingerprint),
+				Name:         c.Name,
+				Fingerprint:  c.Fingerprint,
+				Online:       kd.CheckContactPresence(c.Fingerprint),
+				Trust:        c.Trust,
+				Kind:         c.Kind,
+				TheirName:    c.TheirName,
+				AlwaysAccept: c.AlwaysAccept,
+				Blocked:      c.Blocked(),
+				SafetyWords:  common.SafetyWordsString(c.Fingerprint),
 			}
 			if !c.LastSeen.IsZero() {
 				ci.LastSeen = c.LastSeen.Format(time.RFC3339)
@@ -692,13 +922,18 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 			return okResponse(map[string]any{"chains": kd.TokensRefreshBalances(), "credit": kd.TokensCreditStatus(), "buy_url": common.TokensBuyURL})
 		case "list":
 			return okResponse(map[string]any{"chains": kd.TokensSummaries(), "credit": kd.TokensCreditStatus(), "buy_url": common.TokensBuyURL})
+		case "codes":
+			return okResponse(map[string]any{
+				"chains":  kd.TokensCodes(),
+				"warning": "these codes are like cash: anyone holding one can spend it. Keep them out of logs and shared transcripts",
+			})
 		case "buy":
 			return okResponse(map[string]any{
 				"url":  kd.TokensBuyStart(),
 				"note": "open the url and pay; the code adds itself while this daemon runs, then a tokens_added event fires",
 			})
 		default:
-			return errResponse("usage: tokens [list|add <code>|balance|buy]")
+			return errResponse("usage: tokens [list|add <code>|balance|codes|buy]")
 		}
 
 	case "incognito":
@@ -724,12 +959,23 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 
 	case "peer-info":
 		pfp, _ := kd.GetPeerFingerprint()
+		pver, pcaps, pname, pkind := kd.PeerProtocol()
 		data := map[string]any{
 			"peer_fingerprint": pfp,
 			"peer_ip":          kd.PeerIPv6IP,
 			"connection_mode":  kd.ConnectionMode,
+			"rtc_lane":         kd.RTCLane(), // a direct session on WebRTC data channels (a browser friend)
 			"quic_lane":        kd.QUICLaneStatus(),
+			"bridges":          kd.BridgeList(), // the relay's walk list for this connect, the pick first (0.6.0)
 			"peer_persistent":  kd.IsPeerPersistent(),
+			// What the peer said about itself (protocol 0.6.0): version 1 for a
+			// 0.5.0 or 0.5.1 peer, which sends none of these; the compat
+			// matrix reads them.
+			"peer_version": pver,
+			"peer_caps":    pcaps,
+			"peer_name":    pname,
+			"peer_kind":    pkind,
+			"safety_words": common.SafetyWordsString(pfp),
 		}
 		if kd.AddressBook != nil && pfp != "" && pfp != "TOFU" {
 			data["peer_is_contact"] = kd.AddressBook.Lookup(pfp) != nil
@@ -743,7 +989,7 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 		})
 
 	case "sanitize-logs":
-		dest := "keibidrop-sanitized.log"
+		dest := sanitizedLogName
 		if len(req.Args) > 0 {
 			dest = req.Args[0]
 		}
@@ -834,7 +1080,7 @@ func cmdShow(kd *common.KeibiDrop, args []string) Response {
 
 	if showAll || what == "fingerprint" {
 		if kd.IsLocalMode {
-			addr, err := common.GetLinkLocalAddress(kd.InboundPort())
+			addr, err := common.ShareableLANAddress(kd.InboundPort())
 			if err != nil {
 				return errResponse(err.Error())
 			}
@@ -849,6 +1095,10 @@ func cmdShow(kd *common.KeibiDrop, args []string) Response {
 			data["invite_link"] = links.Page
 			data["web_link"] = links.Web
 			data["app_link"] = links.App
+			// 0.6.0: what a friend sees next to the code.
+			data["name"] = kd.Name()
+			data["kind"] = kd.Kind()
+			data["safety_words"] = common.SafetyWordsString(fp)
 		}
 	}
 	if showAll || what == "ip" {
@@ -879,6 +1129,7 @@ func cmdShow(kd *common.KeibiDrop, args []string) Response {
 		data["relay"] = cfg.Relay
 		data["save_path"] = cfg.SavePath
 		data["mount_path"] = cfg.MountPath
+		data["share_path"] = filesystem.SharePath(cfg.MountPath)
 		data["log_file"] = cfg.LogFile
 		data["inbound_port"] = fmt.Sprintf("%d", kd.InboundPort())
 		data["outbound_port"] = fmt.Sprintf("%d", cfg.OutboundPort)
@@ -886,6 +1137,8 @@ func cmdShow(kd *common.KeibiDrop, args []string) Response {
 		data["no_fuse"] = fmt.Sprintf("%v", cfg.NoFUSE)
 		data["strict_mode"] = fmt.Sprintf("%v", cfg.StrictMode)
 		data["incognito"] = fmt.Sprintf("%v", cfg.Incognito)
+		data["inbox_path"] = kd.Inbox
+		data["usage"] = kd.Usage
 		if kd.Identity != nil {
 			data["identity_mode"] = "persistent"
 		} else {
@@ -907,6 +1160,7 @@ func cmdDiscover(kd *common.KeibiDrop) Response {
 	firstRun := daemonDisc == nil
 	if firstRun {
 		daemonDisc = discovery.New(kd.InboundPort(), slog.Default())
+		daemonDisc.SetIdentity(kd.Name(), kd.Kind())
 		_ = daemonDisc.Start()
 	}
 	disc := daemonDisc
@@ -932,8 +1186,11 @@ func cmdDiscover(kd *common.KeibiDrop) Response {
 	for _, p := range peers {
 		newMap[p.Addr] = p.Name
 		result = append(result, map[string]string{
-			"name": p.Name,
-			"addr": p.Addr,
+			"name":         p.Name,
+			"addr":         p.Addr,
+			"display_name": p.DisplayName,
+			"kind":         p.Kind,
+			"label":        p.Label(),
 		})
 	}
 
@@ -984,6 +1241,19 @@ func cmdCreateOrJoin(kd *common.KeibiDrop, mode string) Response {
 	})
 }
 
+// peerNameFor is the name register keeps for the role tiebreak: the one given
+// after the address, else the one discovery saw there, else none. An explicit
+// name wins over a discovery that can be stale.
+func peerNameFor(args []string, discovered map[string]string) string {
+	if len(args) >= 2 && strings.TrimSpace(args[1]) != "" {
+		return strings.TrimSpace(args[1])
+	}
+	if len(args) >= 1 {
+		return discovered[args[0]]
+	}
+	return ""
+}
+
 func cmdConnect(kd *common.KeibiDrop) Response {
 	if r := noPeerRegistered(kd); r != nil {
 		return *r
@@ -1012,7 +1282,7 @@ func cmdConnect(kd *common.KeibiDrop) Response {
 		return okResponse(map[string]string{
 			"status":  "connected",
 			"peer_ip": kd.PeerIPv6IP,
-			"mode":    kd.ConnectionMode,
+			"mode":    string(kd.ConnectionMode),
 		})
 	}
 
@@ -1023,7 +1293,7 @@ func cmdConnect(kd *common.KeibiDrop) Response {
 	return okResponse(map[string]string{
 		"status":  "connected",
 		"peer_ip": kd.PeerIPv6IP,
-		"mode":    kd.ConnectionMode,
+		"mode":    string(kd.ConnectionMode),
 	})
 }
 
@@ -1081,16 +1351,20 @@ func cmdStatus(kd *common.KeibiDrop) Response {
 		"ipv4":              kd.PublicIPv4(),
 		"peer_ipv4":         kd.PeerIPv4IP,
 		"connection_mode":   kd.ConnectionMode,
+		"rtc_lane":          kd.RTCLane(),
 		"quic_lane":         kd.QUICLaneStatus(),
 		"quic_inbound":      kd.QUICInboundAccepted(),
 		"reveals":           kd.RevealHealth(),
 		"relay":             kd.RelayEndoint.String(),
 		"fuse":              kd.IsFUSE,
 		"mount_path":        kd.ToMount,
+		"share_path":        kd.SharePath(),
 		"save_path":         kd.ToSave,
 		"writer_epoch":      kd.WriterEpoch(),
 		"bridge":            kd.BridgeInfo(),
+		"bridges":           kd.BridgeList(), // the relay's walk list for this connect, the pick first (0.6.0)
 		"credit":            kd.TokensCreditStatus(),
+		"compression":       kd.CompressionStatus(),
 	}
 
 	st := kd.SessionState()
@@ -1099,6 +1373,8 @@ func cmdStatus(kd *common.KeibiDrop) Response {
 	data["mount_ready"] = st.MountReady
 	data["throttled"] = st.Throttled
 	data["disk_low"] = st.DiskLow
+	// This clock minus the friend's in ms; null until measured.
+	data["clock_skew_ms"] = st.ClockSkewMs
 	data["throughput"] = map[string]any{
 		"recv_bps": st.RecvBps,
 		"sent_bps": st.SentBps,
@@ -1170,8 +1446,15 @@ func runClient(cmd string, args []string) {
 // clientExitCode returns instead of exiting so the connection's defer runs.
 func clientExitCode(cmd string, args []string) int {
 	args, timeoutS := extractTimeoutFlag(args)
+	if cwd, err := os.Getwd(); err == nil {
+		args = absLocalPaths(cmd, args, cwd)
+	}
 
-	sock := socketPath()
+	sock, err := socketPath()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, `{"ok":false,"error":%q,"code":%q}`+"\n", err.Error(), codeInternal)
+		return exitInternal
+	}
 	conn, err := net.Dial("unix", sock)
 	if err != nil {
 		if cmd == "version" {
@@ -1267,12 +1550,36 @@ USAGE:
   kd remove-contact <fp>         Remove a saved contact.
   kd quick-connect <fp>          Connect to a saved contact (1-click).
   kd save-contact <name>         Save current peer as contact.
+  kd set-name <name>             The name friends see next to your safety words.
+  kd set-usage <mine|friends|work>  The first-run answer: what new contacts default to.
+  kd invite --link|--code|--qr [--mine]  A one-sided invite: the other person
+                                 opens it and nobody pastes a second code.
+                                 --mine: a device of yours, no prompt (links only).
+  kd invite-wait                 Wait for the next answer to an open invite (--timeout).
+  kd invites                     The invites still waiting, with their links and
+                                 codes; they survive a restart of the daemon.
+  kd join [--mine] <link-or-code>  Open an invite and connect. A full code works too.
+                                 The inviter is saved as a friend; --mine: it is
+                                 a device of yours, whatever the invite asks for.
+  kd requests                    Requests waiting for an answer.
+  kd accept [fp] / kd decline [fp]  Answer one (the oldest without fp).
+  kd set-trust <contact> <mine|friend>  Devices of yours skip the prompts.
+  kd always-accept <contact> on|off     A friend who never prompts.
+  kd block <contact> on|off      Drop everything from a contact.
+  kd send <contact> <paths...> [--note <text>]  Send files as one offer.
+  kd offers                      The offer waiting, and what the inbox holds.
+  kd tray                        The lines the desktop's tray shows (status, speed, offer, requests).
+  kd accept-offer / kd decline-offer    Pull the offer into the inbox, or not.
+  kd listen-lan                  Wait for a nearby device to tap this one (--timeout).
   kd incognito [on|off]          Query or toggle incognito mode.
-  kd tokens [list]               Relay credit chains and balance (JSON).
+  kd tokens [list]               Relay credit chains and balance (JSON); codes masked.
   kd tokens add <code>           Paste a prepaid relay token code.
   kd tokens balance              Refresh balances from the relay.
+  kd tokens codes                The full codes, for a backup. Each one is like cash.
   kd feedback [--stars 1-5] [words]  Tell the developers how it went. Either part is enough.
   kd version                     Show version and commit hash. Works without the daemon; --version too.
+  kd update-check [--force]      Ask keibidrop.com once a day for the newest version
+                                 (--force asks now): newer, download_url or hint. No daemon needed.
   kd export-logs [dest]          Export sanitized logs.
   kd sanitize-logs [dest]        Alias for export-logs.
   kd config-path                 Show config file path.
@@ -1315,13 +1622,16 @@ ENVIRONMENT (for "kd start"):
                           The app uses 26431 and 26432. A port set in
                           config.toml or here is used as given.
   KD_SAVE_PATH            Where to save received files
-  KD_MOUNT_PATH           FUSE mount point
+  KD_MOUNT_PATH           FUSE mount point (default on Windows: drive T:, or
+                          the next free drive when T: is in use)
   KD_NO_FUSE              Set to disable FUSE (any value)
   KD_LOG_FILE             Log file path    (default: stderr)
   KD_INCOGNITO            Force ephemeral mode, no identity saved (any value)
   KD_PASSPHRASE_PROTECT   Prompt for passphrase to encrypt identity (any value)
                           Do not set this headless: it reads from a TTY.
-  KD_SOCKET               Unix socket path (default: /tmp/kd.sock)
+  KD_SOCKET               Unix socket path (default: a folder only you can open:
+                          $XDG_RUNTIME_DIR/keibidrop/kd.sock or $TMPDIR/keibidrop-<uid>/kd.sock
+                          on Linux, $TMPDIR/kd.sock on macOS, %TEMP%\kd.sock on Windows)
   KEIBIDROP_CONFIG_DIR    Config and identity directory. Set a distinct one per
                           daemon: two daemons sharing it load the same identity
                           and get identical fingerprints, which connect rejects.
@@ -1371,7 +1681,9 @@ EXAMPLE (reconnect with saved contact):
   kd stop
 
 All output is JSON: {"ok":true,"data":{...}} or {"ok":false,"error":"..."}
-Use "kd status" after connecting to see mount_path, save_path, and peer info.`
+Use "kd status" after connecting to see share_path (the peer's files), mount_path, save_path, and peer info.
+
+` + sourceLine
 
 	fmt.Println(help)
 }
@@ -1388,14 +1700,32 @@ func main() {
 		runDaemon()
 	case "feedback":
 		runFeedback(os.Args[2:])
+	case "update-check":
+		// Needs no daemon: one request to keibidrop.com, or the day's answer.
+		resp := cmdUpdateCheck(os.Args[2:])
+		b, _ := json.Marshal(resp)
+		fmt.Println(string(b))
+		if !resp.OK {
+			os.Exit(exitCodeFor(resp.Code))
+		}
 	case "help", "--help", "-h":
 		printHelp()
 	case "--version", "-v":
-		// An install check runs before any daemon exists.
-		printVersion(false)
+		runVersionFlag()
 	default:
 		runClient(cmd, os.Args[2:])
 	}
+}
+
+// sourceLine ends kd's help and its --version answer: the one place a person
+// can read the source and leave a star. JSON answers never carry it.
+const sourceLine = "Source and stars: https://github.com/KeibiSoft/KeibiDrop"
+
+// runVersionFlag answers `kd --version`: an install check runs it before any
+// daemon exists, so the version JSON comes first, the source line last.
+func runVersionFlag() {
+	printVersion(false)
+	fmt.Println(sourceLine)
 }
 
 // printVersion answers with this binary's version and no daemon. The "daemon"
@@ -1407,6 +1737,26 @@ func printVersion(daemonDown bool) {
 	}
 	b, _ := json.Marshal(okResponse(data))
 	fmt.Println(string(b))
+}
+
+// cmdUpdateCheck asks keibidrop.com for the newest release once a day (cached
+// in the config folder), or now with --force, and answers config.UpdateInfo. It
+// needs no daemon and ignores update_check: the person asked.
+func cmdUpdateCheck(args []string) Response {
+	force := false
+	for _, a := range args {
+		switch a {
+		case "--force", "-f":
+			force = true
+		default:
+			return errResponse("usage: kd update-check [--force]")
+		}
+	}
+	info, err := config.CheckUpdateCached(context.Background(), common.Version, force)
+	if err != nil {
+		return errResponse("update check: " + err.Error())
+	}
+	return okResponse(info)
 }
 
 // runFeedback needs no daemon: it posts straight to the endpoint.
@@ -1485,4 +1835,136 @@ func armAutoConnect(kd *common.KeibiDrop, name string) (string, error) {
 		}
 	}
 	return name, nil
+}
+
+// daemonCtxOrBackground is the daemon's root context, or Background in a test
+// that built no daemon.
+func daemonCtxOrBackground() context.Context {
+	if daemonCtx != nil {
+		return daemonCtx
+	}
+	return context.Background()
+}
+
+// inviteFlags reads the invite verb's flags: --link, --qr (the same secret)
+// or --code pick the form, --mine the trust. It returns "" for the form when
+// no flag was given, so the verb keeps its old answer.
+func inviteFlags(args []string) (form, trust string, rest []string) {
+	for _, a := range args {
+		switch a {
+		case "--link", "--qr":
+			form = common.InviteFormLink
+		case "--code":
+			form = common.InviteFormCode
+		case "--mine":
+			trust = identity.TrustMine
+		case "--friend":
+			trust = identity.TrustFriend
+		default:
+			rest = append(rest, a)
+		}
+	}
+	return form, trust, rest
+}
+
+// mineFlag pulls --mine out of the join verb's args: the person says the
+// inviter is a device of theirs. The invite alone never decides that.
+func mineFlag(args []string) (own bool, rest []string) {
+	for _, a := range args {
+		if a == "--mine" {
+			own = true
+			continue
+		}
+		rest = append(rest, a)
+	}
+	return own, rest
+}
+
+// noteFlag pulls --note <text> or --note=<text> out of the send verb's args.
+func noteFlag(args []string) (rest []string, note string) {
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--note" && i+1 < len(args):
+			note = args[i+1]
+			i++
+		case strings.HasPrefix(args[i], "--note="):
+			note = strings.TrimPrefix(args[i], "--note=")
+		default:
+			rest = append(rest, args[i])
+		}
+	}
+	return rest, note
+}
+
+// cmdJoinInvite opens an invite (a link, a QR's link, a typed code, or a full
+// code) and connects: the card is printed with the answer, since a CLI has
+// nobody to show it to first.
+func cmdJoinInvite(kd *common.KeibiDrop, req Request) Response {
+	own, rest := mineFlag(req.Args)
+	offer, err := kd.InviteJoin(strings.Join(rest, ""))
+	if err != nil {
+		return errResponse(err.Error())
+	}
+	if offer.FullCode {
+		// The old two-sided flow: the other side registers this code too.
+		resp := cmdConnectBounded(kd, req)
+		return withOffer(resp, offer)
+	}
+	if kd.OpInProgress.Add(1) != 1 {
+		kd.OpInProgress.Add(-1)
+		return errCoded(codeBusy, "a connect is already in progress")
+	}
+	savedAs := identity.TrustFriend
+	if own {
+		savedAs = identity.TrustMine
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		err := kd.AcceptInvite(offer.Fingerprint, own)
+		kd.OpInProgress.Add(-1)
+		errCh <- err
+	}()
+	timer := time.NewTimer(timeoutOrDefault(req, defaultConnectTimeout))
+	defer timer.Stop()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			return withOffer(errResponseFor(err), offer)
+		}
+		return withOffer(okResponse(map[string]string{"status": "connected", "peer_ip": kd.PeerIPv6IP, "saved_as": savedAs}), offer)
+	case <-timer.C:
+		return withOffer(errCoded(codeTimeout, "not connected in time; the connect goes on, use wait-connected"), offer)
+	}
+}
+
+// cmdConnectBounded is connect with the request's timeout when it has one.
+func cmdConnectBounded(kd *common.KeibiDrop, req Request) Response {
+	if req.TimeoutS > 0 {
+		return runBoundedConnect(kd, timeoutOrDefault(req, defaultConnectTimeout), kd.Connect)
+	}
+	return cmdConnect(kd)
+}
+
+// withOffer adds the invite card to a response, so the caller sees who it
+// connected to, or failed to.
+func withOffer(resp Response, offer *common.InviteOffer) Response {
+	var data map[string]any
+	if len(resp.Data) > 0 {
+		_ = json.Unmarshal(resp.Data, &data)
+	}
+	if data == nil {
+		data = map[string]any{}
+	}
+	data["peer"] = offer
+	resp.Data = mustMarshal(data)
+	return resp
+}
+
+// shareOf is the share folder for a configured mount path: where the peer's
+// files will be readable once FUSE mounts. "" with FUSE off.
+func shareOf(isFuse bool, mountPath string) string {
+	if !isFuse {
+		return ""
+	}
+	return filesystem.SharePath(mountPath)
 }

@@ -10,11 +10,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/codec"
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/KeibiSoft/KeibiDrop/pkg/identity"
@@ -37,16 +39,67 @@ type KeibiDrop struct {
 	Incognito      bool
 	identityOpts   EnableOpts
 	identityConfig string
+	identitySrc    identity.MasterKeySource // what the identity was loaded with; SetName saves through it
+
+	// DeviceKind is the kind the surface declares when the identity has none.
+	// Usage, the wizard's answer, sets a new contact's trust. Inbox receives a
+	// friend's send. The peer hint precedes any handshake. Under mu.
+	DeviceKind   string
+	Usage        string
+	Inbox        string
+	peerHintName string
+	peerHintKind string
+	// firstContact is the code of a device both people accepted in this
+	// connect's local pairing, saved as a contact once the session is up
+	// (saveFirstContact); under mu.
+	firstContact string
+	// RTCOff and STUN carry the config's rtc and stun keys for the WebRTC lane,
+	// which reads them beside KD_RTC and KD_STUN.
+	RTCOff bool
+	STUN   string
+	// requests holds the requests waiting for a person's answer, by device
+	// code; invites the invites this device made or joined, by relay id; offer
+	// the peer's transfer offer. All under mu.
+	requests         map[string]*pendingRequest
+	requestNoted     map[string]time.Time // last connect_request event per device; under mu
+	strangerCards    map[string]time.Time // strangers that got a card in the last minute; under mu
+	invites          map[string]*inviteState
+	invitesFileMu    sync.Mutex // serializes the invites file; taken before mu, never inside it
+	offer            *TransferOffer
+	answerBy         *answerDeadline // the time a send gives its friend to arrive (send.go); under mu
+	offerPreAccepted map[string]bool // sends the person accepted at the knock, by code
+	knockPolls       atomic.Uint64
+	// calls are the connects that wait for a contact's answer; knockCarried
+	// counts the knock polls in flight per code (busy.go); invitePolls are the
+	// polls for invite answers (invite.go). Under mu.
+	calls           map[string]*outCall
+	knockCarried    map[string]int
+	invitePolls     map[string]*invitePoll
+	invitePollEnded chan struct{}
+	// presenceCache holds the last batched /presence answer per contact and
+	// when it was read; CheckContactPresence serves from it while fresh.
+	presenceCache   map[string]bool
+	presenceCacheAt time.Time
+	// lanListening marks a ListenLAN in progress; lanListenDone closes when
+	// it returns. Under mu.
+	lanListening  bool
+	lanListenDone chan struct{}
+	// lanListenDisplaced marks a ListenLAN that another connect ended: the
+	// TOFU marker it leaves belongs to that connect now.
+	lanListenDisplaced atomic.Bool
+	// presenceArmed marks the one presence heartbeat loop of the process.
+	presenceArmed atomic.Bool
 
 	IsFUSE         bool
 	IsLocalMode    bool
-	BridgeAddr     string // TCP bridge relay address for firewall traversal
-	StrictMode     bool   // Disables the data relay fallback: direct connections only.
-	ConnectionMode string // "lan", "direct", or "bridge". Set after a successful connection.
+	BridgeAddr     string   // TCP bridge relay address for firewall traversal
+	StrictMode     bool     // Disables the data relay fallback: direct connections only.
+	ConnectionMode ConnMode // Set after a successful connection (conn_mode.go).
 	OpInProgress   atomic.Int32
 
 	bridgeBase     string      // Bridge address as configured at room entry, the dial failover target.
 	bridgeFellBack atomic.Bool // A bridge dial failed over to bridgeBase; sticky so every lane and reconnect agrees.
+	bridgeWalk     bridgeWalk  // The relay's bridge list for this connect and the entry the next dial takes; under mu (bridge.go).
 
 	// Prepaid relay tokens (tokens.go).
 	wallet      *TokenWallet
@@ -82,6 +135,17 @@ type KeibiDrop struct {
 	KDClient       bindings.KeibiServiceClient
 	grpcClientConn *grpc.ClientConn
 
+	// A friend that restarts during a session (friend_restart.go): this
+	// instance's per-start id for the handshake, the friend's last id, and what
+	// the Teleport folder announced in this session.
+	bootID       string
+	friendBoot   friendBootState
+	teleportSent teleportAnnounces
+	// The Teleport files offered to each friend, kept across sessions with a
+	// persistent identity (teleport_offers.go).
+	teleportStore  *teleportOffersStore
+	teleportOffers teleportOffers
+
 	// QUIC control channel: a UDP gRPC pair that mirrors the TCP pair for control,
 	// metadata, and IP-change survival. File transfer stays on TCP. It comes up when the
 	// peer negotiated QUIC keys, and any failure leaves the session TCP-only.
@@ -90,6 +154,7 @@ type KeibiDrop struct {
 	quicControlLn       net.Listener              // Generation marker: serveQUICControl only attaches to the current one.
 	quicControlMig      *transport.MigratableConn // Migration handle: MigrateQUICControl moves the path, and gRPC never notices.
 	quicControlSC       *session.SecureConn       // Dial-side conn: epoch observability for QUICWriterEpoch.
+	quicDialSC          *session.SecureConn       // Dial-side conn still verifying. In the fold set. Guarded by kd.mu.
 	quicPeerAddr        string                    // Peer's UDP control endpoint, kept for the self-heal redial.
 	quicRedialing       atomic.Bool               // Single-flight guard: at most one background redial.
 	quicArming          atomic.Bool               // Single-flight guard for the arming loop that waits out a stale maintainer.
@@ -100,9 +165,21 @@ type KeibiDrop struct {
 	quicGen             atomic.Uint64             // Channel generation. Every lane log line carries it, so two cycles never read as one.
 	quicAccepted        atomic.Uint64             // Inbound QUIC control conns accepted. The half-lane that was invisible before.
 	quicLastDialErr     string                    // Reason the outbound lane is down, for kd status. Guarded by kd.mu.
+	quicClientGen       uint64                    // Generation of quicControlClient. Guarded by kd.mu.
+	quicServerFull      bool                      // The QUIC server carries KeibiService, not Ping alone. Guarded by kd.mu.
+	quicRetired         []*retiredLane            // Clients a newer lane replaced, open for their grace. Guarded by kd.mu.
+	quicPingOK          atomic.Int64              // Unix ns of the QUIC lane's last answered Ping.
 
 	// Non-FUSE fallback.
 	SyncTracker *synctracker.SyncTracker
+
+	// shareTracker is the live connection's SyncTracker, published when the
+	// server stack is built, so watchSharedFiles never reads the field Run
+	// replaces.
+	shareTracker atomic.Pointer[synctracker.SyncTracker]
+	// shareKick carries the shared files that AddFile announced or the friend
+	// opened, so the watcher checks them before its next tick.
+	shareKick chan shareKickMsg
 
 	// Paths for the virtual mount point and the save folder.
 	ToMount string
@@ -127,8 +204,12 @@ type KeibiDrop struct {
 	// peerSaidGoodbye records that no reconnect is left to defer to: the peer
 	// said goodbye, or the reconnect manager gave up. No reconnect runs after
 	// one, so the auto-connect loop redials without the rearm grace.
-	peerSaidGoodbye  atomic.Bool
-	autoConnectArmed atomic.Bool // StartAutoConnect started its loop; a give-up then ends the session so the loop redials.
+	peerSaidGoodbye atomic.Bool
+	// peerLeaving: this session's friend said goodbye, so a closed inbound
+	// leg is its leaving, not a link to rebuild. Reset at each session start.
+	peerLeaving      atomic.Bool
+	laneGen          atomic.Uint64 // bumped when a lane comes up or goes down; open pools follow it
+	autoConnectArmed atomic.Bool   // StartAutoConnect started its loop; a give-up then ends the session so the loop redials.
 	// autoConnectPaused parks the watchdog after a person cancelled its dial,
 	// until a session exists again. PauseAutoConnect sets it.
 	autoConnectPaused atomic.Bool
@@ -178,6 +259,13 @@ type KeibiDrop struct {
 	relaySlowSignalled atomic.Bool
 	// diskLow mirrors the filesystem's free-space guard for the state line.
 	diskLow atomic.Bool
+	// clockSkew is this clock minus the friend's in nanoseconds, from the
+	// health monitor. clockSkewKnown is false until the session measured it.
+	// clockSkewReported is the value that the last clock_skew event carried.
+	clockSkew         atomic.Int64
+	clockSkewKnown    atomic.Bool
+	clockSkewMu       sync.Mutex
+	clockSkewReported time.Duration // under clockSkewMu
 	// mountFailed holds why the folder could not be remounted (a string), or
 	// "" while it is mounted or a remount is still due. mountLoop sets it.
 	mountFailed atomic.Value
@@ -186,6 +274,7 @@ type KeibiDrop struct {
 	tpAt                   time.Time
 	tpSent, tpRecv         uint64
 	tpRateSent, tpRateRecv uint64
+	tpHist                 []tpSample // the samples of the last 2*tpWindow, oldest first (the tray's mean)
 
 	// Signals for loop management.
 	signals      chan TaskSignal
@@ -219,6 +308,7 @@ type KeibiDrop struct {
 	HealthMonitor    *session.HealthMonitor
 	ReconnectManager *session.ReconnectManager
 	RelayKeepalive   *RelayKeepalive
+	netWatchCancel   context.CancelFunc // stops the network watcher (netwatch.go)
 
 	// Notification queue: a bounded channel, so large clones do not spawn 600+
 	// goroutines. A single worker drains and sends sequentially.
@@ -263,7 +353,7 @@ type KeibiDrop struct {
 	peerMixedLegs atomic.Bool
 	// connectMode is the mode the session was made with. The reconnect order follows
 	// it, so a session that fell back to the bridge retries its shape next outage.
-	connectMode      string
+	connectMode      ConnMode
 	inboundBlockedOn atomic.Value // string
 	probedOn         atomic.Value // string: the local address the relay probe last ran on
 	probedAt         atomic.Int64 // Unix nano of that probe, so the verdict expires.
@@ -273,18 +363,24 @@ type KeibiDrop struct {
 	// is reached through it (dial_addrs.go).
 	publicIPv4          atomic.Value // string
 	inbound4Reachable   atomic.Bool
-	peerInbound4Blocked atomic.Bool  // The peer's IPv4 hint says nothing reaches it.
-	peerDialedIP        atomic.Value // string: the peer address that answered the direct dial.
-	parkedBridgeIn      net.Conn     // Creator's bridge inbound leg kept open between rounds; see bridgeInbound.
+	peerInbound4Blocked atomic.Bool                  // The peer's IPv4 hint says nothing reaches it.
+	peerDialedIP        atomic.Value                 // string: the peer address that answered the direct dial.
+	parkedBridgeIn      net.Conn                     // Creator's bridge inbound leg kept open between rounds; see bridgeInbound.
+	rtcLeg              *rtcLegHolder                // Creator's WebRTC leg state across the rounds of one create; see rtc_leg.go.
+	rtcCursors          map[string]uint64            // Per peer, the newest rtc queue seq read, kept across creates; under mu. See rtc_leg.go.
+	rtcLane             atomic.Bool                  // The session runs on WebRTC data channels (a browser friend, 0.6.0).
+	codecPolicy         atomic.Pointer[codec.Policy] // What the handlers may pack for the peer; see codec_policy.go.
 
 	// Active downloads registry for pause/cancel support.
 	activeDownloads   map[string]context.CancelFunc
 	activeBitmaps     map[string]*filesystem.ChunkBitmap
+	activeSidecars    map[string]string   // Remote name to the running pull's .kdbitmap path; CancelDownload marks it paused.
 	pulling           map[string]struct{} // Local files with a pull running; see claimPull.
 	activeDownloadsMu sync.Mutex
 
 	// Download registry: maps bitmaps to their peer with HMAC tags, not fingerprints.
 	dlRegistry  *downloadRegistry
+	completed   *completedStore // Downloads this install finished; SaveFile trusts only these.
 	registryKey []byte
 
 	// Preserved shared files from the previous session. Served only to the same peer.
@@ -350,6 +446,13 @@ func NewKeibiDropWithIP(ctx context.Context, logger *slog.Logger, isFuse bool, r
 		return nil, err
 	}
 
+	// On Windows a drive mount point (the default T:) that is in use moves to
+	// the next free drive, here at the start: everything after reads ToMount.
+	if free := filesystem.FreeMountPoint(runtime.GOOS, toMount); free != toMount {
+		logger.Warn("Drive in use, the mount takes the next free drive", "configured", toMount, "mount", free)
+		toMount = free
+	}
+
 	// Wrap the incoming context, so Cancel is always available for disconnect handling.
 	parent := ctx
 	ctx, cancel := context.WithCancel(ctx)
@@ -379,10 +482,15 @@ func NewKeibiDropWithIP(ctx context.Context, logger *slog.Logger, isFuse bool, r
 		filesystemReady: make(chan struct{}),
 		serverReadyMu:   sync.Mutex{},
 		SyncTracker:     synctracker.NewSyncTracker(),
+		shareKick:       make(chan shareKickMsg, 64),
 		activeDownloads: make(map[string]context.CancelFunc),
 		activeBitmaps:   make(map[string]*filesystem.ChunkBitmap),
 		dlRegistry:      newDownloadRegistry("", nil),
+		completed:       newCompletedStore("", nil),
+		Inbox:           config.DefaultInboxPath(),
+		bootID:          newBootID(),
 	}
+	kd.stampSession(session)
 
 	return kd, nil
 }
@@ -410,6 +518,7 @@ func (kd *KeibiDrop) EnablePersistentIdentity(configDir string, opts EnableOpts)
 		PassphraseProtect:  opts.PassphraseProtect,
 		PassphraseProvider: opts.PassphraseProvider,
 		ExternalMaster:     opts.ExternalMaster,
+		Logger:             kd.logger,
 	})
 	if err != nil {
 		return fmt.Errorf("init key source: %w", err)
@@ -436,7 +545,9 @@ func (kd *KeibiDrop) EnablePersistentIdentity(configDir string, opts EnableOpts)
 
 	kd.Identity = id
 	kd.AddressBook = ab
+	kd.identitySrc = src
 	sess.ExtraFoldConns = kd.quicFoldConns // Fold rounds cover the QUIC lane too.
+	kd.stampSession(sess)                  // the name and kind ride every handshake and registration
 	kd.mu.Lock()
 	oldSess := kd.session
 	kd.session = sess
@@ -450,7 +561,9 @@ func (kd *KeibiDrop) EnablePersistentIdentity(configDir string, opts EnableOpts)
 	}
 	kd.registryKey = regKey
 	kd.dlRegistry = newDownloadRegistry(configDir, regKey)
+	kd.completed = newCompletedStore(configDir, regKey)
 	kd.sharedStore = newSharedFilesStore(configDir, regKey)
+	kd.teleportStore = newTeleportOffersStore(configDir, regKey)
 
 	kd.refreshSession = func() *session.Session {
 		s, err := session.InitSessionWithKeys(kd.logger, id.Keys, outPort, inPort)
@@ -459,8 +572,10 @@ func (kd *KeibiDrop) EnablePersistentIdentity(configDir string, opts EnableOpts)
 			return nil
 		}
 		s.ExtraFoldConns = kd.quicFoldConns // Fold rounds cover the QUIC lane too.
+		kd.stampSession(s)
 		return s
 	}
+	kd.loadInvites() // the invites an earlier run still waited on
 
 	logger.Info("Persistent identity enabled", "fingerprint", id.Fingerprint)
 	return nil
@@ -476,6 +591,11 @@ func (kd *KeibiDrop) EnablePersistentIdentityDefault(configDir string) error {
 // generates fresh ephemeral keys. Disabling restores the persistent keys.
 // It returns the new fingerprint.
 func (kd *KeibiDrop) ToggleIncognito(incognito bool, configDir string) (string, error) {
+	// A toggle replaces the session and the address book, which a connect in
+	// flight reads on its own goroutine. Finish or cancel that connect first.
+	if kd.connectInFlight.Load() {
+		return "", ErrConnectInProgress
+	}
 	if incognito {
 		kd.Incognito = true
 		outPort := kd.session.DefaultOutboundPort
@@ -485,6 +605,7 @@ func (kd *KeibiDrop) ToggleIncognito(incognito bool, configDir string) (string, 
 			return "", fmt.Errorf("init ephemeral session: %w", err)
 		}
 		sess.ExtraFoldConns = kd.quicFoldConns // Fold rounds cover the QUIC lane too.
+		kd.stampSession(sess)                  // incognito: the kind only, no name
 		kd.mu.Lock()
 		oldSess := kd.session
 		kd.session = sess
@@ -497,6 +618,7 @@ func (kd *KeibiDrop) ToggleIncognito(incognito bool, configDir string) (string, 
 				return nil
 			}
 			s.ExtraFoldConns = kd.quicFoldConns // Fold rounds cover the QUIC lane too.
+			kd.stampSession(s)
 			return s
 		}
 		return sess.OwnFingerprint, nil
@@ -529,6 +651,13 @@ type PeerRegistration struct {
 	// joiner's inbound is blocked, and bridges only its own outbound. A joiner reads
 	// it before deciding to keep its leg; older peers omit it, which decodes as false.
 	MixedLegs bool `json:"mixed_legs,omitempty"`
+	// Version, Caps, Name and Kind are the handshake's fields, inside the
+	// encrypted blob, so a joiner knows the creator before it dials. Peers at
+	// 0.5.0 and 0.5.1 omit them (Version 0).
+	Version int      `json:"version,omitempty"`
+	Caps    []string `json:"caps,omitempty"`
+	Name    string   `json:"name,omitempty"`
+	Kind    string   `json:"kind,omitempty"`
 }
 
 type ConnectionHint struct {
@@ -548,9 +677,12 @@ type ConnectionHint struct {
 type EncryptedRegistration struct {
 	Blob   string `json:"blob"`             // base64-encoded ChaCha20-Poly1305 ciphertext
 	Bridge string `json:"bridge,omitempty"` // relay-suggested bridge address (e.g., "fra1.bridge.keibisoft.com:26600")
-	Tier   string `json:"tier,omitempty"`   // bandwidth tier: "free", "priority" (relay metadata, not encrypted)
-	Busy   bool   `json:"busy,omitempty"`   // assigned bridge is in contention right now
-	Notice string `json:"notice,omitempty"` // server-controlled text shown to the user with busy
+	// Bridges is the walk order: Bridge first, then the others nearest first,
+	// the same list for both peers. A 0.5.x relay leaves it out.
+	Bridges []string `json:"bridges,omitempty"`
+	Tier    string   `json:"tier,omitempty"`   // bandwidth tier: "free", "priority" (relay metadata, not encrypted)
+	Busy    bool     `json:"busy,omitempty"`   // assigned bridge is in contention right now
+	Notice  string   `json:"notice,omitempty"` // server-controlled text shown to the user with busy
 }
 
 // ErrorMapperFunc maps server status errors to semantic errors.
@@ -747,6 +879,10 @@ func (kd *KeibiDrop) ShutdownAndWait(timeout time.Duration) bool {
 // Run is the main loop. Call it as a goroutine.
 func (kd *KeibiDrop) Run() {
 	logger := kd.logger.With("method", "run-state")
+	if !kd.IsFUSE {
+		// A no-FUSE sharer serves files from disk: announce their edits.
+		go kd.watchSharedFiles(kd.ctx, shareWatchInterval)
+	}
 	for {
 		select {
 		case <-kd.ctx.Done():
@@ -794,6 +930,7 @@ func (kd *KeibiDrop) Run() {
 			}
 			kd.session = nil
 			kd.mu.Unlock()
+			kd.resetClockSkew()
 			kd.PeerIPv6IP = ""
 			kd.PeerIPv4IP = ""
 			kd.peerDialedIP.Store("")
@@ -841,6 +978,7 @@ func (kd *KeibiDrop) Run() {
 			// Compute the fresh session outside kd.mu, because keygen is slow. Swap under
 			// the lock, so background readers snapshot a consistent pointer.
 			newSess := kd.refreshSession()
+			kd.stampSession(newSess)
 			kd.mu.Lock()
 			oldSess := kd.session
 			kd.session = newSess

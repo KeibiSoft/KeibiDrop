@@ -131,7 +131,7 @@ func TestStreamPool_BulkLaneOpenFailureFallsBack(t *testing.T) {
 	if err := pool.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	if s := pool.bulkStream(); s != nil || prov.opens != 2 {
+	if s, _ := pool.bulkStream(0); s != nil || prov.opens != 2 {
 		t.Fatalf("closed pool opened a lane (stream %v, opens %d)", s != nil, prov.opens)
 	}
 }

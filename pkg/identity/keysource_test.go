@@ -79,9 +79,7 @@ func TestFileSource_GeneratesIfMissing(t *testing.T) {
 		require.Len(t, key, 32)
 
 		// File must now exist with mode 0600.
-		path := dir + "/.master.key"
-		info := testkit.Must(os.Stat(path))
-		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+		requirePerm(t, dir+"/.master.key", 0o600)
 		return nil
 	})
 }
@@ -129,8 +127,7 @@ func TestFileSource_FilePermissions0600(t *testing.T) {
 		_, err := src.Master()
 		require.NoError(t, err)
 
-		info := testkit.Must(os.Stat(dir + "/.master.key"))
-		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+		requirePerm(t, dir+"/.master.key", 0o600)
 		return nil
 	})
 }

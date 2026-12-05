@@ -17,9 +17,11 @@ import (
 	"time"
 
 	"github.com/KeibiSoft/KeibiDrop/cmd/internal/checkfuse"
+	"github.com/KeibiSoft/KeibiDrop/pkg/codec"
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 	"github.com/KeibiSoft/KeibiDrop/pkg/discovery"
 	"github.com/KeibiSoft/KeibiDrop/pkg/feedback"
+	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/KeibiSoft/KeibiDrop/pkg/logic/common"
 	prompt "github.com/c-bata/go-prompt"
 	"github.com/fatih/color"
@@ -125,6 +127,7 @@ func (c *cliContext) executor(in string) {
 			fmt.Printf("Relay:       %s\n", cfg.Relay)
 			fmt.Printf("Save path:   %s\n", cfg.SavePath)
 			fmt.Printf("Mount path:  %s\n", cfg.MountPath)
+			fmt.Printf("Share path:  %s\n", filesystem.SharePath(cfg.MountPath))
 			fmt.Printf("Log file:    %s\n", cfg.LogFile)
 			fmt.Printf("Inbound:     %d\n", cfg.InboundPort)
 			fmt.Printf("Outbound:    %d\n", cfg.OutboundPort)
@@ -366,13 +369,16 @@ func (c *cliContext) executor(in string) {
 			fmt.Println("Checking balances with the relay...")
 			printTokenSummaries(c.kd.TokensRefreshBalances())
 			printCreditStatus(c.kd.TokensCreditStatus())
+		case "codes":
+			fmt.Println("Your full codes, for a backup. Each one is like cash: anyone holding it can spend it.")
+			printTokenSummaries(c.kd.TokensCodes())
 		case "buy":
 			fmt.Println("Buy relay credit (prepaid, anonymous, no account, no expiry):")
 			fmt.Println("  " + c.kd.TokensBuyStart())
 			fmt.Println("Open that link and pay. The code adds itself here after payment,")
 			fmt.Println("as long as this CLI stays running. Manual fallback: tokens add <code>")
 		default:
-			fmt.Println("Usage: tokens [list|add <code>|balance|buy]")
+			fmt.Println("Usage: tokens [list|add <code>|balance|codes|buy]")
 		}
 
 	case "peer-info":
@@ -404,6 +410,9 @@ func (c *cliContext) executor(in string) {
 				cls += ", relay busy"
 			}
 			fmt.Printf("Via bridge:       %s (%s)\n", bi.Via, cls)
+			if bi.Hint != "" {
+				fmt.Printf("Speed:            %s\n", bi.Hint)
+			}
 			if bi.Paid {
 				fmt.Printf("Relay credit:     %.1f GiB left, %.2f GiB used this session\n", bi.WalletGB, bi.SessionGB)
 			} else if bi.WalletGB > 0 {
@@ -503,7 +512,7 @@ func (c *cliContext) completer(d prompt.Document) []prompt.Suggest {
 		{Text: "progress", Description: "Download progress: progress <name>"},
 		{Text: "peer-info", Description: "Peer details and connection mode"},
 		{Text: "incognito", Description: "Query or toggle incognito mode"},
-		{Text: "tokens", Description: "Relay credit: list, add <code>, balance, buy"},
+		{Text: "tokens", Description: "Relay credit: list, add <code>, balance, codes, buy"},
 		{Text: "poll-event", Description: "Pop next event from event queue"},
 		{Text: "contacts", Description: "List saved contacts"},
 		{Text: "add-contact", Description: "Add contact: add-contact <name> <fp>"},
@@ -596,7 +605,9 @@ exit                         Quit the CLI
 
 Settings live in the config file ("show config" prints its path), each one
 explained there with its default and what it costs. The defaults suit most
-people: change one only for a reason you know.`)
+people: change one only for a reason you know.
+
+Source and stars: https://github.com/KeibiSoft/KeibiDrop`)
 }
 
 func handleShow(kd *common.KeibiDrop, what string) {
@@ -813,7 +824,7 @@ func listFiles(kd *common.KeibiDrop) {
 func pullFile(kd *common.KeibiDrop, remote, local string) {
 	err := kd.PullFile(remote, local)
 	if err != nil {
-		fmt.Printf("Failed to pull remote file: %e\n", err)
+		fmt.Printf("Failed to pull remote file: %v\n", err)
 		return
 	}
 
@@ -914,6 +925,7 @@ func main() {
 	// with no relay fallback at all.
 	kd.BridgeAddr = cfg.BridgeAddr
 	kd.StrictMode = cfg.StrictMode
+	codec.SetEnabled(cfg.Compression) // packs for friends that decode, advertises the codecs
 	for _, warn := range cfg.Warnings() {
 		logger.Warn("config flag note", "note", warn)
 	}
@@ -950,6 +962,7 @@ func main() {
 	fmt.Printf("Save:   %s\n", cfg.SavePath)
 	if useFUSE {
 		fmt.Printf("Mount:  %s\n", cfg.MountPath)
+		fmt.Printf("Share:  %s (the peer's files)\n", filesystem.SharePath(cfg.MountPath))
 	}
 	handleShow(kd, "fingerprint")
 

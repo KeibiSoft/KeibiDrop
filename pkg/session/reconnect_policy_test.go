@@ -1,11 +1,12 @@
 // ABOUTME: Tests the reconnect transport ordering: PreferDirect gates direct-first,
-// ABOUTME: and a failed direct attempt flips later attempts to bridge-first.
+// ABOUTME: and a failed direct attempt flips later attempts to bridge-first. The first attempt starts at once.
 package session
 
 import (
 	"fmt"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 )
@@ -75,5 +76,58 @@ func TestDirectFailureFlipsToBridge(t *testing.T) {
 	}
 	if dialed == 0 {
 		t.Fatal("second attempt did not use the bridge")
+	}
+}
+
+// The first reconnect attempt starts at once. A reset leg is known dead, and
+// the old 1 s wait before the first attempt was a second of every blip.
+func TestReconnect_FirstAttemptStartsAtOnce(t *testing.T) {
+	r := newPolicyTestManager()
+	r.session = &Session{logger: testkit.DiscardLogger()}
+	r.MaxAttempts = 1
+	started := make(chan struct{}, 1)
+	r.RelayRefresh = func() error {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		return nil
+	}
+	r.OnDisconnect()
+	defer r.Stop()
+	select {
+	case <-started:
+	case <-time.After(500 * time.Millisecond): // half the old first wait
+		t.Fatal("the first reconnect attempt waited")
+	}
+}
+
+// The initiator dials 200 ms after its attempt starts, not 1 s: the responder
+// starts at once too, and its listener queues an early dial.
+func TestReconnect_InitiatorDialsSoon(t *testing.T) {
+	r := newPolicyTestManager()
+	r.session = &Session{logger: testkit.DiscardLogger(), OwnFingerprint: "aaa"}
+	r.session.SetExpectedPeerFingerprint("bbb") // the lower fingerprint initiates
+	r.MaxAttempts = 1
+	r.BridgeAddr = "b:26600"
+	var refreshed time.Time
+	r.RelayRefresh = func() error { refreshed = time.Now(); return nil }
+	dialed := make(chan time.Duration, 1)
+	r.DialBridge = func(string) (net.Conn, error) {
+		select {
+		case dialed <- time.Since(refreshed):
+		default:
+		}
+		return nil, fmt.Errorf("bridge down in test")
+	}
+	r.OnDisconnect()
+	defer r.Stop()
+	select {
+	case gap := <-dialed:
+		if gap >= 700*time.Millisecond {
+			t.Fatalf("the initiator waited %v before its dial", gap)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the initiator never dialed")
 	}
 }

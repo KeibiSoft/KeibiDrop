@@ -11,6 +11,31 @@ copypasta = "0.8"
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png"] }
 notify-rust = "4"
+# The engine's 0.6.0 exports answer JSON (invites, requests, offers).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# The menu-bar / tray icon. 0.24 is the last release on muda 0.19, which Slint's
+# winit backend links; a second muda would register the same Objective-C classes
+# twice. Linux waits for a tray backend without GTK.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+tray-icon = { version = "=0.24.0", default-features = false }
+
+# macOS: the kAEGetURL Apple Event (invite links) and UNUserNotificationCenter
+# (notifications with Accept and Decline; osascript cannot carry buttons).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSAppleEventManager", "NSAppleEventDescriptor", "objc2-core-services", "NSString", "NSBundle", "NSDictionary", "NSArray", "NSSet", "NSObject", "NSError", "NSEnumerator"] }
+objc2-user-notifications = { version = "0.3", features = ["block2", "UNUserNotificationCenter", "UNNotificationCategory", "UNNotificationAction", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotification", "UNNotificationSound", "UNNotificationTrigger", "UNNotificationSettings"] }
+
+# Windows: toasts with buttons through WinRT (the plain ones stay on notify-rust).
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.8"
+# The hidden window that answers the Restart Manager and a logoff, so an
+# installer closes a running app cleanly. The windows-sys version winit and
+# glutin already link.
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader"] }
 
 [dev-dependencies]
 i-slint-backend-testing = "=1.18.1"  # headless UI tests; version must match slint
@@ -21,5 +46,3 @@ bindgen = "0.69"  # generates Rust bindings from the C header
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
-
-

@@ -12,6 +12,7 @@ import (
 	"crypto/md5" // #nosec G501 -- convergence checks, not security
 	crand "crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
+	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/KeibiSoft/KeibiDrop/pkg/logic/common"
 )
 
@@ -73,6 +75,9 @@ func main() {
 	if err != nil {
 		fmt.Println("ERR:init failed: " + err.Error())
 		os.Exit(1)
+	}
+	if useFUSE {
+		mountDir = filesystem.SharePath(mountDir) // the commands below work in the share
 	}
 	// BRIDGE_ADDR enables the relay-bridge fallback when a direct accept
 	// cannot succeed (NAT on one side).
@@ -335,6 +340,21 @@ func main() {
 				kd.FS.Root().RemoteFilesLock.RUnlock()
 			}
 			fmt.Printf("WIREBYTES:%d\n", n)
+
+		case "codec":
+			// codec: the compression line of kd status (the switch, what the
+			// peer decodes, the governor's counters) as one JSON line.
+			b, err := json.Marshal(kd.CompressionStatus())
+			if err != nil {
+				fmt.Println("ERR:" + err.Error())
+			} else {
+				fmt.Println("CODEC:" + string(b))
+			}
+
+		case "wire":
+			// wire: encrypted bytes sent and received on this session's links.
+			sent, recv := kd.WireStats()
+			fmt.Printf("WIRE:%d %d\n", sent, recv)
 
 		case "md5":
 			// md5 <rel> — hash the file through our own mount (Windows has

@@ -7,6 +7,7 @@
 package common
 
 import (
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"testing"
 	"time"
 
@@ -74,15 +75,13 @@ func TestMaybeStartEagerFold_ReclaimsRearmWhenRoundRetiresMidPublish(t *testing.
 
 	parked := make(chan struct{}, 1) // buffered: the gate signals once even before we receive
 	release := make(chan struct{})
-	origGate := eagerFoldRearmGate
-	eagerFoldRearmGate = func() {
+	testkit.Swap(t, eagerFoldRearmGate, func() {
 		select {
 		case parked <- struct{}{}:
 		default:
 		}
 		<-release
-	}
-	t.Cleanup(func() { eagerFoldRearmGate = origGate })
+	})
 
 	done := make(chan struct{})
 	go func() { kd.maybeStartEagerFold(); close(done) }()

@@ -40,9 +40,8 @@ func (s *syncSink) bytes() []byte {
 // shrinkRekeyThresholds lowers the rotation thresholds for a test and restores them.
 func shrinkRekeyThresholds(t *testing.T, bytesT, msgsT uint64) {
 	t.Helper()
-	ob, om := RekeyBytesThreshold, RekeyMsgsThreshold
-	RekeyBytesThreshold, RekeyMsgsThreshold = bytesT, msgsT
-	t.Cleanup(func() { RekeyBytesThreshold, RekeyMsgsThreshold = ob, om })
+	testkit.Swap(t, RekeyBytesThreshold, bytesT)
+	testkit.Swap(t, RekeyMsgsThreshold, msgsT)
 }
 
 func nonceEpoch(n []byte) uint16   { return binary.BigEndian.Uint16(n[4:6]) }

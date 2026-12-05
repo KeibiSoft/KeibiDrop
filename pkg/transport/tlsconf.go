@@ -7,7 +7,8 @@
 package transport
 
 import (
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -18,14 +19,15 @@ import (
 const alpnGRPCQUIC = "kd-grpc-quic"
 
 // serverTLSConfig returns a throwaway self-signed cert. QUIC requires TLS 1.3;
-// peer auth and confidentiality are the SecureConn layer, not this cert.
+// peer auth and confidentiality are the SecureConn layer, not this cert. The
+// key is ECDSA P-256: Network.framework's QUIC client refuses Ed25519.
 func serverTLSConfig() *tls.Config {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		panic(err)
 	}
 	tmpl := x509.Certificate{SerialNumber: big.NewInt(1)}
-	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, priv.Public(), priv)
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
 	if err != nil {
 		panic(err)
 	}

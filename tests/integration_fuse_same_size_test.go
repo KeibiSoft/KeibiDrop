@@ -173,7 +173,10 @@ func TestFUSEtoFUSE_GitPingPong(t *testing.T) {
 	t.Run("BobRemovesAliceRemovesToo", func(t *testing.T) {
 		rmRepo := "exec . rm -rf repo"
 		if runtime.GOOS == "windows" {
-			rmRepo = "exec . cmd /c rmdir /s /q repo"
+			// rmdir fails on a folder that is already gone, and Bob's delete of
+			// the folder can reach Alice before her rm runs; rm -rf does not
+			// fail there. The check below still needs the folder gone.
+			rmRepo = "exec . cmd /c if exist repo rmdir /s /q repo"
 		}
 		resp := p.bob.send(t, rmRepo, 60*time.Second)
 		require.Truef(t, strings.HasPrefix(resp, "EXEC:0:"), "bob rm: %s", resp)

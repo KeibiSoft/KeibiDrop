@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 	"github.com/zeebo/xxh3"
 )
 

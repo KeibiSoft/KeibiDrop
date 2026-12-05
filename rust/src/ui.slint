@@ -1,5 +1,5 @@
 import { ScrollView, TextEdit, LineEdit } from "std-widgets.slint";
-import { Theme, Backdrop, Background, Box, BoxKind, Rule, Icons, Label, Glass, GlassKind, GlassButton, Icon, IconButton, ProgressRing, Spinner, TextStyle } from "theme.slint";
+import { Theme, Backdrop, Background, Box, BoxKind, Rule, Icons, Label, SelectableLabel, Glass, GlassKind, GlassButton, Icon, IconButton, ProgressRing, Spinner, TextStyle } from "theme.slint";
 
 // Rust fills it with the blurred window behind an overlay.
 export { Backdrop, Theme } from "theme.slint";
@@ -1404,9 +1404,42 @@ export component MainWindow inherits Window {
     in property<string> connection_mode: ""; // "lan", "direct", "bridge", "direct-out" (our reads direct), "direct-in" (the peer's reads direct)
     // Toast message (brief feedback shown at bottom-center, auto-hides)
     in-out property<string> toast_message: "";
+    // A click on the toast: Rust copies its text (main.rs toast_copy_text).
+    callback toast_clicked();
+    // A tray icon exists: the header X hides the window instead of quitting.
+    in property<bool> tray_present: false;
     // Peer code feedback: set by Rust after KD_AddPeerFingerprint
     in-out property<bool> peer_code_added: false;
     in-out property<bool> peer_code_error: false;
+    // The line under Friend's Code when the engine said something specific:
+    // its own sentence for a code it refused, the name and the safety words
+    // for an invite. Empty keeps the stock lines.
+    in-out property<string> peer_code_hint: "";
+    // The inviter behind the code in the field when it is an invite link or
+    // a typed code: Connect then answers the invite instead of dialing.
+    in-out property<string> join_fp: "";
+    // The code came from a link the OS opened; the app never connects by
+    // itself.
+    in-out property<bool> join_from_link: false;
+    // A link that arrived during a session, applied after the disconnect.
+    in-out property<string> join_pending_link: "";
+    // The request card's Accept or Decline: the kind ("request" or "offer"),
+    // the key (a device's code or an offer id), yes or no (main.rs answer).
+    callback answer_request(string, string, bool);
+    // The request card: the oldest request or file offer that waits for an
+    // answer (lib.rs show_request); kind "" hides it.
+    in property<string> request_kind: "";
+    in property<string> request_key: "";
+    in property<string> request_title: "";
+    in property<string> request_body: "";
+    // Why an accept did not go through, such as another friend's session.
+    in-out property<string> request_note: "";
+    // An answer is on its way: the buttons wait for its result.
+    in-out property<bool> request_busy: false;
+    // The header X hides the card until that request no longer waits.
+    callback request_set_aside(string, string);
+    // Quit: the tray menu, or the header X when there is no tray icon.
+    callback quit_app();
     in property<string> connect_status: "";
     // Live session state from the engine, polled every second: the state for
     // logic, the sentence for people, the rate. Same words as kd status.
@@ -1422,6 +1455,24 @@ export component MainWindow inherits Window {
     // Newer released version, set by Rust when the update check finds one
     in property<string> update_available: "";
     callback open_update_page();
+    // When the release has no download for this platform, the one-line hint
+    // (brew, apt, snap, winget) shown on the chip's click.
+    in property<string> update_hint: "";
+    // "Check now" in Settings: the check runs again, ignoring the day's cache.
+    callback check_update_now();
+    // True on Windows: the WinFsp notice line on the Settings card (its
+    // licence asks for it) and its link.
+    in property<bool> windows: false;
+    callback open_winfsp_page();
+    // "Send with KeibiDrop": the queued names and the friend to pick, behind
+    // send_enabled. The dialog never sends by itself; Send calls the engine
+    // with the picked friend.
+    in property<bool> send_enabled: true;
+    in-out property<bool> send_visible: false;
+    in-out property<[string]> send_names: [];
+    in-out property<int> send_selected: -1;
+    callback send_confirm(string); // the friend's name
+    callback send_cancel();
     // FUSE mode toggle (can be changed before connecting)
     // The browser build (KeibiDropWeb web/slint-ui) sets it: no Local mode,
     // Teleport, auto-connect, log files or desktop settings there.
@@ -1457,6 +1508,23 @@ export component MainWindow inherits Window {
     callback add_peer_code();
     callback copy_my_code();
     callback copy_invite_link(); // one page that carries the download and this code
+    // "Add a device or friend": the one-link invite sheet. A plain layout
+    // until the 0.6.0 frames exist. The engine makes the invite and waits
+    // for the answer; the sheet only shows it.
+    // The chip by the version line switches between the old view (0.5
+    // screens only) and the new view (with the sheets above), to compare.
+    in-out property<bool> new_view: true;
+    in-out property<bool> add_visible: false;
+    in-out property<bool> add_own_device: false;
+    in property<string> add_link: "";
+    in property<string> add_code: "";
+    in property<string> add_expires: "";
+    in property<int> add_open_count: 0;
+    callback add_open();
+    callback add_make(string, bool); // form "link" or "code", own device
+    callback add_copy_link();
+    callback add_cancel_invites();
+    callback add_join(string); // a pasted code or link
     callback create_room_pressed();
     callback join_room_pressed();
     callback connect_pressed();
@@ -1521,6 +1589,9 @@ export component MainWindow inherits Window {
     // the config key; KD_ResetSettings puts them back to their defaults).
     in-out property<bool> cfg_strict_mode: false;
     in-out property<bool> cfg_update_check: true;
+    // Start at login: the OS entry is the state (main.rs login_item).
+    in-out property<bool> cfg_login_item: false;
+    callback login_item_toggled(bool);
     in-out property<string> cfg_read_ahead_window_mb: "64";
     in-out property<string> cfg_prefetch_auto_mb: "0";
     in-out property<bool> cfg_prefetch_on_open: false;
@@ -1603,7 +1674,7 @@ export component MainWindow inherits Window {
     // capturing is true, with the header and the overlay hidden, and blurs
     // it off the UI thread (lib.rs install_backdrop).
     out property<bool> overlay_open: root.help_visible || root.settings_visible || root.feedback_visible
-        || root.save_contact_visible || root.fuse_offer_visible;
+        || root.save_contact_visible || root.fuse_offer_visible || root.request_kind != "";
     in-out property<bool> capturing: false;
     callback capture_backdrop();
     changed overlay_open => {
@@ -1661,6 +1732,9 @@ export component MainWindow inherits Window {
         }
         if (root.fuse_offer_visible) {
             root.fuse_offer_declined();
+        }
+        if (root.request_kind != "") {
+            root.request_set_aside(root.request_kind, root.request_key);
         }
     }
     function menu_pick(id: string) {
@@ -1794,8 +1868,14 @@ export component MainWindow inherits Window {
                 y: 43.61px;
                 height: 13px;
                 style: Theme.card-line;
+                width: 477.37px;
+                overflow: elide;
                 color: root.peer_code_error ? Theme.error : root.peer_code_added ? Theme.accent : Theme.muted;
-                text: root.peer_code_error ? "Invalid code. Check that you copied the full code from your friend."
+                // In Local mode the field takes an address, not a code.
+                text: root.peer_code_hint != "" ? root.peer_code_hint
+                    : root.peer_code_error && root.local_mode ? "Invalid address. Check the address shown on your friend's screen."
+                    : root.peer_code_error ? "Invalid code. Check that you copied the full code from your friend."
+                    : root.peer_code_added && root.local_mode ? "Friend's address added"
                     : root.peer_code_added ? "Friend's code added"
                     : root.local_mode ? "" : "Paste the code your friend sent you";
             }
@@ -1842,7 +1922,7 @@ export component MainWindow inherits Window {
                 width: 477.37px;
                 read-only: true;
                 text: root.local_mode
-                    ? (root.local_address != "" ? root.local_address : "No link-local address")
+                    ? (root.local_address != "" ? root.local_address : "No local network address found")
                     : root.my_code;
                 FieldAction {
                     width: root.local_mode ? code-field.button-width : 98px;
@@ -1852,14 +1932,21 @@ export component MainWindow inherits Window {
                     accessible-label: "Copy my code";
                     clicked => { root.copy_my_code(); }
                 }
-                // The invite link carries this code to the other person.
+                // New view: opens the one-link invite sheet. Old view: copies
+                // a link that carries this code.
                 if !root.local_mode: FieldAction {
                     x: 100px;
                     width: code-field.button-width - 100px;
                     dim: true;
                     text: "Invite link";
-                    accessible-label: "Copy invite link";
-                    clicked => { root.copy_invite_link(); }
+                    accessible-label: root.new_view ? "Add a device or friend" : "Copy invite link";
+                    clicked => {
+                        if (root.new_view) {
+                            root.add_open();
+                        } else {
+                            root.copy_invite_link();
+                        }
+                    }
                 }
             }
             if !root.local_mode: Label {
@@ -2095,7 +2182,7 @@ export component MainWindow inherits Window {
         }
 
         // Status and errors, under the right column.
-        if root.error_message != "": Label {
+        if root.error_message != "": SelectableLabel {
             x: parent.right-x;
             y: parent.notes-y;
             width: 201px;
@@ -2499,7 +2586,7 @@ export component MainWindow inherits Window {
             y: 0;
             width: settings.card-width;
             height: settings.card-height;
-            content-height: settings.advanced ? 1160px : 740px;
+            content-height: (settings.advanced ? 1160px : 740px) + (root.windows ? 30px : 0px);
 
         Label { x: 20px; y: 16px; height: 20px; style: Theme.heading-medium; text: "Settings"; }
 
@@ -2543,6 +2630,15 @@ export component MainWindow inherits Window {
                 }
             }
             Label { x: 48px; height: 24px; style: Theme.switch-label; color: Theme.switch-ink; text: "Encrypt identity with a passphrase"; }
+            // Start at login shares the row; it is off until turned on.
+            ToggleSwitch {
+                x: 290px;
+                y: 2px;
+                accessible-label: "Start at login";
+                checked <=> root.cfg_login_item;
+                toggled(val) => { root.login_item_toggled(val); }
+            }
+            Label { x: 338px; height: 24px; style: Theme.switch-label; color: Theme.switch-ink; text: "Start at login"; }
         }
 
         // Share read only
@@ -2669,6 +2765,24 @@ export component MainWindow inherits Window {
             }
             Label { x: 160px; height: 26px; style: Theme.small; color: Theme.faint; text: "The defaults suit most people."; }
         }
+
+        // Windows only: WinFsp's licence (its FLOSS exception) asks for this
+        // notice in the user interface; the line sits after the last row.
+        if root.windows: Rectangle {
+            x: 20px;
+            y: settings.advanced ? 1160px : 740px;
+            width: parent.width - 40px;
+            height: 26px;
+            Label { x: 0; height: 26px; style: Theme.small; color: Theme.faint; silent: true; text: "Teleport uses WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos"; }
+            SmallOutlineButton {
+                x: parent.width - 70px;
+                y: 0;
+                width: 70px;
+                text: "WinFsp";
+                accessible-label: "WinFsp notice";
+                clicked => { root.open_winfsp_page(); }
+            }
+        }
         if settings.advanced: Rectangle {
             x: 20px;
             y: 742px;
@@ -2697,10 +2811,17 @@ export component MainWindow inherits Window {
                 checked <=> root.cfg_strict_mode;
                 toggled(v) => { root.setting_changed("strict_mode", v ? "true" : "false"); }
             }
+            SmallOutlineButton {
+                x: parent.width - 96px;
+                y: 92px;
+                width: 96px;
+                text: "Check now";
+                clicked => { root.check_update_now(); }
+            }
             SettingSwitch {
                 x: 0;
                 y: 92px;
-                width: parent.width;
+                width: parent.width - 104px;
                 text: "Check for updates";
                 tip: "At start, ask keibidrop.com for the newest version number and show a notice when this one is older. One small request that carries nothing about you, and no effect on transfers. Turn it off on a computer that must not call out. Default: on. Takes effect at the next start.";
                 checked <=> root.cfg_update_check;
@@ -3123,6 +3244,72 @@ export component MainWindow inherits Window {
         }
     }
 
+    // A request or a file offer that waits for an answer. A click outside
+    // leaves it: only Accept or Decline answers.
+    if root.request_kind != "": request-card := Overlay {
+        visible: !root.capturing;
+        card-width: 380px;
+        card-height: 190px;
+        card-x: (root.width - 380px) / 2;
+        card-y: (root.height - 190px) / 2;
+        dismiss => { }
+
+        Label {
+            x: 20px;
+            y: 16px;
+            width: request-card.card-width - 40px;
+            height: 20px;
+            overflow: elide;
+            style: Theme.heading-medium;
+            text: root.request_title;
+        }
+        Label {
+            x: 20px;
+            y: 50px;
+            width: request-card.card-width - 40px;
+            wrap: word-wrap;
+            vertical-alignment: top;
+            style: Theme.label;
+            color: Theme.text-soft;
+            text: root.request_body;
+        }
+        if root.request_note != "": Label {
+            x: 20px;
+            y: 116px;
+            width: request-card.card-width - 40px;
+            height: 14px;
+            overflow: elide;
+            style: Theme.small;
+            color: Theme.error;
+            text: root.request_note;
+        }
+
+        PillButton {
+            x: 20px;
+            y: 138px;
+            width: Theme.dialog-button-width;
+            text: "Accept";
+            enabled: !root.request_busy;
+            clicked => {
+                root.request_busy = true;
+                root.request_note = "";
+                root.answer_request(root.request_kind, root.request_key, true);
+            }
+        }
+        PillButton {
+            x: 30px + self.width;
+            y: 138px;
+            width: Theme.dialog-button-width;
+            plain: true;
+            text: "Decline";
+            enabled: !root.request_busy;
+            clicked => {
+                root.request_busy = true;
+                root.answer_request(root.request_kind, root.request_key, false);
+            }
+        }
+    }
+
     // ============ GLOBAL: header, drawn above the overlays ============
 
     KeibiDropLogo {
@@ -3194,7 +3381,8 @@ export component MainWindow inherits Window {
             line: 1px;
             rest-ink: Theme.text;
             hover-ink: Theme.link;
-            accessible-label: root.overlay_open ? "Close" : "Quit";
+            // With a tray icon the X hides the window and KeibiDrop goes on.
+            accessible-label: root.overlay_open ? "Close" : root.tray_present ? "Close window" : "Quit";
             clicked => { root.close_or_quit(); }
         }
     }
@@ -3223,6 +3411,199 @@ export component MainWindow inherits Window {
 
     // Toast notification (bottom-center, all screens)
     // At least 280 wide, wider when the message needs it.
+    // Send with KeibiDrop: the queued names, the friends, Send and Cancel.
+    // Children measure from send-dialog.card-width and card-height: `parent` of
+    // an Overlay child is the whole window.
+    // The one-link invite sheet: who it is for, a link or a short code, the
+    // open invites, and a field for a code or link someone else sent.
+    if root.add_visible: add-sheet := Overlay {
+        heading: "Add a device or friend";
+        subheading: "Send the link or the code to one person.";
+        card-x: (root.width - self.card-width) / 2;
+        dismiss => { root.add_visible = false; }
+
+        Label { x: 24px; y: 20px; height: 20px; style: Theme.small; color: Theme.muted; silent: true; text: "Who is it for?"; }
+        OutlineButton {
+            x: 24px;
+            y: 44px;
+            text: "A friend";
+            accent: !root.add_own_device;
+            accessible-role: button;
+            accessible-label: "Invite a friend";
+            accessible-action-default => { self.clicked(); }
+            clicked => { root.add_own_device = false; }
+        }
+        OutlineButton {
+            x: 24px + 161px + 12px;
+            y: 44px;
+            text: "My own device";
+            accent: root.add_own_device;
+            accessible-role: button;
+            accessible-label: "Invite one of my own devices";
+            accessible-action-default => { self.clicked(); }
+            clicked => { root.add_own_device = true; }
+        }
+
+        PillButton {
+            x: 24px;
+            y: 100px;
+            text: "Copy link";
+            accessible-label: "Make an invite link and copy it";
+            clicked => { root.add_make("link", root.add_own_device); }
+        }
+        PillButton {
+            x: 24px + 161px + 12px;
+            y: 100px;
+            plain: true;
+            text: "Show code";
+            accessible-label: "Make a short invite code";
+            clicked => { root.add_make("code", root.add_own_device); }
+        }
+
+        if root.add_code != "": Label {
+            x: 24px;
+            y: 160px;
+            height: Theme.field-height;
+            style: Theme.title-wide;
+            color: Theme.text-strong;
+            text: root.add_code;
+        }
+        if root.add_code == "": link-field := Field {
+            x: 24px;
+            y: 160px;
+            width: add-sheet.card-width - 48px;
+            button-width: 98px;
+            read-only: true;
+            text: root.add_link != "" ? root.add_link : "Press Copy link or Show code.";
+            FieldAction {
+                width: link-field.button-width;
+                dim: true;
+                text: "Copy";
+                accessible-label: "Copy the invite link";
+                clicked => { root.add_copy_link(); }
+            }
+        }
+        Label {
+            x: 24px;
+            y: 208px;
+            height: 20px;
+            style: Theme.small;
+            color: Theme.faint;
+            text: (root.add_expires != "" ? "Expires " + root.add_expires + ". " : "")
+                + (root.add_open_count == 1 ? "1 invite open." : root.add_open_count > 1 ? root.add_open_count + " invites open." : "");
+        }
+        if root.add_open_count > 0: OutlineButton {
+            x: add-sheet.card-width - 24px - 161px;
+            y: 200px;
+            text: "Cancel invites";
+            accessible-role: button;
+            accessible-label: "Cancel every open invite";
+            accessible-action-default => { self.clicked(); }
+            clicked => { root.add_cancel_invites(); }
+        }
+
+        Label { x: 24px; y: 262px; height: 20px; style: Theme.small; color: Theme.muted; silent: true; text: "Got a code or a link from someone? Paste it here."; }
+        join-field := Field {
+            x: 24px;
+            y: 286px;
+            width: add-sheet.card-width - 48px;
+            button-width: 98px;
+            accepted => { root.add_join(self.text); }
+            FieldAction {
+                width: join-field.button-width;
+                text: "Join";
+                accessible-label: "Join with this code or link";
+                clicked => { root.add_join(join-field.text); }
+            }
+        }
+
+        OutlineButton {
+            x: 24px;
+            y: add-sheet.card-height - 24px - self.height;
+            text: "Close";
+            accessible-role: button;
+            accessible-label: "Close the invite sheet";
+            accessible-action-default => { self.clicked(); }
+            clicked => { root.add_visible = false; }
+        }
+    }
+
+    if root.send_visible && root.send_enabled: send-dialog := Overlay {
+        heading: "Send with KeibiDrop";
+        subheading: root.send_names.length == 1 ? "1 file queued" : root.send_names.length + " files queued";
+        card-x: (root.width - self.card-width) / 2;
+        dismiss => { root.send_cancel(); }
+
+        Label { x: 24px; y: 20px; height: 20px; style: Theme.small; color: Theme.muted; silent: true; text: "Files"; }
+        for name[i] in root.send_names: Label {
+            x: 24px;
+            y: 44px + i * 20px;
+            width: send-dialog.card-width - 48px;
+            height: 20px;
+            visible: i < 5;
+            overflow: elide;
+            style: Theme.caption;
+            color: Theme.text-strong;
+            accessible-role: text;
+            accessible-label: name;
+            text: name;
+        }
+        if root.send_names.length > 5: Label {
+            x: 24px; y: 144px; height: 20px; style: Theme.small; color: Theme.muted; silent: true;
+            text: "and " + (root.send_names.length - 5) + " more";
+        }
+
+        Label { x: 24px; y: 174px; height: 20px; style: Theme.small; color: Theme.muted; silent: true; text: root.contacts.length == 0 ? "No friends saved yet. Add a friend first, then send." : "Send to"; }
+        for c[i] in root.contacts: Rectangle {
+            x: 24px;
+            y: 198px + i * 32px;
+            width: send-dialog.card-width - 48px;
+            height: 28px;
+            visible: i < 4;
+            border-radius: Theme.radius;
+            background: root.send_selected == i ? Theme.accent : (row-touch.has-hover ? #ffffff14 : transparent);
+            accessible-role: button;
+            accessible-label: "Send to " + c.name;
+            accessible-action-default => { root.send_selected = i; }
+            Label {
+                x: 12px;
+                height: parent.height;
+                width: parent.width - 24px;
+                overflow: elide;
+                silent: true;
+                style: Theme.caption;
+                color: root.send_selected == i ? Theme.text : Theme.text-strong;
+                text: c.name;
+            }
+            row-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.send_selected = i; }
+            }
+        }
+
+        PillButton {
+            x: send-dialog.card-width - 24px - 161px;
+            y: send-dialog.card-height - 24px - self.height;
+            text: "Send";
+            accessible-label: "Send files";
+            enabled: root.send_selected >= 0 && root.send_selected < root.contacts.length;
+            clicked => {
+                if (root.send_selected >= 0 && root.send_selected < root.contacts.length) {
+                    root.send_confirm(root.contacts[root.send_selected].name);
+                }
+            }
+        }
+        OutlineButton {
+            x: 24px;
+            y: send-dialog.card-height - 24px - self.height;
+            text: "Cancel";
+            accessible-role: button;
+            accessible-label: "Cancel send";
+            accessible-action-default => { root.send_cancel(); }
+            clicked => { root.send_cancel(); }
+        }
+    }
+
     if root.toast_message != "": Box {
         kind: BoxKind.panel;
         x: (parent.width - self.width) / 2;
@@ -3239,6 +3620,15 @@ export component MainWindow inherits Window {
             color: Theme.text;
             text: root.toast_message;
         }
+
+        // A click copies the toast's text, so a long error can be pasted into
+        // a report. No look of its own.
+        TouchArea {
+            accessible-role: button;
+            accessible-label: "Copy this message";
+            accessible-action-default => { root.toast_clicked(); }
+            clicked => { root.toast_clicked(); }
+        }
     }
 
     // Version text, bottom right inside the box (all screens)
@@ -3248,6 +3638,21 @@ export component MainWindow inherits Window {
         style: Theme.chip;
         color: Theme.fainter;
         text: root.version_text;
+    }
+
+    // Old view or new view, left of the version text (all screens).
+    Chip {
+        x: version-line.x - self.width - 10px;
+        y: version-line.y + (version-line.height - self.height) / 2;
+        clickable: true;
+        text: root.new_view ? "New view" : "Old view";
+        accessible-role: button;
+        accessible-label: "Switch between the old view and the new view";
+        accessible-action-default => { self.clicked(); }
+        clicked => {
+            root.new_view = !root.new_view;
+            root.add_visible = false;
+        }
     }
 
     // Update offer, bottom left inside the box (all screens), set when a newer

@@ -6,7 +6,7 @@ Build and run **KEIBI**DROP from source.
 
 ## Prerequisites
 
-### 1. Go 1.24.3+
+### 1. Go 1.26.11+
 
 ```bash
 brew install go          # macOS

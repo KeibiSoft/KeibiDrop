@@ -107,3 +107,32 @@ func TestProviderRouting(t *testing.T) {
 		require.Equal(t, []string{"tcp.Read", "tcp.StreamFile", "tcp.Read"}, *calls)
 	})
 }
+
+// A near link keeps every call on TCP and falls back to the direct QUIC lane
+// only while TCP is dead. Before, a near link had no fallback: a TCP blip
+// stalled reads until the reconnect, with the QUIC lane up.
+func TestProviderRouting_NearLinkSpare(t *testing.T) {
+	ctx := context.Background()
+	setup := func(tcpDown bool) (*ImplFileStreamProvider, *[]string) {
+		calls := &[]string{}
+		return NewImplStreamProviderSpare(
+			fakeRouteCli{name: "tcp", fail: tcpDown, calls: calls},
+			fakeRouteCli{name: "quic", calls: calls},
+		), calls
+	}
+	sp, calls := setup(false)
+	_, err := sp.OpenRemoteFile(ctx, 1, "/f")
+	require.NoError(t, err)
+	_, err = sp.OpenRemoteFileBulk(ctx, 1, "/f")
+	require.NoError(t, err)
+	_, err = sp.StreamFile(ctx, "/f", 0)
+	require.NoError(t, err)
+	require.Equal(t, []string{"tcp.Read", "tcp.Read", "tcp.StreamFile"}, *calls, "TCP up: QUIC unused")
+
+	sp, calls = setup(true)
+	_, err = sp.OpenRemoteFile(ctx, 1, "/f")
+	require.NoError(t, err)
+	_, err = sp.OpenRemoteFileBulk(ctx, 1, "/f")
+	require.NoError(t, err)
+	require.Equal(t, []string{"tcp.Read", "quic.Read", "tcp.Read", "quic.Read"}, *calls, "TCP dead: both fall back")
+}

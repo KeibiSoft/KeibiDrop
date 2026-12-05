@@ -49,6 +49,13 @@ type FileEvent struct {
 	// BaseMtimeNs is the newest peer version the sender accepted when the edit
 	// session started. 0 means unknown; the receiver then keeps no conflict copy.
 	BaseMtimeNs int64
+	// Fresh: the friend cannot know the file from this side: it was made here,
+	// holds no friend version and had no announce queued. The notify worker
+	// sends nothing for a file made and deleted in one debounce window.
+	Fresh bool
+	// Unannounced, with Fresh on a REMOVE_FILE: no announce of the file was
+	// ever queued.
+	Unannounced bool
 }
 
 // FileStreamProvider is a factory for RemoteFileStream and StreamFile.
@@ -111,4 +118,11 @@ type BatchFrameReceiver interface {
 // An older peer surfaces ErrBatchUnsupported at the first Recv, not at open.
 type BatchReader interface {
 	ReadBatch(ctx context.Context, paths []string, maxBytes uint64) (BatchFrameReceiver, error)
+}
+
+// BatchHeadReader marks providers that can ask for only the first
+// maxFileBytes of each file of a batch (a head). A peer that predates the cap
+// sends whole files, so the caller keeps what it asked for and drops the rest.
+type BatchHeadReader interface {
+	ReadBatchHeads(ctx context.Context, paths []string, maxBytes, maxFileBytes uint64) (BatchFrameReceiver, error)
 }

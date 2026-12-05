@@ -12,11 +12,11 @@ import (
 	"time"
 
 	bindings "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
+	"github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/logic/service"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 	synctracker "github.com/KeibiSoft/KeibiDrop/pkg/sync-tracker"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
-	"github.com/winfsp/cgofuse/fuse"
 )
 
 // persistFlushBatch bounds how many scanned files wait in memory before a
@@ -106,6 +106,8 @@ func (kd *KeibiDrop) ScanAndShareSaveDir(ctx context.Context) (int, error) {
 			logger.Warn("Peer processed only part of an announce batch",
 				"sent", len(batchReqs), "processed", resp.Processed)
 		}
+		// Seed the shared-file watcher with what the friend has now.
+		kd.seedShareWatch(batchFiles...)
 		announced += len(batchReqs)
 		pendingPersist = append(pendingPersist, batchFiles...)
 		batchFiles = batchFiles[:0]

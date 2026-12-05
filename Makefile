@@ -41,6 +41,11 @@ build-kd:
 build-kdmcp:
 	go build -trimpath -ldflags="-s -w $(LDFLAGS)" -o kdmcp$(EXE) ./cmd/kdmcp
 
+# kdlink is the agent mailbox KeibiDrop carries (cmd/kdlink/README.md). It links
+# no engine and no cgo, so one plain build serves every platform.
+build-kdlink:
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.Version=$(VERSION)" -o kdlink$(EXE) ./cmd/kdlink
+
 build-static-rust-bridge:
 	go build -ldflags="$(LDFLAGS)" -buildmode=c-archive -o libkeibidrop.a ./rustbridge
 
@@ -60,7 +65,30 @@ build-rust-windows: protoc build-static-rust-bridge
 	mkdir -p rust/target/release
 	cp rust/target/$(RUST_WINDOWS_TARGET)/release/keibidrop-rust.exe rust/target/release/keibidrop-rust.exe
 
-build-all: build-rust build-cli build-kd build-kdmcp
+# Windows 11's first-level Explorer entry, "Send with KeibiDrop": a COM DLL
+# (rust/explorer-command), copied next to the window so the signing step
+# signs it with the executables.
+build-explorer-command:
+	cd rust/explorer-command && cargo build --release --target $(RUST_WINDOWS_TARGET)
+	mkdir -p rust/target/release
+	cp rust/explorer-command/target/$(RUST_WINDOWS_TARGET)/release/keibidrop_explorer_command.dll rust/target/release/keibidrop_explorer_command.dll
+
+# The sparse package that declares that entry (installer/windows/appx), for
+# installer/windows/build.sh. MAKEAPPX is the Windows SDK's makeappx.exe. The
+# package version is the app version in four numbers (0.6.0-beta.1 -> 0.6.0.0).
+MAKEAPPX ?= makeappx.exe
+APPX_VERSION = $(shell printf '%s' '$(VERSION)' | sed -E 's/^v?([0-9]+\.[0-9]+\.[0-9]+).*$$/\1.0/')
+
+package-explorer-menu: $(DIST)
+	rm -rf $(DIST)/explorer-menu
+	mkdir -p $(DIST)/explorer-menu/Assets
+	cp installer/windows/appx/Assets/*.png $(DIST)/explorer-menu/Assets/
+	sed 's/$${VERSION}/$(APPX_VERSION)/' installer/windows/appx/AppxManifest.xml > $(DIST)/explorer-menu/AppxManifest.xml
+	# Git Bash would rewrite /o, /d and /p as paths (as for ISCC in build.sh).
+	MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$(MAKEAPPX)" pack /o /d "$(DIST)/explorer-menu" /p "$(DIST)/keibidrop-explorer-menu.msix" /nv
+	rm -rf $(DIST)/explorer-menu
+
+build-all: build-rust build-cli build-kd build-kdmcp build-kdlink
 
 # Cross-compile for macOS arm64 (from Intel) or x86_64 (from arm64)
 # Usage: make cross-macos CROSS_ARCH=arm64   (from Intel Mac, target M1/M2)
@@ -120,14 +148,16 @@ test:
 # -race. Covers the Release async-notify race, the handle-reuse and
 # prefetch-rename guards, the SecureConn double-close race, the
 # onRekeyNeeded session-nil race, and the peer-path/read-size input guards.
+# The timeout is per package: under -race the slowest packages take over two
+# minutes on a fast desktop, so a small CI runner needs the 600 s.
 test-race:
-	go test -race -count=1 -timeout 180s ./pkg/filesystem/ ./pkg/session/ ./pkg/logic/common/ ./pkg/logic/service/
+	go test -race -count=1 -timeout 600s ./pkg/filesystem/ ./pkg/session/ ./pkg/logic/common/ ./pkg/logic/service/ ./pkg/codec/
 
 # Unit suites outside ./tests that no other lane runs (identity, service,
-# crypto, discovery, config, CLI, mobile bindings). Keychain suites
-# self-skip on runners without a keychain.
+# crypto and the rest). Keychain suites skip without a keychain; the Nautilus
+# extension's Python tests run in their own CI job, with keibifs.
 test-pkgs:
-	go test -count=1 -timeout 300s ./pkg/identity/ ./pkg/logic/service/ ./pkg/crypto/ ./pkg/discovery/ ./internal/testkit/ ./cmd/kd/ ./internal/fp/ ./pkg/config/ ./pkg/sync-tracker/ ./pkg/feedback/ ./mobile/ ./cmd/kdmcp/
+	go test -count=1 -timeout 300s -skip '^TestNautilusExtension$$' ./pkg/identity/ ./pkg/logic/service/ ./pkg/crypto/ ./pkg/discovery/ ./internal/testkit/ ./cmd/kd/ ./internal/fp/ ./pkg/config/ ./pkg/sync-tracker/ ./pkg/feedback/ ./mobile/ ./cmd/kdmcp/ ./cmd/cli/ ./pkg/codec/ ./cmd/kdlink/ ./internal/kdlink/... ./internal/wallclock/ ./internal/seam/ ./pkg/tokens/ ./pkg/types/ ./pkg/transport/rtc/ ./rustbridge/ ./integrations/linux/
 
 # Headless Slint UI tests: real ui.slint, no engine, no display. Needs
 # libkeibidrop.a (make build-static-rust-bridge) for linking only.
@@ -205,6 +235,7 @@ package-macos: $(DIST)
 	cp keibidrop-cli $(DIST)/dmg-staging/KeibiDrop.app/Contents/MacOS/
 	cp kd $(DIST)/dmg-staging/KeibiDrop.app/Contents/MacOS/
 	cp kdmcp $(DIST)/dmg-staging/KeibiDrop.app/Contents/MacOS/
+	cp kdlink $(DIST)/dmg-staging/KeibiDrop.app/Contents/MacOS/
 	cp assets/icons/keibidrop.icns $(DIST)/dmg-staging/KeibiDrop.app/Contents/Resources/keibidrop.icns
 	sed 's/VERSION_PLACEHOLDER/$(VERSION)/g' assets/Info.plist.tmpl > $(DIST)/dmg-staging/KeibiDrop.app/Contents/Info.plist
 	# Sign .app bundle if CODESIGN_IDENTITY is set
@@ -235,6 +266,7 @@ package-tar: $(DIST)
 	cp keibidrop-cli $(DIST)/tar-staging/keibidrop-$(VERSION)/
 	cp kd $(DIST)/tar-staging/keibidrop-$(VERSION)/
 	cp kdmcp $(DIST)/tar-staging/keibidrop-$(VERSION)/
+	cp kdlink $(DIST)/tar-staging/keibidrop-$(VERSION)/
 	cp README.md LICENSE $(DIST)/tar-staging/keibidrop-$(VERSION)/
 	cd $(DIST)/tar-staging && tar czf ../keibidrop-$(VERSION)-$(GOOS)-$(GOARCH).tar.gz keibidrop-$(VERSION)/
 	rm -rf $(DIST)/tar-staging
@@ -247,13 +279,15 @@ package-deb: $(DIST)
 	@echo "Created .deb in $(DIST)/"
 
 # Windows .zip — contains kd.exe + keibidrop-cli.exe + keibidrop.exe + README + LICENSE
-# WinFsp is NOT bundled — it's a Chocolatey dependency and installed separately.
+# The zip carries no WinFsp: it is the secondary download for people who want
+# the bare files. The installer (installer/windows/build.sh) bundles WinFsp.
 package-windows: $(DIST)
 	@echo "Packaging Windows zip for $(GOARCH)..."
 	mkdir -p $(DIST)/win-staging
 	cp kd.exe $(DIST)/win-staging/ 2>/dev/null || cp kd $(DIST)/win-staging/kd.exe
 	cp keibidrop-cli.exe $(DIST)/win-staging/ 2>/dev/null || cp keibidrop-cli $(DIST)/win-staging/keibidrop-cli.exe
 	cp kdmcp.exe $(DIST)/win-staging/ 2>/dev/null || cp kdmcp $(DIST)/win-staging/kdmcp.exe
+	cp kdlink.exe $(DIST)/win-staging/ 2>/dev/null || cp kdlink $(DIST)/win-staging/kdlink.exe
 	cp rust/target/release/keibidrop-rust.exe $(DIST)/win-staging/keibidrop.exe 2>/dev/null || true
 	cp README.md LICENSE LICENSING.md $(DIST)/win-staging/
 ifeq ($(GOOS),windows)
@@ -306,9 +340,9 @@ docker-image:
 
 package-choco: $(DIST)
 	@echo "Packaging Chocolatey .nupkg ($(VERSION))..."
-	$(eval WIN_ZIP := $(DIST)/keibidrop-$(VERSION)-windows-$(GOARCH).zip)
-	$(eval SHA256 := $(shell shasum -a 256 $(WIN_ZIP) 2>/dev/null | cut -d' ' -f1))
-	@test -n "$(SHA256)" || (echo "ERROR: $(WIN_ZIP) not found — run 'make package-windows' first" && exit 1)
+	$(eval WIN_SETUP := $(DIST)/keibidrop-$(VERSION)-windows-$(GOARCH)-setup.exe)
+	$(eval SHA256 := $(shell shasum -a 256 $(WIN_SETUP) 2>/dev/null | cut -d' ' -f1))
+	@test -n "$(SHA256)" || (echo "ERROR: $(WIN_SETUP) not found — build it first: installer/windows/build.sh $(VERSION)" && exit 1)
 	VERSION=$(VERSION) envsubst '$$VERSION' < choco/keibidrop.nuspec.tmpl > $(DIST)/keibidrop.nuspec
 	mkdir -p $(DIST)/tools
 	TAG=v$(VERSION) SEMVER=$(VERSION) SHA256=$(SHA256) envsubst '$$TAG$$SEMVER$$SHA256' < choco/tools/chocolateyinstall.ps1.tmpl > $(DIST)/tools/chocolateyinstall.ps1
@@ -323,11 +357,14 @@ checksums: $(DIST)
 
 # Local choco install/uninstall test — validates the package before pushing.
 # Requires: make package-choco first. Runs elevated (UAC prompt).
+# CHOCO_SOURCE is the Windows path of $(DIST), for example C:\src\KeibiDrop\dist.
+CHOCO_SOURCE ?=
 test-choco: package-choco
+	@test -n "$(CHOCO_SOURCE)" || { echo "test-choco: set CHOCO_SOURCE to the Windows path of $(DIST)"; exit 1; }
 	@echo "=== Testing Chocolatey package locally ==="
 	@echo "Installing keibidrop from local nupkg..."
 	powershell.exe -Command "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList \
-	  '-NoProfile -Command \"choco install keibidrop -s C:\\Users\\milam\\Desktop\\code\\KeibiDrop\\dist -y --force 2>&1 | Tee-Object C:\\temp\\choco_test.log; \
+	  '-NoProfile -Command \"choco install keibidrop -s $(CHOCO_SOURCE) -y --force 2>&1 | Tee-Object C:\\temp\\choco_test.log; \
 	  Write-Host \\\"--- Verifying binaries ---\\\"; \
 	  if (Get-Command keibidrop-cli.exe -ErrorAction SilentlyContinue) { keibidrop-cli.exe --version } else { Write-Host \\\"FAIL: keibidrop-cli.exe not in PATH\\\" }; \
 	  Write-Host \\\"--- Uninstalling ---\\\"; \
@@ -445,6 +482,11 @@ endif
 # Rust UI (FUSE toggle is in the UI, no need for NO_FUSE env)
 run-alice:
 	KEIBIDROP_CONFIG_DIR=$(HOME)/.config/keibidrop-alice TO_MOUNT_PATH=$(ALICE_MOUNT) KEIBIDROP_RELAY=$(RELAY) BRIDGE_ADDR=$(BRIDGE) INBOUND_PORT=26001 OUTBOUND_PORT=26002 bash $(SCRIPTS)/example_run_rust_ui_nofuse.sh
+# Alice as an app bundle (~/Applications/KeibiDrop-dev.app), so the Finder's
+# "Send with KeibiDrop" and kd:// links reach her. Use it in place of run-alice.
+run-alice-app:
+	KEIBIDROP_RELAY=$(RELAY) BRIDGE_ADDR=$(BRIDGE) bash $(SCRIPTS)/alice_app.sh
+	open $(HOME)/Applications/KeibiDrop-dev.app
 run-bob:
 	KEIBIDROP_CONFIG_DIR=$(HOME)/.config/keibidrop-bob TO_MOUNT_PATH=$(BOB_MOUNT) KEIBIDROP_RELAY=$(RELAY) BRIDGE_ADDR=$(BRIDGE) INBOUND_PORT=26003 OUTBOUND_PORT=26004 bash $(SCRIPTS)/example_run_rust_ui.sh
 
@@ -496,6 +538,7 @@ help:
 	@echo ""
 	@echo "Run (dev):                    Alice=26001/26002  Bob=26003/26004"
 	@echo "  make run-alice              Rust UI, Alice (FUSE toggle in UI)"
+	@echo "  make run-alice-app          Rust UI, Alice as an app (Finder service, kd:// links)"
 	@echo "  make run-bob                Rust UI, Bob   (FUSE toggle in UI)"
 	@echo "  make run-cli-alice          Go CLI, Alice"
 	@echo "  make run-cli-bob            Go CLI, Bob"
@@ -516,6 +559,7 @@ help:
 	@echo "  make package-tar            .tar.gz archive"
 	@echo "  make package-deb            .deb package (needs nfpm)"
 	@echo "  make package-windows        .zip for Windows"
+	@echo "  make package-explorer-menu  Windows 11 Explorer menu package (needs MAKEAPPX)"
 	@echo "  make package-choco          Chocolatey .nupkg"
 	@echo "  make checksums              SHA256SUMS for dist/"
 	@echo ""
@@ -574,11 +618,11 @@ android-deploy: build-android
 	adb shell am force-stop com.keibisoft.keibidrop
 	adb shell am start -n com.keibisoft.keibidrop/.MainActivity
 
-.PHONY: build-cli build-kd build-kdmcp build-static-rust-bridge build-rust build-rust-windows build-all \
+.PHONY: build-cli build-kd build-kdmcp build-kdlink build-static-rust-bridge build-rust build-rust-windows build-explorer-command package-explorer-menu build-all \
         test test-race lint sec install-proto protoc rust-bindings slint-preview \
         package-macos package-tar package-deb package-windows package-choco package-mcpb \
         checksums clean-dist clean \
-        run-alice run-bob \
+        run-alice run-alice-app run-bob \
         run-cli-alice run-cli-bob \
         run-kd-alice run-kd-bob \
         run-bridge-alice run-bridge-bob run-bridge-alice-fuse run-bridge-bob-fuse \

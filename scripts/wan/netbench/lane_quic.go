@@ -19,7 +19,9 @@ import (
 	"github.com/KeibiSoft/KeibiDrop/pkg/transport"
 )
 
-// benchKey is a fixed key: the lane prices AEAD framing cost, not key secrecy.
+// benchKey is a fixed lane key: the lane prices AEAD framing cost, not key secrecy. Each
+// conn salts it (session.NewLaneConn), as a product lane conn does, so trials never share a
+// key and the measured first frame carries the same salt header.
 var benchKey = func() []byte {
 	k := make([]byte, 32)
 	for i := range k {
@@ -45,7 +47,7 @@ func quicAccept(ln net.Listener, spec *TrialSpec, timeout time.Duration) (net.Co
 		if r.err != nil {
 			return nil, r.err
 		}
-		return wrapSecure(r.c, spec, session.NoncePrefixInbound), nil
+		return wrapSecure(r.c, spec, session.NoncePrefixInbound)
 	case <-time.After(timeout):
 		return nil, fmt.Errorf("quic accept timeout")
 	}
@@ -80,7 +82,7 @@ func quicDial(addr string, spec *TrialSpec) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return wrapSecure(c, spec, session.NoncePrefixOutbound), nil
+	return wrapSecure(c, spec, session.NoncePrefixOutbound)
 }
 
 // connectedPC lets quic.Transport drive a connected UDP socket: WriteTo becomes
@@ -99,9 +101,14 @@ func (c connectedPC) SetDeadline(t time.Time) error             { return c.uc.Se
 func (c connectedPC) SetReadDeadline(t time.Time) error         { return c.uc.SetReadDeadline(t) }
 func (c connectedPC) SetWriteDeadline(t time.Time) error        { return c.uc.SetWriteDeadline(t) }
 
-func wrapSecure(c net.Conn, spec *TrialSpec, prefix uint32) net.Conn {
+func wrapSecure(c net.Conn, spec *TrialSpec, prefix uint32) (net.Conn, error) {
 	if spec.Lane != "quic-secure" {
-		return c
+		return c, nil
 	}
-	return session.NewSecureConn(c, benchKey, kbc.SupportedCiphers()[0], prefix)
+	sc, err := session.NewLaneConn(c, benchKey, kbc.SupportedCiphers()[0], prefix)
+	if err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("lane conn: %w", err)
+	}
+	return sc, nil
 }

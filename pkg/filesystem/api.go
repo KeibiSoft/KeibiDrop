@@ -18,8 +18,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 type FS struct {
@@ -30,9 +30,19 @@ type FS struct {
 	// OnSlowFetch fires when one demand fetch held a reader for longer than
 	// SlowFetchNotice. The session decides what that means for its link.
 	OnSlowFetch func(waited time.Duration)
+	// LinkRTT is the session's round-trip time, 0 while unknown. The warm
+	// batch scales its heads by it (warm_siblings.go).
+	LinkRTT func() time.Duration
+	// LaneGen is the session's lane generation: it changes when a lane comes
+	// up or goes down, and an open pool moves to the current lanes on its next
+	// read.
+	LaneGen *atomic.Uint64
 	// OnLowDisk fires once per crossing when the save folder's disk drops under
 	// LowDiskFloor (low true) or has space again (low false).
 	OnLowDisk func(low bool, free uint64)
+	// OnCaseClash fires once per name that stays out of the mount because an
+	// entry differs from it only by case and the save folder ignores case.
+	OnCaseClash func(path, existing string)
 
 	// Collab sync options (set from env before Mount).
 	PrefetchOnOpen    bool   // If true, Open() fetches the whole file and writes it to local disk.
@@ -211,9 +221,13 @@ func (fs *FS) Mount(mountPoint string, isSecond bool, downloadPath string) error
 	root.Root = root
 	root.TieBreakPeerWins.Store(fs.TieBreakPeerWins.Load())
 	root.warmDisabled = os.Getenv("KEIBIDROP_WARM_SIBLINGS") == "0"
+	root.warmHeadsOn = os.Getenv("KEIBIDROP_WARM_HEADS") == "1"
 	root.SetCallbacks(fs.OnLocalChange, fs.OpenStreamProvider)
 	root.SetOnSlowFetch(fs.OnSlowFetch)
+	root.SetLinkRTT(fs.LinkRTT)
+	root.SetLaneGen(fs.LaneGen)
 	root.SetOnLowDisk(fs.OnLowDisk)
+	root.SetOnCaseClash(fs.OnCaseClash)
 	fs.ctxMu.Lock()
 	ctx := fs.ctx
 	fs.ctxMu.Unlock()
@@ -226,6 +240,7 @@ func (fs *FS) Mount(mountPoint string, isSecond bool, downloadPath string) error
 	}
 
 	host := winfuse.NewFileSystemHost(root)
+	host.SetOpWatchdog(fs.newOpWatchdog()) // no call keeps a program frozen (stuck_mount.go)
 	host.SetCapReaddirPlus(true)
 	host.SetUseIno(true)
 	hostDone := make(chan struct{})
@@ -235,7 +250,7 @@ func (fs *FS) Mount(mountPoint string, isSecond bool, downloadPath string) error
 
 	// Its own context: CancelInFlight replaces fs.ctx while the mount stays.
 	// A platform without a file manager refresh starts nothing.
-	if flush := fs.platformRefresh(cleanMountPoint); flush != nil {
+	if flush := fs.platformRefresh(SharePath(cleanMountPoint)); flush != nil {
 		refresh := newFileManagerRefresher(flush)
 		refresh.logger = fs.logger
 		refreshCtx, stopRefresh := context.WithCancel(context.Background())
@@ -257,7 +272,17 @@ func (fs *FS) Mount(mountPoint string, isSecond bool, downloadPath string) error
 		}
 	}
 
-	opts := getMountOptions(fs.AutoCache)
+	// The shared files show under the root's one folder on every platform
+	// (share.go), so the volume root never changes after the mount.
+	opts := append(getMountOptions(fs.AutoCache), "-o", "topfolder="+ShareFolder)
+
+	// The host's Notify drops the kernel's caches of a path a friend changed or
+	// removed, on a backend that implements it (FSKit); kernel_cache.go falls
+	// back to libfuse for changes when it reports false.
+	setKernelNotify(host)
+	defer setKernelNotify(nil)
+	setKernelTop("/" + ShareFolder)
+	defer setKernelTop("")
 
 	fs.logger.Warn("FUSE Mount calling host.Mount", "cleanMountPoint", cleanMountPoint, "opts", opts)
 	ok, err := hostMount(func() bool { return host.Mount(cleanMountPoint, opts) })
@@ -396,7 +421,10 @@ func (fs *FS) RefreshCallbacks() {
 	}
 	root.SetCallbacks(fs.OnLocalChange, fs.OpenStreamProvider)
 	root.SetOnSlowFetch(fs.OnSlowFetch)
+	root.SetLinkRTT(fs.LinkRTT)
+	root.SetLaneGen(fs.LaneGen)
 	root.SetOnLowDisk(fs.OnLowDisk)
+	root.SetOnCaseClash(fs.OnCaseClash)
 	fs.ctxMu.Lock()
 	ctx := fs.ctx
 	fs.ctxMu.Unlock()
