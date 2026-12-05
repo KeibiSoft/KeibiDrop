@@ -2939,6 +2939,7 @@ func (d *Dir) prefetchRange(f *File, pool *StreamPool, cacheFD *os.File, bitmap 
 	rangeCtx, stopRange := context.WithCancel(ctx)
 	defer stopRange()
 	var queue []*windowFetch // issued and not landed, oldest first
+	spans := 0               // spans issued: consecutive ones take alternate bulk lanes
 	failed := false
 	// land waits for the oldest span and lands it. After a failure it only
 	// releases the span's waiters, who fetch on demand, and cancels the rest.
@@ -2974,6 +2975,7 @@ func (d *Dir) prefetchRange(f *File, pool *StreamPool, cacheFD *os.File, bitmap 
 		f.noteLanded()
 		f.finishFetch(w.bf, nil) // release waiters after the bytes are in cache
 	}
+blocks:
 	for b := fromBlock; b < toBlock && !failed; b++ {
 		if ctx.Err() != nil {
 			break // shutdown or a seek cancelled this now-stale range
@@ -2995,26 +2997,40 @@ func (d *Dir) prefetchRange(f *File, pool *StreamPool, cacheFD *os.File, bitmap 
 		if bitmap.HasRange(blockStart, int(end-blockStart)) {
 			continue // already cached
 		}
-		if !d.fetchAllowed() {
-			break // The disk is under the floor; a read that needs the block meets the guard itself.
-		}
-		if pool.gen.Load() != d.lanes() {
-			// The lanes changed (a reconnect): the window leaves the lanes this
-			// pool has, which may be the fallback, for the session's current ones.
-			movedFrom = blockStart
-			break
-		}
-		// Own the units of the block nobody holds yet, past the leading ones
-		// that landed or that a reader is fetching; a later unit owned or
-		// landed ends the range (the rest is theirs).
-		bf, leader, from, owned := f.beginWindowSpan(blockStart, end, d.fetchUnit(), bitmap)
-		if !leader {
-			continue // every missing unit of this block is already being fetched
-		}
-		d.raPrefetchCalls.Add(1) // observability: blocks actually fetched by read-ahead
-		queue = append(queue, startWindowFetch(rangeCtx, pool, bf, from, owned))
-		if len(queue) >= windowDepth || from < head+ra {
-			land()
+		// The block goes out in spans the link can land in spanLandTarget: a
+		// whole block on a fast link, down to one unit on a slow one, so a read
+		// that meets a span in flight never waits long for it.
+		span := d.windowSpan()
+		for spanStart := blockStart; spanStart < end && !failed; spanStart += span {
+			if ctx.Err() != nil {
+				break blocks
+			}
+			spanEnd := min(spanStart+span, end)
+			if bitmap.HasRange(spanStart, int(spanEnd-spanStart)) {
+				continue // already cached
+			}
+			if !d.fetchAllowed() {
+				break blocks // The disk is under the floor; a read that needs the block meets the guard itself.
+			}
+			if pool.gen.Load() != d.lanes() {
+				// The lanes changed (a reconnect): the window leaves the lanes this
+				// pool has, which may be the fallback, for the session's current ones.
+				movedFrom = spanStart
+				break blocks
+			}
+			// Own the units of the span nobody holds yet, past the leading ones
+			// that landed or that a reader is fetching; a later unit owned or
+			// landed ends the range (the rest is theirs).
+			bf, leader, from, owned := f.beginWindowSpan(spanStart, spanEnd, d.fetchUnit(), bitmap)
+			if !leader {
+				continue // every missing unit of this span is already being fetched
+			}
+			d.raPrefetchCalls.Add(1) // observability: spans actually fetched by read-ahead
+			queue = append(queue, startWindowFetch(rangeCtx, pool, spans, bf, from, owned, d.noteDelivery))
+			spans++
+			if len(queue) >= windowDepth || from < head+ra {
+				land()
+			}
 		}
 	}
 	for len(queue) > 0 {
@@ -3067,14 +3083,19 @@ type windowResult struct {
 	err  error
 }
 
-// startWindowFetch fetches [from, owned) on the bulk lanes in the background.
-// The result channel is buffered, so the fetch never blocks on its reader.
-func startWindowFetch(ctx context.Context, pool *StreamPool, bf *blockFetch, from, owned int64) *windowFetch {
+// startWindowFetch fetches [from, owned) on bulk lane lane in the background and
+// reports what landed to delivered. The result channel is buffered, so the fetch
+// never blocks on its reader. No timer: the fetch ends when it lands, when ctx
+// ends (a seek, the range stopping; readAtLane then ends its lane at once), or
+// when the session's connection goes and takes the stream with it.
+func startWindowFetch(ctx context.Context, pool *StreamPool, lane int, bf *blockFetch, from, owned int64, delivered func(int, time.Duration)) *windowFetch {
 	w := &windowFetch{bf: bf, from: from, done: make(chan windowResult, 1)}
 	go func() {
-		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		data, err := pool.ReadAtBulk(rctx, from, owned-from)
+		start := time.Now()
+		data, err := pool.readAtLane(ctx, lane, from, owned-from)
+		if err == nil && delivered != nil {
+			delivered(len(data), fetchTook.Load()(start))
+		}
 		w.done <- windowResult{data: data, err: err}
 	}()
 	return w
@@ -3844,10 +3865,12 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 			}
 			// Read the aligned block from the stream pool with a timeout.
 			ctx, cancel := context.WithTimeout(d.Ctx(), 10*time.Second)
+			attemptStart := time.Now()
 			data, readErr = pool.ReadAt(ctx, fetchStart, fetchLen)
 			cancel()
 
 			if readErr == nil {
+				d.noteDelivery(len(data), fetchTook.Load()(attemptStart))
 				break // Success.
 			}
 

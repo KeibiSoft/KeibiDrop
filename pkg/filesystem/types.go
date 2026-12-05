@@ -222,9 +222,16 @@ type Dir struct {
 	ReadAheadWindowBlocks int
 
 	// raPrefetchCalls counts read-ahead prefetch calls for observability: one per
-	// block the read head crosses, not one per read. Tests assert the count stays
-	// proportional to blocks, not to the number of small reads.
+	// span the window fetches (a whole block on a fast link, windowSpan), not one
+	// per read. Tests assert the count stays proportional to blocks, not to the
+	// number of small reads.
 	raPrefetchCalls atomic.Int64
+
+	// linkRate is what the link delivers to one fetch, in bytes per second: a
+	// running average of the fetches that landed (noteDelivery), kept on the
+	// root. windowSpan sizes the read-ahead spans from it. 0 until a fetch of
+	// at least rateSampleMin has landed.
+	linkRate atomic.Uint64
 
 	RemoteFilesLock sync.RWMutex
 	RemoteFiles     map[string]*File

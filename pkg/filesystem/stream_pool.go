@@ -79,19 +79,70 @@ func (p *StreamPool) ReadAt(ctx context.Context, offset int64, size int64) ([]by
 
 // ReadAtBulk serves a predicted fetch, the read-ahead window, on the
 // provider's bulk lane: a miss the reader waits on never queues behind a
-// 16 MiB window fetch on one stream, and on a split session the QUIC lane
-// stays with the miss while the window rides TCP. Consecutive blocks take
-// alternate lanes. A provider without the lane serves the fetch from the pool.
+// window fetch on one stream, and on a split session the QUIC lane stays with
+// the miss while the window rides TCP. Consecutive blocks take alternate lanes.
+// A provider without the lane serves the fetch from the pool. The window itself
+// calls readAtLane with its own count of spans, so spans smaller than a block
+// alternate too.
 func (p *StreamPool) ReadAtBulk(ctx context.Context, offset int64, size int64) ([]byte, error) {
-	lane := int(offset/ReadAheadBlock) % bulkLanes
-	if s, opens := p.bulkStream(lane); s != nil {
+	return p.readAtLane(ctx, int(offset/ReadAheadBlock)%bulkLanes, offset, size)
+}
+
+// readAtLane is ReadAtBulk on a lane the caller picked. When ctx ends first (a
+// seek, the window's range stopping) the lane's stream is ended, because a
+// stream cannot drop one request: the transfer stops at once and the link is
+// free for the read that waits. The next window fetch opens a new lane. A
+// cancel is not a failure: the pool keeps its lanes' route.
+func (p *StreamPool) readAtLane(ctx context.Context, lane int, offset int64, size int64) ([]byte, error) {
+	lane %= bulkLanes
+	s, opens := p.bulkStream(lane)
+	if s == nil {
+		return p.ReadAt(ctx, offset, size)
+	}
+	type result struct {
+		data []byte
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
 		data, err := s.ReadAt(ctx, offset, size)
-		if err != nil {
+		done <- result{data, err}
+	}()
+	finish := func(r result) ([]byte, error) {
+		if r.err != nil {
 			p.dropBulk(opens)
 		}
-		return data, err
+		return r.data, r.err
 	}
-	return p.ReadAt(ctx, offset, size)
+	select {
+	case r := <-done:
+		return finish(r)
+	case <-ctx.Done():
+		select {
+		case r := <-done: // it landed as the cancel came: keep the bytes
+			return finish(r)
+		default:
+		}
+		p.endBulkLane(lane, s)
+		return nil, ctx.Err()
+	}
+}
+
+// endBulkLane ends lane if it still holds s: its context first, so a fetch in
+// flight on it returns at once, then its Close.
+func (p *StreamPool) endBulkLane(lane int, s types.RemoteFileStream) {
+	p.mu.Lock()
+	var stop context.CancelFunc
+	if p.bulk[lane] == s {
+		stop = p.bulkStop[lane]
+		p.bulk[lane], p.bulkStop[lane] = nil, nil
+	}
+	p.mu.Unlock()
+	if stop == nil {
+		return // already ended or replaced: the fetch ends with that
+	}
+	stop()
+	_ = s.Close()
 }
 
 // dropBulk closes the window lanes opened before a failed fetch began (opens):
