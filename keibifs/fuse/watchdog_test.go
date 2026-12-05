@@ -15,7 +15,7 @@ type fakeClock struct {
 	t  time.Time
 }
 
-func (c *fakeClock) now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+func (c *fakeClock) now() int64 { c.mu.Lock(); defer c.mu.Unlock(); return c.t.UnixNano() }
 func (c *fakeClock) add(d time.Duration) {
 	c.mu.Lock()
 	c.t = c.t.Add(d)
@@ -50,8 +50,8 @@ func newTestWatchdog() (*OpWatchdog, *fakeClock, *watchLog) {
 // the abort age, however many checks run after.
 func TestOpWatchdog_AStuckCallAbortsOnce(t *testing.T) {
 	w, clk, log := newTestWatchdog()
-	done := w.begin("read")
-	defer done()
+	slot := w.begin(opRead)
+	defer w.end(slot)
 
 	clk.add(9 * time.Second)
 	w.check()
@@ -78,9 +78,9 @@ func TestOpWatchdog_AStuckCallAbortsOnce(t *testing.T) {
 func TestOpWatchdog_CallsThatEndInTimeNeverAbort(t *testing.T) {
 	w, clk, log := newTestWatchdog()
 	for range 1000 {
-		done := w.begin("getattr")
+		slot := w.begin(opGetattr)
 		clk.add(5 * time.Second)
-		done()
+		w.end(slot)
 		w.check()
 	}
 	if w.inFlight() != 0 {
@@ -94,7 +94,7 @@ func TestOpWatchdog_CallsThatEndInTimeNeverAbort(t *testing.T) {
 // A nil watchdog, as on a host without one, costs nothing and records nothing.
 func TestOpWatchdog_NilIsANoOp(t *testing.T) {
 	var w *OpWatchdog
-	w.begin("read")()
+	w.end(w.begin(opRead))
 	w.Stop()
 }
 

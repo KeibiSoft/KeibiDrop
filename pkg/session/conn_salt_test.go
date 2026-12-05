@@ -461,7 +461,9 @@ func editHandshake(t *testing.T, wire []byte, edit func(*PeerHandshakeMessage)) 
 	require.NoError(t, err)
 	out := make([]byte, lengthHeaderSize, lengthHeaderSize+len(body))
 	binary.BigEndian.PutUint32(out, uint32(len(body))) //nolint:gosec // G115: small test payload
-	return append(out, body...)
+	out = append(out, body...)
+	// What followed the message stays: a version-2 dialer's key confirmation.
+	return append(out, wire[lengthHeaderSize+n:]...)
 }
 
 // deliverHandshake sends wire to acceptor's inbound handshake. It returns acceptor's inbound

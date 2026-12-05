@@ -174,6 +174,25 @@ var (
 
 // Default is the process governor: the real clocks, the host's logical CPUs
 // and power reader, the budget from BudgetEnv when it is set.
+// NewPinnedGovernor returns a governor that packs every frame worth packing,
+// whatever the host is doing: its clock stands still, it reads no process
+// clock and it always sees mains power, so no CPU, power or link guard ever
+// holds a frame. Tests and tools that must produce packed frames use it. A
+// session uses Default, whose guards follow the machine: under the race
+// detector, after a few large encodes, Default's CPU guard sent a test's
+// fixture frames raw (experiments/2026-12-06-codec-race-order).
+func NewPinnedGovernor() *Governor {
+	still := time.Unix(0, 0)
+	return newGovernor(governorConfig{
+		cpus:        1,
+		budget:      1e9, // cores: no share ever reaches it
+		now:         func() time.Time { return still },
+		cpu:         func() (time.Duration, bool) { return 0, false },
+		power:       func() Power { return PowerMains },
+		inlinePower: true,
+	})
+}
+
 func Default() *Governor {
 	defaultOnce.Do(func() {
 		var c governorConfig

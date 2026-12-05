@@ -24,6 +24,7 @@ type StreamPool struct {
 
 	provider  types.FileStreamProvider
 	ctx       context.Context
+	cancel    context.CancelFunc // Close ends every wait on the pool's streams with it, before any lock.
 	inode     uint64
 	path      string
 	mu        sync.Mutex
@@ -47,10 +48,12 @@ const bulkLanes = 2
 // NewStreamPool opens n parallel gRPC streams for the given file.
 // On partial failure, it closes the already-open streams.
 func NewStreamPool(provider types.FileStreamProvider, ctx context.Context, inode uint64, path string, n int) (*StreamPool, error) {
+	ctx, cancel := context.WithCancel(ctx) // the pool's own: Close cancels it first
 	streams := make([]types.RemoteFileStream, n)
 	for i := range streams {
 		s, err := provider.OpenRemoteFile(ctx, inode, path)
 		if err != nil {
+			cancel()
 			for j := 0; j < i; j++ {
 				_ = streams[j].Close()
 			}
@@ -58,7 +61,7 @@ func NewStreamPool(provider types.FileStreamProvider, ctx context.Context, inode
 		}
 		streams[i] = s
 	}
-	return &StreamPool{streams: streams, size: n, provider: provider, ctx: ctx, inode: inode, path: path}, nil
+	return &StreamPool{streams: streams, size: n, provider: provider, ctx: ctx, cancel: cancel, inode: inode, path: path}, nil
 }
 
 // ReadAt routes the request to a stream selected by read-ahead block index.
@@ -158,6 +161,14 @@ func (p *StreamPool) bulkStream(lane int) (types.RemoteFileStream, uint64) {
 
 // Close closes all streams in the pool.
 func (p *StreamPool) Close() error {
+	// End every wait on the pool's streams first. A request stuck on a friend that
+	// stopped reading (a gRPC Send under flow control) holds its stream's lock, and
+	// a stream's Close needs that lock. Cancelling takes no lock, so Close never
+	// waits on the network, whatever lock its caller holds: Rename and the unmount
+	// drain call it under OpenMapLock, which every FUSE call needs.
+	if p.cancel != nil {
+		p.cancel()
+	}
 	p.mu.Lock()
 	p.closed = true
 	bulk, stops := p.bulk, p.bulkStop
@@ -168,10 +179,10 @@ func (p *StreamPool) Close() error {
 		if s == nil {
 			continue
 		}
+		stops[i]() // the lane's wait ends before its Close
 		if err := s.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
-		stops[i]()
 	}
 	for _, s := range p.streams {
 		if err := s.Close(); err != nil && firstErr == nil {

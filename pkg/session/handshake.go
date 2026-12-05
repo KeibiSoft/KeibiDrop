@@ -60,7 +60,9 @@ const (
 	// key per seed wrap, and the dialer's whole message bound into the keys. A dialer
 	// sends it only to a friend known to take it, from its registration or an earlier
 	// handshake; every other friend gets version 1.
-	CapHS2 = "hs2"
+	// The string is "hs2c": version 2 with the key confirmation. The "hs2" of 24a24e0 sent no
+	// confirmation and never shipped; a build that still says "hs2" gets version 1 from this one.
+	CapHS2 = "hs2c"
 )
 
 // Device kinds carried in "kind". Anything else decodes as unknown (empty).
@@ -526,25 +528,33 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 		return err
 	}
 
-	session.PeerPubKeys = peerKeys
-	session.PeerPort = msg.OutboundPort
-	session.PeerIsPersistent = msg.Persistent
-	session.PeerSupportsKeyUpdate = msg.KeyUpdate
-	session.PeerInboundBlocked = msg.InboundBlocked
-	session.PeerMixedLegs = msg.MixedLegs
-	session.PeerReverseLeg = msg.ReverseLeg
-	session.CipherMu.Lock()
-	session.CipherSuite = suite
-	session.CipherMu.Unlock()
-	session.SetPeerInfo(version, msg.Caps, msg.Name, msg.Kind)
-	session.SetPeerBoot(msg.Boot)
-	logger.Info("Cipher adopted", "suite", suite, "peer-version", version, "peer-caps", msg.Caps, "peer-kind", CleanPeerKind(msg.Kind), "hardware-aes", kbc.HasHardwareAES())
-	session.SEKInbound = inboundKey
-	session.SEKInboundQUIC = quicInboundKey
-
-	// No user confirmation step here yet: the registered fingerprint is the
-	// trust.
-	logger.Info("Peer fingerprint verified", "peer-port", session.PeerPort)
+	// What the handshake tells this session. Version 2 holds all of it until the
+	// dialer's first frame proves it holds the key (the key confirmation below):
+	// a stranger who sends a friend's public keys with seeds of its own then
+	// changes nothing here. Version 1 applies it at once, as 0.5.x expects.
+	apply := func() {
+		session.PeerPubKeys = peerKeys
+		session.PeerPort = msg.OutboundPort
+		session.PeerIsPersistent = msg.Persistent
+		session.PeerSupportsKeyUpdate = msg.KeyUpdate
+		session.PeerInboundBlocked = msg.InboundBlocked
+		session.PeerMixedLegs = msg.MixedLegs
+		session.PeerReverseLeg = msg.ReverseLeg
+		session.CipherMu.Lock()
+		session.CipherSuite = suite
+		session.CipherMu.Unlock()
+		session.SetPeerInfo(version, msg.Caps, msg.Name, msg.Kind)
+		session.SetPeerBoot(msg.Boot)
+		logger.Info("Cipher adopted", "suite", suite, "peer-version", version, "peer-caps", msg.Caps, "peer-kind", CleanPeerKind(msg.Kind), "hardware-aes", kbc.HasHardwareAES())
+		session.SEKInbound = inboundKey
+		session.SEKInboundQUIC = quicInboundKey
+		// No user confirmation step here yet: the registered fingerprint is the
+		// trust.
+		logger.Info("Peer fingerprint verified", "peer-port", session.PeerPort)
+	}
+	if !v2 {
+		apply()
+	}
 
 	// A joiner that keeps this leg needs to know we took it, and we need to know it
 	// is still there before we keep it (see mixedLegAck).
@@ -577,13 +587,20 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 	// makes this side write under a key it wrote under before.
 	var secure *SecureConn
 	if salted {
-		secure, err = newAcceptorSaltedConn(conn, session.SEKInbound, suite, func() { pinSalted(computed) })
+		secure, err = newAcceptorSaltedConn(conn, inboundKey, suite, func() { pinSalted(computed) })
 		if err != nil {
 			logger.Error("Failed to salt the inbound conn", "error", err)
 			return err
 		}
 	} else {
-		secure = NewSecureConn(conn, session.SEKInbound, suite, NoncePrefixInbound)
+		secure = NewSecureConn(conn, inboundKey, suite, NoncePrefixInbound)
+	}
+	if v2 {
+		if err := secure.readKeyConfirmation(); err != nil {
+			logger.Warn("The dialer's first frame did not open; its handshake changes nothing", "error", err)
+			return fmt.Errorf("%w: %v", ErrKeyNotConfirmed, err)
+		}
+		apply()
 	}
 	if session.Session == nil {
 		session.Session = &SessionSockets{}
@@ -630,6 +647,12 @@ type keyExchangeMessage struct {
 	// current joiner stops with ErrPeerBusy; an older one fails on the missing
 	// keys.
 	Busy bool `json:"busy,omitempty"`
+	// Version and Caps let the first handshake of a LAN pairing be version 2
+	// (CapHS2). Plaintext and unauthenticated: a stripped cap only means version
+	// 1, which an attacker on the LAN can force anyway; the handshake binds its
+	// own caps. Older builds leave them out.
+	Version int      `json:"version,omitempty"`
+	Caps    []string `json:"caps,omitempty"`
 }
 
 // keyDecision follows the keys when both key messages carry Confirm: whether
@@ -712,6 +735,8 @@ func exchangeKeysLocal(session *Session, conn net.Conn, isInitiator, store bool)
 		},
 		Port:    session.DefaultInboundPort,
 		Confirm: true,
+		Version: ProtocolVersion,
+		Caps:    OwnCaps(),
 	}
 	lr := &io.LimitedReader{R: conn, N: MaxKeyExchangeBytes + 1}
 	ks := &LocalKeyStream{conn: conn, dec: json.NewDecoder(lr)}
@@ -857,6 +882,9 @@ func storePeerKeysFromExchange(session *Session, logger *slog.Logger, msg keyExc
 	}
 	session.PeerPubKeys = peerKeys
 	session.PeerPort = msg.Port
+	if msg.Version > 0 {
+		session.SetPeerCaps(msg.Version, msg.Caps) // what the first handshake may use
+	}
 	// Pin the peer's fingerprint here, not at the PQC handshake. The bridge room
 	// token hashes ExpectedPeerFingerprint, and while it still read "TOFU" each
 	// side hashed its own fingerprint with that word: two rooms, never paired
@@ -1051,6 +1079,15 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 	// Upgrade to SecureConn. Dialer role -> outbound nonce prefix. It writes with the key its
 	// fresh seeds made, and reads the acceptor behind a salt header if the acceptor salts.
 	secure := newDialerConn(conn, session.SEKOutbound, suite)
+	if v2 {
+		// The key confirmation: one empty frame, the first of this conn, in the same
+		// flight as the handshake. The acceptor applies nothing of the handshake
+		// until it opens, and it costs no round trip.
+		if _, err := secure.Write(nil); err != nil {
+			_ = conn.Close()
+			return fmt.Errorf("write key confirmation: %w", err)
+		}
+	}
 	if session.Session == nil {
 		session.Session = &SessionSockets{}
 	}

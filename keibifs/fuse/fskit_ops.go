@@ -5,7 +5,6 @@ package fuse
 
 import (
 	"hash/fnv"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -117,28 +116,12 @@ func (b *bridge) attrOf(a *wire.Attr, st *Stat_t, id, parent uint64) wire.AttrMa
 	return statMask
 }
 
-// fskitOpLabels names FSKit ops for the watchdog, built once so a call costs no
-// allocation.
-var fskitOpLabels = func() (t [64]string) {
-	for i := range t {
-		t[i] = "fskit-op-" + strconv.Itoa(i)
-	}
-	return t
-}()
-
-func fskitOpLabel(op wire.Op) string {
-	if int(op) < len(fskitOpLabels) {
-		return fskitOpLabels[op]
-	}
-	return "fskit-op"
-}
-
 // handle answers one request and publishes the reply. A panic carrying a
 // fuse.Error becomes that errno, any other panic EIO, as in cgofuse.
 func (b *bridge) handle(s *fskit.Slot) {
 	op := s.Op()
 	if op != wire.OpWaitInvalidate && b.host != nil { // a long poll waits by design
-		defer b.host.watch.begin(fskitOpLabel(op))()
+		defer b.host.watch.end(b.host.watch.begin(opFSKit + opCode(op%64)))
 	}
 	used := (s.ReqVar() + 7) &^ 7
 	errno := int32(0)

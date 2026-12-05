@@ -300,6 +300,16 @@ func (s *Session) PeerInfo() (version int, caps []string, name, kind string) {
 
 // PeerHas reports whether the peer advertised the capability. False for a
 // 0.5.0 or 0.5.1 peer, which advertises none, and before any flight was read.
+// SetPeerCaps records the friend's protocol version and caps without touching
+// its name or kind: the Local key exchange knows only these.
+func (s *Session) SetPeerCaps(version int, caps []string) {
+	clean := cleanPeerCaps(caps)
+	s.peerInfoMu.Lock()
+	s.PeerVersion = version
+	s.PeerCaps = clean
+	s.peerInfoMu.Unlock()
+}
+
 func (s *Session) PeerHas(capability string) bool {
 	s.peerInfoMu.RLock()
 	defer s.peerInfoMu.RUnlock()

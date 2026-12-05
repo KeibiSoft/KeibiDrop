@@ -678,6 +678,9 @@ func (s *SecureConn) Read(p []byte) (int, error) {
 
 	s.keyMu.RLock()
 	msg, err := s.r.Read()
+	for err == nil && len(msg) == 0 { // an empty frame carries no data (the key confirmation)
+		msg, err = s.r.Read()
+	}
 	s.keyMu.RUnlock()
 	if err != nil {
 		s.notePeerGone(err)
@@ -691,6 +694,21 @@ func (s *SecureConn) Read(p []byte) (int, error) {
 	}
 	s.bytesRecv.Add(uint64(n)) //nolint:gosec // G115: n is non-negative copy count
 	return n, nil
+}
+
+// readKeyConfirmation reads the dialer's first frame of a version-2 handshake:
+// it must open under the key and be empty. Under the handshake's deadline.
+func (s *SecureConn) readKeyConfirmation() error {
+	s.keyMu.RLock()
+	msg, err := s.r.Read()
+	s.keyMu.RUnlock()
+	if err != nil {
+		return err
+	}
+	if len(msg) != 0 {
+		return fmt.Errorf("first frame carries %d bytes, want the empty key confirmation", len(msg))
+	}
+	return nil
 }
 
 func (s *SecureConn) Write(p []byte) (int, error) {

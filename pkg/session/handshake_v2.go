@@ -19,6 +19,11 @@ const HandshakeV2 = 2
 // dialer sends a newer one only to a friend that advertised it.
 var ErrUnknownHandshake = errors.New("unknown handshake version")
 
+// ErrKeyNotConfirmed refuses a version-2 handshake whose dialer's first frame
+// did not open under the derived key: a forged or changed handshake. Nothing of
+// it reached the session.
+var ErrKeyNotConfirmed = errors.New("handshake key not confirmed by the dialer's first frame")
+
 // seedUnwrap opens one X25519 seed wrap: kbc.X25519Decapsulate for version 1,
 // kbc.UnwrapSeedX25519 for version 2.
 type seedUnwrap func(wrapped []byte, recipientPriv *ecdh.PrivateKey, senderPub *ecdh.PublicKey) ([]byte, error)

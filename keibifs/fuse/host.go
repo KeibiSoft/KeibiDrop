@@ -152,7 +152,7 @@ func hostGetattr(path0 *c_char, stat0 *c_fuse_stat_t, fi0 *c_struct_fuse_file_in
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("getattr")()
+	defer hh.watch.end(hh.watch.begin(opGetattr))
 	path := c_GoString(path0)
 	stat := &Stat_t{}
 	fifh := ^uint64(0)
@@ -168,7 +168,7 @@ func hostReadlink(path0 *c_char, buff0 *c_char, size0 c_size_t) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("readlink")()
+	defer hh.watch.end(hh.watch.begin(opReadlink))
 	path := c_GoString(path0)
 	errc, rslt := fsop.Readlink(path)
 	buff := (*[maxwidth]byte)(unsafe.Pointer(buff0))
@@ -184,7 +184,7 @@ func hostMknod(path0 *c_char, mode0 c_fuse_mode_t, dev0 c_fuse_dev_t) (errc0 c_i
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("mknod")()
+	defer hh.watch.end(hh.watch.begin(opMknod))
 	path := c_GoString(path0)
 	errc := fsop.Mknod(path, uint32(mode0), uint64(dev0))
 	return c_int(errc)
@@ -194,7 +194,7 @@ func hostMkdir(path0 *c_char, mode0 c_fuse_mode_t) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("mkdir")()
+	defer hh.watch.end(hh.watch.begin(opMkdir))
 	path := c_GoString(path0)
 	errc := fsop.Mkdir(path, uint32(mode0))
 	return c_int(errc)
@@ -204,7 +204,7 @@ func hostUnlink(path0 *c_char) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("unlink")()
+	defer hh.watch.end(hh.watch.begin(opUnlink))
 	path := c_GoString(path0)
 	errc := fsop.Unlink(path)
 	return c_int(errc)
@@ -214,7 +214,7 @@ func hostRmdir(path0 *c_char) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("rmdir")()
+	defer hh.watch.end(hh.watch.begin(opRmdir))
 	path := c_GoString(path0)
 	errc := fsop.Rmdir(path)
 	return c_int(errc)
@@ -224,7 +224,7 @@ func hostSymlink(target0 *c_char, newpath0 *c_char) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("symlink")()
+	defer hh.watch.end(hh.watch.begin(opSymlink))
 	target, newpath := c_GoString(target0), c_GoString(newpath0)
 	errc := fsop.Symlink(target, newpath)
 	return c_int(errc)
@@ -234,7 +234,7 @@ func hostRename(oldpath0 *c_char, newpath0 *c_char, flags c_uint32_t) (errc0 c_i
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("rename")()
+	defer hh.watch.end(hh.watch.begin(opRename))
 	oldpath, newpath := c_GoString(oldpath0), c_GoString(newpath0)
 	intf, ok := fsop.(FileSystemRename3)
 	if ok {
@@ -254,7 +254,7 @@ func hostLink(oldpath0 *c_char, newpath0 *c_char) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("link")()
+	defer hh.watch.end(hh.watch.begin(opLink))
 	oldpath, newpath := c_GoString(oldpath0), c_GoString(newpath0)
 	errc := fsop.Link(oldpath, newpath)
 	return c_int(errc)
@@ -264,7 +264,7 @@ func hostChmod(path0 *c_char, mode0 c_fuse_mode_t, fi0 *c_struct_fuse_file_info)
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("chmod")()
+	defer hh.watch.end(hh.watch.begin(opChmod))
 	path := c_GoString(path0)
 	intf, ok := fsop.(FileSystemChmod3)
 	if ok {
@@ -284,7 +284,7 @@ func hostChown(path0 *c_char, uid0 c_fuse_uid_t, gid0 c_fuse_gid_t, fi0 *c_struc
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("chown")()
+	defer hh.watch.end(hh.watch.begin(opChown))
 	path := c_GoString(path0)
 	intf, ok := fsop.(FileSystemChown3)
 	if ok {
@@ -304,7 +304,7 @@ func hostTruncate(path0 *c_char, size0 c_fuse_off_t, fi0 *c_struct_fuse_file_inf
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("truncate")()
+	defer hh.watch.end(hh.watch.begin(opTruncate))
 	path := c_GoString(path0)
 	fifh := ^uint64(0)
 	if nil != fi0 {
@@ -318,7 +318,7 @@ func hostOpen(path0 *c_char, fi0 *c_struct_fuse_file_info) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("open")()
+	defer hh.watch.end(hh.watch.begin(opOpen))
 	path := c_GoString(path0)
 	intf, ok := fsop.(FileSystemOpenEx)
 	if ok {
@@ -342,7 +342,7 @@ func hostRead(path0 *c_char, buff0 *c_char, size0 c_size_t, ofst0 c_fuse_off_t,
 	defer recoverAsErrno(&nbyt0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("read")()
+	defer hh.watch.end(hh.watch.begin(opRead))
 	path := c_GoString(path0)
 	buff := (*[maxwidth]byte)(unsafe.Pointer(buff0))
 	nbyt := fsop.Read(path, buff[:size0], int64(ofst0), uint64(fi0.fh))
@@ -354,7 +354,7 @@ func hostWrite(path0 *c_char, buff0 *c_char, size0 c_size_t, ofst0 c_fuse_off_t,
 	defer recoverAsErrno(&nbyt0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("write")()
+	defer hh.watch.end(hh.watch.begin(opWrite))
 	path := c_GoString(path0)
 	buff := (*[maxwidth]byte)(unsafe.Pointer(buff0))
 	nbyt := fsop.Write(path, buff[:size0], int64(ofst0), uint64(fi0.fh))
@@ -365,7 +365,7 @@ func hostStatfs(path0 *c_char, stat0 *c_fuse_statvfs_t) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("statfs")()
+	defer hh.watch.end(hh.watch.begin(opStatfs))
 	path := c_GoString(path0)
 	stat := &Statfs_t{}
 	errc := fsop.Statfs(path, stat)
@@ -381,7 +381,7 @@ func hostFlush(path0 *c_char, fi0 *c_struct_fuse_file_info) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("flush")()
+	defer hh.watch.end(hh.watch.begin(opFlush))
 	path := c_GoString(path0)
 	errc := fsop.Flush(path, uint64(fi0.fh))
 	return c_int(errc)
@@ -391,7 +391,7 @@ func hostRelease(path0 *c_char, fi0 *c_struct_fuse_file_info) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("release")()
+	defer hh.watch.end(hh.watch.begin(opRelease))
 	path := c_GoString(path0)
 	errc := fsop.Release(path, uint64(fi0.fh))
 	return c_int(errc)
@@ -401,7 +401,7 @@ func hostFsync(path0 *c_char, datasync c_int, fi0 *c_struct_fuse_file_info) (err
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("fsync")()
+	defer hh.watch.end(hh.watch.begin(opFsync))
 	path := c_GoString(path0)
 	errc := fsop.Fsync(path, 0 != datasync, uint64(fi0.fh))
 	if -ENOSYS == errc {
@@ -415,7 +415,7 @@ func hostSetxattr(path0 *c_char, name0 *c_char, buff0 *c_char, size0 c_size_t,
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("setxattr")()
+	defer hh.watch.end(hh.watch.begin(opSetxattr))
 	path := c_GoString(path0)
 	name := c_GoString(name0)
 	buff := (*[maxwidth]byte)(unsafe.Pointer(buff0))
@@ -427,7 +427,7 @@ func hostGetxattr(path0 *c_char, name0 *c_char, buff0 *c_char, size0 c_size_t) (
 	defer recoverAsErrno(&nbyt0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("getxattr")()
+	defer hh.watch.end(hh.watch.begin(opGetxattr))
 	path := c_GoString(path0)
 	name := c_GoString(name0)
 	errc, rslt := fsop.Getxattr(path, name)
@@ -448,7 +448,7 @@ func hostListxattr(path0 *c_char, buff0 *c_char, size0 c_size_t) (nbyt0 c_int) {
 	defer recoverAsErrno(&nbyt0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("listxattr")()
+	defer hh.watch.end(hh.watch.begin(opListxattr))
 	path := c_GoString(path0)
 	buff := (*[maxwidth]byte)(unsafe.Pointer(buff0))
 	size := int(size0)
@@ -476,7 +476,7 @@ func hostRemovexattr(path0 *c_char, name0 *c_char) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("removexattr")()
+	defer hh.watch.end(hh.watch.begin(opRemovexattr))
 	path := c_GoString(path0)
 	name := c_GoString(name0)
 	errc := fsop.Removexattr(path, name)
@@ -487,7 +487,7 @@ func hostOpendir(path0 *c_char, fi0 *c_struct_fuse_file_info) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("opendir")()
+	defer hh.watch.end(hh.watch.begin(opOpendir))
 	path := c_GoString(path0)
 	errc, rslt := fsop.Opendir(path)
 	if -ENOSYS == errc {
@@ -502,7 +502,7 @@ func hostReaddir(path0 *c_char, buff0 unsafe.Pointer, fill0 c_fuse_fill_dir_t, o
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("readdir")()
+	defer hh.watch.end(hh.watch.begin(opReaddir))
 	path := c_GoString(path0)
 	fill := func(name1 string, stat1 *Stat_t, off1 int64) bool {
 		name := c_CString(name1)
@@ -524,7 +524,7 @@ func hostReleasedir(path0 *c_char, fi0 *c_struct_fuse_file_info) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("releasedir")()
+	defer hh.watch.end(hh.watch.begin(opReleasedir))
 	path := c_GoString(path0)
 	errc := fsop.Releasedir(path, uint64(fi0.fh))
 	return c_int(errc)
@@ -534,7 +534,7 @@ func hostFsyncdir(path0 *c_char, datasync c_int, fi0 *c_struct_fuse_file_info) (
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("fsyncdir")()
+	defer hh.watch.end(hh.watch.begin(opFsyncdir))
 	path := c_GoString(path0)
 	errc := fsop.Fsyncdir(path, 0 != datasync, uint64(fi0.fh))
 	if -ENOSYS == errc {
@@ -585,7 +585,7 @@ func hostAccess(path0 *c_char, mask0 c_int) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("access")()
+	defer hh.watch.end(hh.watch.begin(opAccess))
 	path := c_GoString(path0)
 	errc := fsop.Access(path, uint32(mask0))
 	return c_int(errc)
@@ -595,7 +595,7 @@ func hostCreate(path0 *c_char, mode0 c_fuse_mode_t, fi0 *c_struct_fuse_file_info
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("create")()
+	defer hh.watch.end(hh.watch.begin(opCreate))
 	path := c_GoString(path0)
 	intf, ok := fsop.(FileSystemOpenEx)
 	if ok {
@@ -630,7 +630,7 @@ func hostFtruncate(path0 *c_char, size0 c_fuse_off_t, fi0 *c_struct_fuse_file_in
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("ftruncate")()
+	defer hh.watch.end(hh.watch.begin(opFtruncate))
 	path := c_GoString(path0)
 	errc := fsop.Truncate(path, int64(size0), uint64(fi0.fh))
 	return c_int(errc)
@@ -641,7 +641,7 @@ func hostFgetattr(path0 *c_char, stat0 *c_fuse_stat_t,
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("fgetattr")()
+	defer hh.watch.end(hh.watch.begin(opFgetattr))
 	path := c_GoString(path0)
 	stat := &Stat_t{}
 	errc := fsop.Getattr(path, stat, uint64(fi0.fh))
@@ -653,7 +653,7 @@ func hostUtimens(path0 *c_char, tmsp0 *c_fuse_timespec_t, fi0 *c_struct_fuse_fil
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("utimens")()
+	defer hh.watch.end(hh.watch.begin(opUtimens))
 	path := c_GoString(path0)
 	tmsp := [2]Timespec{}
 	if nil == tmsp0 {
@@ -686,7 +686,7 @@ func hostGetpath(path0 *c_char, buff0 *c_char, size0 c_size_t,
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("getpath")()
+	defer hh.watch.end(hh.watch.begin(opGetpath))
 	intf, ok := fsop.(FileSystemGetpath)
 	if !ok {
 		return -c_int(ENOSYS)
@@ -710,7 +710,7 @@ func hostSetchgtime(path0 *c_char, tmsp0 *c_fuse_timespec_t) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("setchgtime")()
+	defer hh.watch.end(hh.watch.begin(opSetchgtime))
 	intf, ok := fsop.(FileSystemSetchgtime)
 	if !ok {
 		// say we did it!
@@ -727,7 +727,7 @@ func hostSetcrtime(path0 *c_char, tmsp0 *c_fuse_timespec_t) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("setcrtime")()
+	defer hh.watch.end(hh.watch.begin(opSetcrtime))
 	intf, ok := fsop.(FileSystemSetcrtime)
 	if !ok {
 		// say we did it!
@@ -744,7 +744,7 @@ func hostChflags(path0 *c_char, flags c_uint32_t) (errc0 c_int) {
 	defer recoverAsErrno(&errc0)
 	hh := hostHandleGet(c_fuse_get_context().private_data)
 	fsop := hh.fsop
-	defer hh.watch.begin("chflags")()
+	defer hh.watch.end(hh.watch.begin(opChflags))
 	intf, ok := fsop.(FileSystemChflags)
 	if !ok {
 		// say we did it!

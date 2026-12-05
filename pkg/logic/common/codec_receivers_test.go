@@ -21,6 +21,11 @@ import (
 	"google.golang.org/grpc"
 )
 
+// fixtureGovernor packs every fixture frame whatever the tests before left on
+// the process-wide governor: on Default, under -race, its CPU guard sent the
+// fixtures raw (experiments/2026-12-06-codec-race-order).
+var fixtureGovernor = codec.NewPinnedGovernor()
+
 var aliceDecodes = codec.Policy{Peer: codec.Set(0).With(codec.Zstd1).With(codec.Zero)}
 
 // tenMiBLog is 10 MiB of log lines, so that every chunk packs.
@@ -36,7 +41,7 @@ func tenMiBLog() []byte {
 // packedFramesOf is framesOf as a sender with the codec on streams them: one
 // packer per file, one Pack per message.
 func packedFramesOf(data []byte, from, to uint64) []*bindings.StreamFileResponse {
-	pk := codec.NewPacker(nil, aliceDecodes, "bob.log", data[:64])
+	pk := codec.NewPacker(fixtureGovernor, aliceDecodes, "bob.log", data[:64])
 	var out []*bindings.StreamFileResponse
 	for off := from; off < to; off += uint64(config.BlockSize) {
 		end := min(off+uint64(config.BlockSize), to)
@@ -113,7 +118,7 @@ func (s *fakeCodecReadStream) CloseSend() error { return nil }
 // filesystem as the bytes it asked for, and one that arrives as data as is.
 func TestRemoteFileStream_ReadAtUnpacksFrames(t *testing.T) {
 	data := tenMiBLog()
-	pk := codec.NewPacker(nil, aliceDecodes, "bob.log", data[:64])
+	pk := codec.NewPacker(fixtureGovernor, aliceDecodes, "bob.log", data[:64])
 	stream := &fakeCodecReadStream{answer: func(req *bindings.ReadRequest) *bindings.ReadResponse {
 		d, frames := pk.Pack(data[req.Offset:req.Offset+uint64(req.Size)], codec.KindProbe)
 		return &bindings.ReadResponse{Data: d, Frames: frames}
@@ -156,7 +161,7 @@ func (s *fakeBatchStream) Recv() (*bindings.ReadBatchResponse, error) {
 
 func TestBatchFrameReceiver_UnpacksFrames(t *testing.T) {
 	data := tenMiBLog()[:300<<10]
-	pk := codec.NewPacker(nil, aliceDecodes, "bob.log", data[:64])
+	pk := codec.NewPacker(fixtureGovernor, aliceDecodes, "bob.log", data[:64])
 	d, frames := pk.Pack(data, codec.KindBatch)
 	require.Empty(t, d)
 	r := &implBatchFrameReceiver{stream: &fakeBatchStream{msgs: []*bindings.ReadBatchResponse{

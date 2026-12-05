@@ -2,112 +2,211 @@
 // Copyright (c) 2026 KeibiSoft S.R.L.
 
 // ABOUTME: The op watchdog: no file system call keeps its caller waiting forever.
-// ABOUTME: Past the abort age the host ends the session, which fails every pending call.
+// ABOUTME: Lock-free, allocation-free slots on the hot path; a once-a-second scan reports.
 
 package fuse
 
 import (
+	"math/rand/v2"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // OpWatchdog bounds how long one file system call may run. The kernel holds the
 // calling program until this process answers. On Linux nothing else ends that
 // wait, and the limits of macFUSE and WinFsp are long, so one call stuck in this
-// process can freeze every program that touches the mount, Finder and Explorer
-// included. A call older than the warn age is reported once (onSlow). A call
-// older than the abort age calls onAbort once, which must end the session (an
-// unmount): the kernel then fails every pending call, on every platform, and no
-// program stays frozen on the mount.
+// process can freeze every program that touches the mount. A call older than the
+// warn age is reported once (onSlow). A call that was reported and is older than
+// the abort age calls onAbort once, which releases the mount where that frees
+// the callers.
+//
+// It is the one timer the file system keeps, as a last line of defence: it
+// changes no other logic. Every call pays one begin and one end on the hot path:
+// a free slot claimed by compare-and-swap and cleared after, with no lock and no
+// allocation (BenchmarkOpWatchdog_BeginEnd).
 type OpWatchdog struct {
-	warn, abort time.Duration
+	warn, abort int64 // nanoseconds
 	onSlow      func(op string, age time.Duration)
 	onAbort     func(op string, age time.Duration)
-	now         func() time.Time
+	now         func() int64 // monotonic nanoseconds; a test sets its own
 
-	mu       sync.Mutex
-	next     uint64
-	inflight map[uint64]*watchedCall
-	aborted  bool
+	slots   [watchSlots]watchSlot
+	aborted atomic.Bool
 
 	stop     chan struct{}
 	stopOnce sync.Once
 }
 
-type watchedCall struct {
-	op     string
-	start  time.Time
-	warned bool
+// watchSlots bounds the calls watched at once; past it a call runs unwatched.
+// libfuse, WinFsp and FSKit run far fewer calls in parallel.
+const watchSlots = 512
+
+// watchSlot is one call in flight: start is 0 when the slot is free. op holds
+// the opCode, and warnedBit once the scan reported this occupancy. Padded to a
+// cache line, so calls on different cores never share one.
+type watchSlot struct {
+	start atomic.Int64
+	op    atomic.Uint32
+	_     [52]byte
 }
+
+const warnedBit = 1 << 16
+
+// opCode names a call without a string on the hot path.
+type opCode uint16
+
+// The calls of host.go, then FSKit's wire ops from opFSKit on.
+const (
+	opUnknown opCode = iota
+	opInit
+	opDestroy
+	opStatfs
+	opMknod
+	opMkdir
+	opUnlink
+	opRmdir
+	opLink
+	opSymlink
+	opReadlink
+	opRename
+	opChmod
+	opChown
+	opUtimens
+	opAccess
+	opCreate
+	opOpen
+	opGetattr
+	opTruncate
+	opRead
+	opWrite
+	opFlush
+	opRelease
+	opFsync
+	opOpendir
+	opReaddir
+	opReleasedir
+	opFsyncdir
+	opSetxattr
+	opGetxattr
+	opRemovexattr
+	opListxattr
+	opChflags
+	opSetcrtime
+	opSetchgtime
+	opGetpath
+	opFtruncate
+	opFgetattr
+	opFSKit opCode = 64 // + the FSKit wire op
+)
+
+var opNames = func() (n [opFSKit + 64]string) {
+	for i, s := range []string{"unknown", "init", "destroy", "statfs", "mknod", "mkdir", "unlink", "rmdir",
+		"link", "symlink", "readlink", "rename", "chmod", "chown", "utimens", "access", "create", "open",
+		"getattr", "truncate", "read", "write", "flush", "release", "fsync", "opendir", "readdir",
+		"releasedir", "fsyncdir", "setxattr", "getxattr", "removexattr", "listxattr", "chflags",
+		"setcrtime", "setchgtime", "getpath", "ftruncate", "fgetattr"} {
+		n[i] = s
+	}
+	for i := range 64 {
+		n[int(opFSKit)+i] = "fskit-op-" + strconv.Itoa(i)
+	}
+	return n
+}()
+
+func (o opCode) String() string {
+	if int(o) < len(opNames) && opNames[o] != "" {
+		return opNames[o]
+	}
+	return "op-" + strconv.Itoa(int(o))
+}
+
+var monoBase = time.Now()
+
+func monoNow() int64 { return int64(time.Since(monoBase)) + 1 } // never 0: 0 marks a free slot
 
 // NewOpWatchdog returns a watchdog for one mount. Give it to the host with
 // SetOpWatchdog before Mount. onSlow and onAbort may be nil.
 func NewOpWatchdog(warn, abort time.Duration, onSlow, onAbort func(op string, age time.Duration)) *OpWatchdog {
 	return &OpWatchdog{
-		warn:     warn,
-		abort:    abort,
-		onSlow:   onSlow,
-		onAbort:  onAbort,
-		now:      time.Now,
-		inflight: make(map[uint64]*watchedCall),
-		stop:     make(chan struct{}),
+		warn:    int64(warn),
+		abort:   int64(abort),
+		onSlow:  onSlow,
+		onAbort: onAbort,
+		now:     monoNow,
+		stop:    make(chan struct{}),
 	}
 }
 
-// begin records a call and returns the function that ends it. A nil watchdog
-// records nothing.
-func (w *OpWatchdog) begin(op string) func() {
+// begin claims a slot for one call and returns its index for end; -1 when the
+// watchdog is nil or every slot is taken. Use it as defer w.end(w.begin(op)).
+func (w *OpWatchdog) begin(op opCode) int32 {
 	if w == nil {
-		return func() {}
+		return -1
 	}
-	w.mu.Lock()
-	w.next++
-	id := w.next
-	w.inflight[id] = &watchedCall{op: op, start: w.now()}
-	w.mu.Unlock()
-	return func() {
-		w.mu.Lock()
-		delete(w.inflight, id)
-		w.mu.Unlock()
+	now := w.now()
+	i := rand.Uint32() % watchSlots // a random start keeps the cores apart
+	for range watchSlots {
+		s := &w.slots[i]
+		if s.start.Load() == 0 && s.start.CompareAndSwap(0, now) {
+			s.op.Store(uint32(op))
+			return int32(i)
+		}
+		i = (i + 1) % watchSlots
 	}
+	return -1
 }
 
-// check reports the calls past the warn age, once each, and aborts once when a
-// call is past the abort age. The callbacks run outside the lock, so an onAbort
-// that unmounts cannot deadlock with the calls it ends.
+// end frees the slot begin returned.
+func (w *OpWatchdog) end(slot int32) {
+	if w == nil || slot < 0 {
+		return
+	}
+	w.slots[slot].start.Store(0)
+}
+
+// check reports the calls past the warn age, once each, and aborts once for a
+// call that was reported before and is now past the abort age: an occupancy is
+// warned first, so a slot freed and taken again in between never counts as old.
+// The callbacks run on the checking goroutine, outside any slot.
 func (w *OpWatchdog) check() {
 	now := w.now()
-	var slow []watchedCall
-	var stuck *watchedCall
-	w.mu.Lock()
-	for _, c := range w.inflight {
-		age := now.Sub(c.start)
-		if age >= w.warn && !c.warned {
-			c.warned = true
-			slow = append(slow, *c)
+	for i := range w.slots {
+		s := &w.slots[i]
+		start := s.start.Load()
+		if start == 0 {
+			continue
 		}
-		if age >= w.abort && !w.aborted {
-			w.aborted = true
-			cp := *c
-			stuck = &cp
+		op := s.op.Load()
+		if s.start.Load() != start { // ended and taken again while read
+			continue
 		}
-	}
-	w.mu.Unlock()
-	for _, c := range slow {
-		if w.onSlow != nil {
-			w.onSlow(c.op, now.Sub(c.start))
+		age := now - start
+		if age < w.warn {
+			continue
 		}
-	}
-	if stuck != nil && w.onAbort != nil {
-		w.onAbort(stuck.op, now.Sub(stuck.start))
+		if op&warnedBit == 0 {
+			if s.op.CompareAndSwap(op, op|warnedBit) && w.onSlow != nil {
+				w.onSlow(opCode(op).String(), time.Duration(age))
+			}
+			continue
+		}
+		if age >= w.abort && w.aborted.CompareAndSwap(false, true) && w.onAbort != nil {
+			w.onAbort(opCode(op&^warnedBit).String(), time.Duration(age))
+		}
 	}
 }
 
 // inFlight is the number of calls running now.
 func (w *OpWatchdog) inFlight() int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return len(w.inflight)
+	n := 0
+	for i := range w.slots {
+		if w.slots[i].start.Load() != 0 {
+			n++
+		}
+	}
+	return n
 }
 
 // run checks every interval until Stop.
