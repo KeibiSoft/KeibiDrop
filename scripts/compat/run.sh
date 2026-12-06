@@ -6,7 +6,8 @@
 #
 # Usage: scripts/compat/run.sh [--keep]. Variables: COMPAT_WORK,
 # COMPAT_VERSIONS ("v0.5.0 v0.5.1"), COMPAT_OLD (v0.4.8, "" skips it),
-# COMPAT_TIMEOUT (120 s), COMPAT_LANE_WAIT (20 s), COMPAT_EXPECT_MODE (unset
+# COMPAT_TIMEOUT (120 s), COMPAT_LANE_WAIT (20 s, how long a tree daemon facing
+# a 0.5.x build may take to log that it stays on TCP), COMPAT_EXPECT_MODE (unset
 # accepts any mode).
 set -euo pipefail
 
@@ -253,30 +254,24 @@ check_session() {
 # now_ms prints the wall clock in milliseconds (the date of macOS has no %N).
 now_ms() { python3 -I -c 'import time; print(int(time.time() * 1000))'; }
 
-# lane_note <ms> prints the note of one lane for check_session: "after N s"
-# when it took more than 3 s or never came up (empty ms), else nothing.
-lane_note() {
-  if [ -z "$1" ]; then echo "after $LANE_WAIT s"
-  elif [ "$1" -gt 3000 ]; then echo "after $(( ($1 + 500) / 1000 )) s"
-  fi
-  return 0
-}
-
-# wait_lanes <creator> <joiner> polls both QUIC lanes until each is up, at most
-# LANE_WAIT s, and sets LANE_NOTE_A and LANE_NOTE_B from the time each took.
-wait_lanes() {
-  local A=$1 B=$2 t0 now ta="" tb=""
+# check_tcp_only <row> <name> checks a tree daemon whose friend runs 0.5.x: the
+# pair stays on TCP by design. 0.6.0 opens the QUIC lane only with a build that
+# salts each lane conn, and 0.5.x does not, so the tree side keeps the lane down
+# and logs why. The row waits at most LANE_WAIT s for that line, then checks the
+# lane is not up.
+check_tcp_only() {
+  local row=$1 name=$2 t0
   t0="$(now_ms)"
-  while :; do
-    now="$(now_ms)"
-    if [ -z "$ta" ] && [ "$(kdc "$A" peer-info | jget data.quic_lane)" = up ]; then ta=$((now - t0)); fi
-    if [ -z "$tb" ] && [ "$(kdc "$B" peer-info | jget data.quic_lane)" = up ]; then tb=$((now - t0)); fi
-    if [ -n "$ta" ] && [ -n "$tb" ]; then break; fi
-    if [ $((now - t0)) -ge $((LANE_WAIT * 1000)) ]; then break; fi
+  until grep -q 'does not salt lane conns' "$LOGS/$name.log" 2>/dev/null; do
+    if [ $(( $(now_ms) - t0 )) -ge $((LANE_WAIT * 1000)) ]; then
+      record "$row" FAIL "$name: no 'does not salt lane conns' line after $LANE_WAIT s"; return
+    fi
     sleep 0.25
   done
-  LANE_NOTE_A="$(lane_note "$ta")"
-  LANE_NOTE_B="$(lane_note "$tb")"
+  if [ "$(kdc "$name" peer-info | jget data.quic_lane)" = up ]; then
+    record "$row" FAIL "$name: quic_lane=up with a 0.5.x friend, expected TCP only"; return
+  fi
+  record "$row" PASS "$name: TCP only, the 0.5.x friend does not salt lane conns"
 }
 
 # name_daemons <creator> <joiner> <creator-is-tree> <joiner-is-tree> gives each
@@ -365,12 +360,12 @@ pair_local() {
   out="$(connect_answering "$A" "$B" "$ctree" "$jtree")"
   if [ "$(echo "$out" | head -1 | jget ok)" = "True" ] && [ "$(echo "$out" | tail -1 | jget ok)" = "True" ]; then
     if [ "$ctree" = 0 ] || [ "$jtree" = 0 ]; then
-      # With a 0.5.x build on one side, the first lane connection of either
-      # side can die at the start (a key fold lands while the lane comes up).
-      # That side dials again after about 13 s, so the row waits for both lanes.
-      wait_lanes "$A" "$B"
-      check_session "$label local" "$A" "$jtree" 1 "$LANE_NOTE_A"
-      check_session "$label local" "$B" "$ctree" 1 "$LANE_NOTE_B"
+      # With a 0.5.x build on one side the session runs on TCP alone: 0.6.0
+      # keeps the QUIC lane for builds that salt each lane conn (check_tcp_only).
+      check_session "$label local" "$A" "$jtree" 0
+      check_session "$label local" "$B" "$ctree" 0
+      if [ "$ctree" = 1 ]; then check_tcp_only "$label local" "$A"; fi
+      if [ "$jtree" = 1 ]; then check_tcp_only "$label local" "$B"; fi
     else
       # Both builds have the fix for that race, so a single read 3 s after the
       # connect must see the lane up: this row guards the fix.
