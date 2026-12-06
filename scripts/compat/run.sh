@@ -7,8 +7,8 @@
 # Usage: scripts/compat/run.sh [--keep]. Variables: COMPAT_WORK,
 # COMPAT_VERSIONS ("v0.5.0 v0.5.1"), COMPAT_OLD (v0.4.8, "" skips it),
 # COMPAT_TIMEOUT (120 s), COMPAT_LANE_WAIT (20 s, how long a tree daemon facing
-# a 0.5.x build may take to log that it stays on TCP), COMPAT_EXPECT_MODE (unset
-# accepts any mode).
+# a 0.5.x build may take to log that it stays on TCP), COMPAT_EXPECT_MODE (the
+# mode of the internet rows; unset accepts any, and a local row expects lan).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -227,8 +227,12 @@ check_session() {
     direct|bridge|direct-out|lan) ;;
     *) record "$row" FAIL "$name: connection_mode=$mode"; return ;;
   esac
-  if [ -n "$EXPECT_MODE" ] && [ "$want_quic" = 0 ] && [ "$mode" != "$EXPECT_MODE" ]; then
-    record "$row" FAIL "$name: connection_mode=$mode, expected $EXPECT_MODE"; return
+  # COMPAT_EXPECT_MODE names the mode of the internet rows (codes, contact,
+  # link). A local row runs in lan mode, whatever the lane does.
+  local want_mode="$EXPECT_MODE"
+  case "$row" in *" local") want_mode=lan ;; esac
+  if [ -n "$want_mode" ] && [ "$mode" != "$want_mode" ]; then
+    record "$row" FAIL "$name: connection_mode=$mode, expected $want_mode"; return
   fi
   if [ "$want_quic" = 1 ] && [ "$quic" != "up" ]; then
     record "$row" FAIL "$name: quic_lane=$quic${note:+ $note}, expected up"; return
