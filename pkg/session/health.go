@@ -97,6 +97,11 @@ type HealthMonitor struct {
 	// verdict, and the calls waiting on the leg can end.
 	OnSilentLost func()
 	failRecv     atomic.Uint64 // what the outbound leg had received when the failures began
+	// pullRecv is what the outbound leg had received at the last tick of a
+	// pull, and pullWatched that such a tick has run for this pull. Both
+	// belong to the monitor goroutine.
+	pullRecv    uint64
+	pullWatched bool
 
 	// Control
 	ctx    context.Context
@@ -318,26 +323,37 @@ func (m *HealthMonitor) maybeRekey() bool {
 	return false
 }
 
-// tick runs one monitor cycle: skip while a pull is active; otherwise, when the session
-// is genuinely idle and past the rekey threshold, trigger a proactive rekey instead of a
-// heartbeat this tick; otherwise send a heartbeat.
+// tick runs one monitor cycle. A pull that received bytes since the last tick
+// skips it. With no pull, a session that is genuinely idle and past the rekey
+// threshold triggers a proactive rekey instead of a heartbeat this tick.
+// Otherwise it sends a heartbeat, also under a pull that received nothing.
 func (m *HealthMonitor) tick() {
 	if m.inboundLost() {
 		return
 	}
 	if m.activeTransfers.Load() > 0 {
-		m.consecutiveFails.Store(0)
+		// No rotation while a pull is active: it would drop the sockets under it.
 		if m.RekeyEnabled {
 			m.rekeyBytesMark = m.sessionBytes()
 		}
-		return
-	}
-	// A rotation skips the heartbeat this tick; anything else (disabled, not the initiator, on
-	// cooldown, already reconnecting, or not yet idle) falls through so liveness detection is
-	// never starved. Byte-work runs only when enabled, so a default peer never touches
-	// session.Session on the tick path.
-	if m.RekeyEnabled && m.maybeRekey() {
-		return
+		// A pull that moves stands in for the heartbeat: its bytes show the
+		// friend is there, and a heartbeat behind bulk data would time out.
+		// A pull that received nothing since the last tick shows nothing, so
+		// the heartbeat goes out, and its verdict can end a pull that waits
+		// on a friend that froze.
+		if m.pullMoved() {
+			m.consecutiveFails.Store(0)
+			return
+		}
+	} else {
+		m.pullWatched = false
+		// A rotation skips the heartbeat this tick; anything else (disabled, not the initiator, on
+		// cooldown, already reconnecting, or not yet idle) falls through so liveness detection is
+		// never starved. Byte-work runs only when enabled, so a default peer never touches
+		// session.Session on the tick path.
+		if m.RekeyEnabled && m.maybeRekey() {
+			return
+		}
 	}
 	// The bytes the leg received by the last part of the heartbeat: a timer
 	// samples them there, and a heartbeat that answers stops it.
@@ -368,6 +384,19 @@ func (m *HealthMonitor) tick() {
 		return
 	}
 	m.handleFailure(err)
+}
+
+// pullMoved reports that the outbound leg received bytes since the last tick
+// of this pull. Its first tick counts as moving: there is nothing to compare
+// with yet. So does a monitor with no leg to read, as before.
+func (m *HealthMonitor) pullMoved() bool {
+	if m.outbound == nil {
+		return true
+	}
+	recv := m.outboundRecv()
+	moved := !m.pullWatched || recv != m.pullRecv
+	m.pullWatched, m.pullRecv = true, recv
+	return moved
 }
 
 // tcpQuietWindow is the last part of a failed heartbeat in which its TCP leg
