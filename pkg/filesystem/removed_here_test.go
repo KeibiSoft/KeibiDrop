@@ -7,7 +7,6 @@ package filesystem
 
 import (
 	"testing"
-	"time"
 
 	"github.com/KeibiSoft/KeibiDrop/internal/fp"
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
@@ -21,51 +20,70 @@ func setFor[T any](t *testing.T, p *T, v T) {
 	t.Cleanup(func() { *p = old })
 }
 
-// The list of removed names is bounded. A full list takes no new name until
-// its old ones are past the window, and it does not look through itself on
-// every remove while it waits for that.
-func TestRemovedHere_TheListIsBounded(t *testing.T) {
-	setFor(t, &removedHereCap, 3)
-	setFor(t, &renamedAwayWindow, renamedAwayWindow)
-	root := NewBareRoot(t.TempDir())
-	v := [2]int64{7, 7}
-	testkit.Run(t, func() error {
-		for _, p := range []string{"/a", "/b", "/c"} {
-			root.noteRemovedHere(p, v, 1)
-		}
-		root.noteRemovedHere("/d", v, 1) // the list is full and nothing in it is old
-		_, _, a := root.RemovedHere("/a")
-		_, _, d := root.RemovedHere("/d")
-		fullUntil := root.removedFullUntil
-		// A name that is in the list is written again, also when the list is full.
-		root.noteRemovedHere("/a", [2]int64{9, 9}, 2)
-		again, size, _ := root.RemovedHere("/a")
-		// No stamp, nothing to know a late announce by: not kept.
-		root.forgetRemovedHere("/b")
-		root.noteRemovedHere("/b", [2]int64{}, 1)
-		_, _, b := root.RemovedHere("/b")
+func remembered(root *Dir, path string) bool {
+	_, _, ok := root.RemovedHere(path)
+	return ok
+}
 
-		// Thirty seconds later every name is old: the next remove drops them and is kept.
-		renamedAwayWindow = -time.Second
-		root.removedFullUntil = time.Time{}
-		root.noteRemovedHere("/c", v, 1) // fills the list again: /a, /c and this one would be three
-		root.noteRemovedHere("/e", v, 1)
-		root.noteRemovedHere("/f", v, 1)
-		root.noteRemovedHere("/g", v, 1)
-		kept := len(root.removedHere)
-		renamedAwayWindow = 30 * time.Second
-		_, _, g := root.RemovedHere("/g")
-		_, _, old := root.RemovedHere("/a")
+// What the list of removed names keeps, and what it does not: a file with no
+// stamp, and a name taken back.
+func TestRemovedHere_WhatIsKept(t *testing.T) {
+	root := NewBareRoot(t.TempDir())
+	testkit.Run(t, func() error {
+		root.noteRemovedHere("/nostamp", [2]int64{}, 1)
+		root.noteRemovedHere("/failed", [2]int64{7, 7}, 1)
+		root.forgetRemovedHere("/failed")
+		root.noteRemovedHere("/kept", [2]int64{7, 0}, 5)
+		v, size, ok := root.RemovedHere("kept") // a path with no leading slash is the same name
 		return fp.All(
-			fp.True("a name in a list with room is kept", a),
-			fp.False("a name past the bound is not kept", d),
-			fp.False("and the list says until when it is full", fullUntil.IsZero()),
-			fp.Equal("a known name takes its new stamps", again, [2]int64{9, 9}),
-			fp.Equal("and its new size", size, int64(2)),
-			fp.False("a file with no stamp is not kept", b),
-			fp.True("after the window a new name is kept", g),
-			fp.False("and the old names are gone", old),
-			fp.True("the list stays inside its bound", kept <= 3),
+			fp.False("a file with no stamp is not kept", remembered(root, "/nostamp")),
+			fp.False("a remove that was taken back is not kept", remembered(root, "/failed")),
+			fp.True("a remove with a stamp is kept", ok),
+			fp.Equal("with its stamps", v, [2]int64{7, 0}),
+			fp.Equal("and its size", size, int64(5)),
+		)
+	})
+}
+
+// A rename here is remembered under the old name, and the new name is a live
+// entry: a rename back to a name forgets what was remembered for it.
+func TestRenamedAway_WhatIsKept(t *testing.T) {
+	root := NewBareRoot(t.TempDir())
+	testkit.Run(t, func() error {
+		root.noteRenamedAway("/old", "/new", [2]int64{3, 4})
+		to, v, ok := root.RenamedAway("old") // a path with no leading slash is the same name
+		_, _, newKnown := root.RenamedAway("/new")
+		root.noteRenamedAway("/new", "/old", [2]int64{5, 6}) // renamed back
+		_, _, oldAfter := root.RenamedAway("/old")
+		back, _, newAfter := root.RenamedAway("/new")
+		return fp.All(
+			fp.True("the old name is remembered", ok),
+			fp.Equal("with where the file went", to, "/new"),
+			fp.Equal("and its stamps", v, [2]int64{3, 4}),
+			fp.False("the new name is a live entry", newKnown),
+			fp.False("a rename back forgets the name the file returned to", oldAfter),
+			fp.True("and remembers the name it left", newAfter),
+			fp.Equal("with where it went", back, "/old"),
+		)
+	})
+}
+
+// Both lists give a name only inside the window: a record that is older says
+// nothing about an announce that arrives now.
+func TestRenamedAwayAndRemovedHere_OnlyInsideTheWindow(t *testing.T) {
+	root := NewBareRoot(t.TempDir())
+	root.noteRenamedAway("/old", "/new", [2]int64{3, 4})
+	root.noteRemovedHere("/gone", [2]int64{7, 7}, 1)
+	testkit.Run(t, func() error {
+		_, _, renamedInside := root.RenamedAway("/old")
+		inside := remembered(root, "/gone")
+		setFor(t, &renamedAwayWindow, -1) // every record is older than this
+		_, _, renamedAfter := root.RenamedAway("/old")
+		return fp.All(
+			fp.True("a rename inside the window is given", renamedInside),
+			fp.True("a remove inside the window is given", inside),
+			fp.False("a rename older than the window is not", renamedAfter),
+			fp.False("a remove older than the window is not", remembered(root, "/gone")),
 		)
 	})
 }

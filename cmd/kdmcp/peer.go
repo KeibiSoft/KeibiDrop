@@ -761,6 +761,7 @@ func (p *peer) status() any {
 		"session_state": st.State,
 		"state_text":    st.Text,
 		"mount_ready":   st.MountReady,
+		"mount_error":   st.MountError,
 		"throttled":     st.Throttled,
 		"disk_low":      st.DiskLow,
 		"in_bps":        st.RecvBps,

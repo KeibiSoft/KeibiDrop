@@ -130,7 +130,7 @@ func TestMountLoop_EjectRemountsAndSaysSo(t *testing.T) {
 	require.Equal(t, int32(0), f.unmounts.Load(), "the host was already gone, nothing to take down")
 	require.Equal(t, int32(1), f.resets.Load(), "the next host gets a fresh context")
 	require.Equal(t, []string{"mount_gone:", "mount_back:"}, log.list())
-	require.Equal(t, "", kd.mountFailedReason())
+	require.Equal(t, "", kd.MountError())
 
 	cancel()
 	<-done
@@ -195,7 +195,7 @@ func TestMountLoop_RepeatedFailuresSayFailedOnceAndKeepTrying(t *testing.T) {
 	go func() { kd.runMountLoop(ctx, quietLogger(), f.driver()); close(done) }()
 
 	log.waitFor(t, "mount_failed:FUSE mount failed for /x: driver missing")
-	require.Equal(t, "FUSE mount failed for /x: driver missing", kd.mountFailedReason())
+	require.Equal(t, "FUSE mount failed for /x: driver missing", kd.MountError())
 	require.GreaterOrEqual(t, f.mounts.Load(), int32(mountFailedAfter))
 	require.Eventually(t, func() bool { return f.mounts.Load() > mountFailedAfter }, time.Second, time.Millisecond, "it keeps trying after saying so")
 	gone, failed := 0, 0
@@ -212,7 +212,7 @@ func TestMountLoop_RepeatedFailuresSayFailedOnceAndKeepTrying(t *testing.T) {
 
 	f.setMountErr(nil) // the driver is back
 	log.waitFor(t, "mount_back:")
-	require.Equal(t, "", kd.mountFailedReason())
+	require.Equal(t, "", kd.MountError())
 	cancel()
 	<-done
 }

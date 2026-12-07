@@ -434,7 +434,10 @@ func cmdMountInfo(kd *common.KeibiDrop) Response {
 		"share_path": kd.SharePath(),
 		"save_path":  kd.ToSave,
 		"ready":      ready,
-		"note":       mountNote(kd.IsFUSE),
+		// Why the folder could not be mounted; "" while it is mounted or a
+		// mount is still due.
+		"mount_error": kd.MountError(),
+		"note":        mountNote(kd.IsFUSE),
 	})
 }
 
@@ -443,6 +446,16 @@ func mountNote(isFUSE bool) string {
 		return "read the peer's files directly under share_path; blocks stream on demand"
 	}
 	return "FUSE is off: use pull-async to copy a file into save_path before reading it"
+}
+
+// mountNotReadyText is what wait-mount answers when it gives up: how long it
+// waited, and why the folder could not be mounted when the engine knows.
+func mountNotReadyText(waited time.Duration, reason string) string {
+	text := "mount not ready after " + waited.String()
+	if reason != "" {
+		text += ": " + reason
+	}
+	return text
 }
 
 // cmdWaitMount blocks until the mount is live or the deadline passes.
@@ -460,7 +473,7 @@ func cmdWaitMount(kd *common.KeibiDrop, d time.Duration) Response {
 			})
 		}
 		if time.Now().After(deadline) {
-			return errCoded(codeTimeout, "mount not ready after "+d.String())
+			return errCoded(codeTimeout, mountNotReadyText(d, kd.MountError()))
 		}
 		time.Sleep(250 * time.Millisecond)
 	}

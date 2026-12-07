@@ -31,6 +31,7 @@ func (kd *KeibiDrop) newConfiguredHealthMonitor(sess *session.Session, client bi
 	hm.OnInboundGone = kd.onInboundGone
 	hm.OtherLaneAlive = kd.quicLaneAnswered
 	hm.OnTCPSilent = kd.onTCPSilent
+	hm.OnSilentLost = kd.onSilentFriend
 	// Near-wrap rescue watches the QUIC lane too. The lane ratchets independently of the
 	// TCP pair, and the rescue re-handshake re-derives the QUIC keys.
 	hm.ExtraEpoch = kd.QUICWriterEpoch
@@ -370,6 +371,23 @@ func (kd *KeibiDrop) onTCPSilent() {
 	}
 }
 
+// onSilentFriend starts the reconnect when the friend answered no heartbeat
+// and the TCP leg received nothing at all meanwhile: a friend that froze, or
+// lost its network, with every socket still open. Nothing rides that leg, so
+// no transfer defers the verdict, and the calls waiting on it end now: a read
+// gets its error, and does not wait until the friend is back.
+func (kd *KeibiDrop) onSilentFriend() {
+	if kd.tearingDown.Load() || kd.peerLeaving.Load() {
+		return
+	}
+	kd.mu.Lock()
+	dead := kd.grpcClientConn
+	kd.mu.Unlock()
+	if kd.disconnect("health_timeout", true, nil) && dead != nil {
+		_ = dead.Close()
+	}
+}
+
 // onNetworkLost starts the reconnect at once when the loss is certain: this
 // machine moved to another network, or the friend announced that it moved.
 // The old connections are dead, so a transfer in flight is no reason to wait.
@@ -377,8 +395,9 @@ func (kd *KeibiDrop) onNetworkLost(reason string) { kd.disconnect(reason, true, 
 
 // disconnect hands the session to the reconnect manager. reason names the
 // cause in the reconnecting event; certain skips the deferral for transfers.
-// leg, when set, is the inbound leg the verdict is about.
-func (kd *KeibiDrop) disconnect(reason string, certain bool, leg *session.SecureConn) {
+// leg, when set, is the inbound leg the verdict is about. It reports whether
+// it handed the session over: false for a verdict it ignored or deferred.
+func (kd *KeibiDrop) disconnect(reason string, certain bool, leg *session.SecureConn) bool {
 	logger := kd.logger.With("event", "disconnect", "reason", reason)
 
 	// A re-fired verdict (see HealthMonitor.handleFailure) after the reconnect
@@ -387,18 +406,18 @@ func (kd *KeibiDrop) disconnect(reason string, certain bool, leg *session.Secure
 	owner := kd.ReconnectManager
 	kd.mu.Unlock()
 	if owner != nil && owner.State() != session.ReconnectStateConnected {
-		return
+		return false
 	}
 	// The friend closes the old legs as it reconnects: a verdict about a leg a
 	// reconnect replaced is stale. Read after the state, as a reconnect swaps
 	// the legs before it reports connected.
 	if leg != nil && !kd.isInboundLeg(leg) {
-		return
+		return false
 	}
 	// A WebRTC lane swap closes the bridge legs it leaves and rebuilds the
 	// stack itself: a verdict during it is about legs on their way out.
 	if kd.rtcSwapping() {
-		return
+		return false
 	}
 
 	// Do not tear down during transfers: file data starves heartbeat RPCs, so failures
@@ -409,7 +428,7 @@ func (kd *KeibiDrop) disconnect(reason string, certain bool, leg *session.Secure
 		if n < maxDisconnectDeferrals {
 			logger.Warn("Heartbeat failed but active transfers in progress, deferring disconnect",
 				"deferrals", n, "max", maxDisconnectDeferrals)
-			return
+			return false
 		}
 		logger.Warn("Active transfers still blocked after repeated failed heartbeats; reconnecting anyway",
 			"deferrals", n)
@@ -440,6 +459,7 @@ func (kd *KeibiDrop) disconnect(reason string, certain bool, leg *session.Secure
 	if rm != nil {
 		rm.OnDisconnect()
 	}
+	return true
 }
 
 // isInboundLeg reports whether leg is the session's inbound leg now.

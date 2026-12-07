@@ -43,6 +43,9 @@ type SessionState struct {
 	// this clock is ahead), from the session's heartbeats. Nil until three
 	// heartbeats have answered.
 	ClockSkewMs *int64 `json:"clock_skew_ms,omitempty"`
+	// MountError is why the folder could not be mounted. Set only in the
+	// state mount_failed.
+	MountError string `json:"mount_error,omitempty"`
 }
 
 // Session states, as scripts see them.
@@ -108,10 +111,12 @@ func (kd *KeibiDrop) SessionState() SessionState {
 		st.State = StateReconnecting
 		st.Text = "Connection lost, reconnecting"
 	case running:
+		reason := kd.MountError()
 		switch {
-		case kd.IsFUSE && !st.MountReady && kd.mountFailedReason() != "":
+		case kd.IsFUSE && !st.MountReady && reason != "":
 			st.State = StateMountFailed
 			st.Text = "Connected, but the folder could not be remounted"
+			st.MountError = reason
 		case kd.IsFUSE && !st.MountReady:
 			st.State = StateMountGone
 			st.Text = "Connected, but the folder is not mounted. Remounting"

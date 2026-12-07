@@ -77,18 +77,22 @@ func laneChangeScene(t *testing.T, arm string, readAheadMB int, kill bool) {
 	WaitForFileOnMount(t, mp, 15*time.Second)
 
 	epochs := maxWriterEpoch(tp)
-	bobSent := func() uint64 { b, _ := tp.Bob.WireStatsTotal(); return b }
+	// Counted on the reader: its totals keep every lane it dialled. The
+	// sender's total drops an accepted QUIC connection that a newer one
+	// replaces (the known gap of WireStatsTotal), and a reconnect that lands
+	// in the middle of the read does exactly that.
+	aliceGot := func() uint64 { _, b := tp.Alice.WireStatsTotal(); return b }
 	f, err := os.Open(mp)
 	require.NoError(t, err)
 	defer f.Close()
 
 	// The first block, on TCP.
-	w0, e0 := bobSent(), epochs()
+	w0, e0 := aliceGot(), epochs()
 	first := make([]byte, 1<<20)
 	_, err = io.ReadFull(f, first)
 	require.NoError(t, err)
 	require.True(t, bytes.Equal(first, content[:len(first)]), "the first read")
-	wFirst, qFirst := bobSent(), tp.Bob.QUICWriterEpoch()
+	wFirst, qFirst := aliceGot(), tp.Bob.QUICWriterEpoch()
 	require.Less(t, wFirst-w0, uint64(3*block), "the fetches before the kill stay near the first block")
 
 	if kill {
@@ -144,7 +148,7 @@ func laneChangeScene(t *testing.T, arm string, readAheadMB int, kill bool) {
 		require.NoError(t, rerr, "a read failed at offset %d", total)
 	}
 	elapsed := time.Since(start)
-	afterFirst := bobSent() - wFirst
+	afterFirst := aliceGot() - wFirst
 	require.Equal(t, int64(size), total)
 	require.Equal(t, want[:], h.Sum(nil), "the file read through the mount differs from the source")
 	require.GreaterOrEqual(t, afterFirst, uint64(size-3*block), "the rest crossed the wire after the first read")

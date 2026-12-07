@@ -187,14 +187,12 @@ type Dir struct {
 	onDestroy atomic.Pointer[func()]
 	// renamed holds the names this side renamed a file away from a moment
 	// ago, so a friend's late announce of one is known (renamed_away.go).
-	// Root-only.
-	renamedMu sync.Mutex
-	renamed   map[string]renamedAway
-	// removedHere holds the names this side removed a file from a moment ago,
-	// for the same reason (renamed_away.go). Root-only, under renamedMu.
-	// removedFullUntil is when a full list has a name old enough to drop.
-	removedHere      map[string]removedFile
-	removedFullUntil time.Time
+	// removedHere holds the names this side removed a file from, for the
+	// same reason. Both are bounded (recent_names.go). Root-only, under
+	// renamedMu.
+	renamedMu   sync.Mutex
+	renamed     recentNames[renamedAway]
+	removedHere recentNames[removedFile]
 	// disk is the free-space guard of the save folder (disk_guard.go). Root-only.
 	disk diskGuard
 	// caseIdx keeps names that differ only by case out of a save folder that

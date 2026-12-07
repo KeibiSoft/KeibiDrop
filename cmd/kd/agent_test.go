@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/KeibiSoft/KeibiDrop/pkg/logic/common"
 )
@@ -264,5 +265,28 @@ func TestPeerNameFor(t *testing.T) {
 		if got := peerNameFor(c.args, discovered); got != c.want {
 			t.Errorf("peerNameFor(%q) = %q, want %q", c.args, got, c.want)
 		}
+	}
+}
+
+// wait-mount gives the engine's reason with its timeout, so a person who
+// waited a minute learns why and does not have to read the log.
+func TestMountNotReadyText(t *testing.T) {
+	type textCase struct {
+		name   string
+		waited time.Duration
+		reason string
+		want   string
+	}
+	cases := []textCase{
+		{"no reason known", time.Minute, "", "mount not ready after 1m0s"},
+		{"the mount failed", time.Minute, "FUSE mount failed for /x: driver missing", "mount not ready after 1m0s: FUSE mount failed for /x: driver missing"},
+		{"a short wait", 5 * time.Second, "no /dev/fuse", "mount not ready after 5s: no /dev/fuse"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := mountNotReadyText(c.waited, c.reason); got != c.want {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+		})
 	}
 }

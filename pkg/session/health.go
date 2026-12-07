@@ -90,6 +90,13 @@ type HealthMonitor struct {
 	OtherLaneAlive func() bool
 	OnTCPSilent    func()
 	tcpSilent      atomic.Bool
+	// OnSilentLost runs in place of OnDisconnect when the count is reached
+	// and the outbound leg received nothing at all since the failures began:
+	// a friend that froze, or lost its network, with every socket still open.
+	// No transfer rides a leg that carries nothing, so nothing defers this
+	// verdict, and the calls waiting on the leg can end.
+	OnSilentLost func()
+	failRecv     atomic.Uint64 // what the outbound leg had received when the failures began
 
 	// Control
 	ctx    context.Context
@@ -483,6 +490,9 @@ func (m *HealthMonitor) sendHeartbeat() error {
 
 func (m *HealthMonitor) handleFailure(err error) {
 	fails := m.consecutiveFails.Add(1)
+	if fails == 1 {
+		m.failRecv.Store(m.outboundRecv())
+	}
 	m.logger.Warn("Heartbeat failed", "consecutive", fails, "max", m.MaxFailures, "error", err)
 
 	if int(fails) >= m.MaxFailures {
@@ -502,7 +512,11 @@ func (m *HealthMonitor) handleFailure(err error) {
 			}
 		}
 		if transition || refire {
-			if m.OnDisconnect != nil {
+			switch {
+			case m.silentThroughTheCount():
+				m.logger.Warn("The friend answered nothing and its leg received nothing since the failures began")
+				m.OnSilentLost()
+			case m.OnDisconnect != nil:
 				m.OnDisconnect()
 			}
 		}
@@ -516,6 +530,19 @@ func (m *HealthMonitor) handleFailure(err error) {
 			}
 		}
 	}
+}
+
+// silentThroughTheCount reports that the outbound leg received nothing since
+// the failures began. A busy leg, where bulk data starves the heartbeats,
+// receives all the time, and keeps the verdict that waits on its transfers.
+func (m *HealthMonitor) silentThroughTheCount() bool {
+	if m.OnSilentLost == nil || m.outbound == nil {
+		return false
+	}
+	if m.session != nil && m.session.OutboundConn() != m.outbound {
+		return false // A reconnect replaced the leg.
+	}
+	return m.outboundRecv() == m.failRecv.Load()
 }
 
 func (m *HealthMonitor) updateAvgRTT(rtt time.Duration) {

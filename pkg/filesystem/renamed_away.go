@@ -30,19 +30,10 @@ func (d *Dir) noteRenamedAway(from, to string, versions [2]int64) {
 	if r == nil {
 		r = d
 	}
-	now := time.Now()
 	r.renamedMu.Lock()
 	defer r.renamedMu.Unlock()
-	if r.renamed == nil {
-		r.renamed = make(map[string]renamedAway)
-	}
-	for k, v := range r.renamed {
-		if now.Sub(v.at) > renamedAwayWindow {
-			delete(r.renamed, k)
-		}
-	}
-	r.renamed[from] = renamedAway{to: to, versions: versions, at: now}
-	delete(r.renamed, to) // the new name is a live entry
+	r.renamed.note(from, renamedAway{to: to, versions: versions, at: time.Now()})
+	r.renamed.forget(to) // the new name is a live entry
 }
 
 // RenamedAway reports where this side renamed the file at path to, less than
@@ -58,17 +49,12 @@ func (d *Dir) RenamedAway(path string) (to string, versions [2]int64, ok bool) {
 	}
 	r.renamedMu.Lock()
 	defer r.renamedMu.Unlock()
-	v, found := r.renamed[path]
+	v, found := r.renamed.get(path)
 	if !found || time.Since(v.at) > renamedAwayWindow {
 		return "", versions, false
 	}
 	return v.to, v.versions, true
 }
-
-// removedHereCap bounds the names remembered at one time. A remove past it is
-// not remembered until older ones are 30 s old: the guard then does nothing
-// for that file, as before it existed. A variable for the tests.
-var removedHereCap = 8192
 
 // removedFile is a name this side removed a file from.
 type removedFile struct {
@@ -80,8 +66,8 @@ type removedFile struct {
 // noteRemovedHere records that this side removes the file at path. A friend
 // announces a new file a moment after it wrote it, so an announce of that
 // version can arrive after the remove here: it is a late one (RemovedHere).
-// The cost per remove is one map write: the list is looked through only when
-// it is full, and then not again until its oldest name is 30 s old.
+// A late announce comes about a second after its remove, so the list keeps
+// the newest names and drops the oldest when it is full.
 func (d *Dir) noteRemovedHere(path string, versions [2]int64, size int64) {
 	if versions == [2]int64{} {
 		return // no stamp to know a late announce by
@@ -90,30 +76,9 @@ func (d *Dir) noteRemovedHere(path string, versions [2]int64, size int64) {
 	if r == nil {
 		r = d
 	}
-	now := time.Now()
 	r.renamedMu.Lock()
 	defer r.renamedMu.Unlock()
-	if r.removedHere == nil {
-		r.removedHere = make(map[string]removedFile)
-	}
-	if _, known := r.removedHere[path]; !known && len(r.removedHere) >= removedHereCap {
-		if now.Before(r.removedFullUntil) {
-			return
-		}
-		oldest := now
-		for k, v := range r.removedHere {
-			if now.Sub(v.at) > renamedAwayWindow {
-				delete(r.removedHere, k)
-			} else if v.at.Before(oldest) {
-				oldest = v.at
-			}
-		}
-		if len(r.removedHere) >= removedHereCap {
-			r.removedFullUntil = oldest.Add(renamedAwayWindow)
-			return
-		}
-	}
-	r.removedHere[path] = removedFile{versions: versions, size: size, at: now}
+	r.removedHere.note(path, removedFile{versions: versions, size: size, at: time.Now()})
 }
 
 // forgetRemovedHere takes the record of path back: the remove did not happen.
@@ -123,7 +88,7 @@ func (d *Dir) forgetRemovedHere(path string) {
 		r = d
 	}
 	r.renamedMu.Lock()
-	delete(r.removedHere, path)
+	r.removedHere.forget(path)
 	r.renamedMu.Unlock()
 }
 
@@ -139,7 +104,7 @@ func (d *Dir) RemovedHere(path string) (versions [2]int64, size int64, ok bool) 
 	}
 	r.renamedMu.Lock()
 	defer r.renamedMu.Unlock()
-	v, found := r.removedHere[path]
+	v, found := r.removedHere.get(path)
 	if !found || time.Since(v.at) > renamedAwayWindow {
 		return versions, 0, false
 	}

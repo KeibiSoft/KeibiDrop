@@ -1371,6 +1371,8 @@ func cmdStatus(kd *common.KeibiDrop) Response {
 	data["state"] = st.State
 	data["state_text"] = st.Text
 	data["mount_ready"] = st.MountReady
+	// Why the folder could not be mounted; "" in every state but mount_failed.
+	data["mount_error"] = st.MountError
 	data["throttled"] = st.Throttled
 	data["disk_low"] = st.DiskLow
 	// This clock minus the friend's in ms; null until measured.
