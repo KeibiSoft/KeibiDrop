@@ -35,13 +35,25 @@ Linux (Fedora):
 sudo dnf install fuse3
 ```
 
+### Teleport does not mount on Linux: "option allow_other only allowed if 'user_allow_other' is set"
+
+Teleport mounts with `allow_other`, and a normal user may do that only when `/etc/fuse.conf` holds
+the line `user_allow_other`. The `.deb` adds the line at install. With the `.tar.gz`, or when the
+line was removed, add it:
+
+```bash
+echo user_allow_other | sudo tee -a /etc/fuse.conf
+```
+
+`kd` tries the mount again by itself within a minute.
+
 ### "Permission denied" when opening files from FUSE mount
 
 Other apps (Finder, Preview, file managers) can't access FUSE mounts unless `allow_other` is enabled.
 
 macOS:
 ```bash
-sudo sh -c 'echo "user_allow_other" > /etc/fuse.conf'
+echo user_allow_other | sudo tee -a /etc/fuse.conf
 ```
 
 Linux:

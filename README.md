@@ -113,6 +113,12 @@ wget -O keibidrop.deb $(curl -s https://api.github.com/repos/KeibiSoft/KeibiDrop
 sudo apt install ./keibidrop.deb
 ```
 
+The package adds the line `user_allow_other` to `/etc/fuse.conf` when it is not there, and says so
+when it does. Teleport mounts with `allow_other`, so that programs that run as another user can
+read its folder, and a normal user may do that only with this line. The line stays when you remove
+the package. The `.tar.gz` has no install step: add the line yourself with
+`echo user_allow_other | sudo tee -a /etc/fuse.conf`.
+
 ### Windows
 
 ```bash

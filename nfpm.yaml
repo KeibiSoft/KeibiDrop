@@ -2,7 +2,14 @@ name: keibidrop
 arch: "${GOARCH}"
 version: "${VERSION}"
 maintainer: "KeibiSoft SRL <contact@keibisoft.com>"
-description: "End-to-end encrypted peer-to-peer file sharing"
+# The first line is the short description. The lines after it say what the
+# install changes on the machine: packaging/linux/postinstall.sh.
+description: |
+  End-to-end encrypted peer-to-peer file sharing
+  The install adds the line user_allow_other to /etc/fuse.conf when it is
+  not there. Teleport mounts with allow_other, so that programs that run as
+  another user can read its folder, and a normal user may do that only with
+  this line. The line stays when the package is removed.
 homepage: "https://github.com/KeibiSoft/KeibiDrop"
 license: AGPL-3.0-only
 section: net
@@ -46,6 +53,9 @@ overrides:
       - libglvnd-egl
       - libglvnd-glx
       - nautilus-python
+
+scripts:
+  postinstall: packaging/linux/postinstall.sh
 
 contents:
   - src: rust/target/release/keibidrop-rust

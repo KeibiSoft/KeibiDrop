@@ -61,7 +61,11 @@ type Owner struct {
 
 	mu       sync.Mutex
 	inflight map[string]bool
-	running  sync.WaitGroup
+	// claimed holds the requests whose marker this owner made, until a sweep
+	// drops the marker. A marker that is there and is not in it was left by an
+	// owner that stopped.
+	claimed map[string]bool
+	running sync.WaitGroup
 }
 
 const claims = "claims"
@@ -126,6 +130,23 @@ func (o *Owner) begin(id string) bool {
 	return true
 }
 
+// noteClaim records that this owner made the marker of id.
+func (o *Owner) noteClaim(id string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.claimed == nil {
+		o.claimed = map[string]bool{}
+	}
+	o.claimed[id] = true
+}
+
+// claimedHere reports whether this owner made the marker of id.
+func (o *Owner) claimedHere(id string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.claimed[id]
+}
+
 func (o *Owner) end(id string) {
 	o.mu.Lock()
 	delete(o.inflight, id)
@@ -173,20 +194,28 @@ func (o *Owner) Once(ctx context.Context) (int, error) {
 		if !o.begin(id) {
 			continue // it runs now, or every place is taken: the next look takes it
 		}
-		taken++
 		// The marker comes before the call. A request whose marker is there
-		// already, with no answer, was in this owner's hands when it stopped.
+		// already, with no answer, was in an owner's hands when it stopped.
 		claim, err := os.OpenFile(filepath.Join(o.State, claims, id), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			o.end(id)
 			if !errors.Is(err, os.ErrExist) {
 				return taken, fmt.Errorf("the state folder %s cannot be written: %w", o.State, err)
 			}
+			if o.claimedHere(id) {
+				// This owner answered it and the caller took the answer. The
+				// request is still listed for a moment: through Teleport the
+				// caller's remove lands about a second later. It is done.
+				continue
+			}
+			taken++
 			o.answer(Result{ID: id, Status: StatusMaybeRan,
 				Message: "the sharing machine stopped during this call; it may have run. It is not run again."})
 			continue
 		}
 		_ = claim.Close()
+		o.noteClaim(id)
+		taken++
 		if o.Parallel <= 1 {
 			o.answer(o.run(ctx, id))
 			o.end(id)
@@ -310,6 +339,9 @@ func (o *Owner) sweep() {
 		for _, e := range ents {
 			if id := e.Name(); !exists(export.Calls, id) && !exists(export.Results, id) {
 				_ = os.Remove(filepath.Join(o.State, claims, id))
+				o.mu.Lock()
+				delete(o.claimed, id)
+				o.mu.Unlock()
 			}
 		}
 	}

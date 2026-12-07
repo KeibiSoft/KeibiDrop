@@ -55,7 +55,7 @@ Only needed for FUSE mode. Download from [macfuse.github.io](https://macfuse.git
 After installing, allow the kernel extension in System Settings > Privacy & Security, then restart. On macOS 15.4+, the FSKit backend runs in user space, no kernel extension needed.
 
 ```bash
-sudo sh -c 'echo "user_allow_other" > /etc/fuse.conf'
+echo user_allow_other | sudo tee -a /etc/fuse.conf
 ```
 
 ### 5. IPv6

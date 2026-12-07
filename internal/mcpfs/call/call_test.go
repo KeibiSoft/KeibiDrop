@@ -197,6 +197,9 @@ func TestCall_ARequestNeverRunsTwice(t *testing.T) {
 				}()
 				return nil
 			}
+			if looks > 50 {
+				return errors.New("no answer after 50 looks")
+			}
 			_, err := r.owner.Once(ctx) // the owner that came back
 			return err
 		}}
@@ -454,6 +457,45 @@ func TestOwner_GoingIdleDropsFinishedMarkers(t *testing.T) {
 			fp.NoErr("serve", err),
 			// Two looks that find nothing, then the third makes the owner idle.
 			fp.Equal("the marker at each wait", fmt.Sprint(there), "[true true false false false]"),
+		)
+	})
+}
+
+// A caller takes its answer and then its request. Through Teleport both
+// removes land on the owner's machine about a second later, so the owner can
+// look while the answer is gone and the request is still listed. That request
+// is done: the owner must not take it for one that a stopped owner left, and
+// must not answer it again.
+func TestCall_ARequestThatOutlivesItsAnswerIsNotAnsweredAgain(t *testing.T) {
+	r := newRig(t)
+	const id = "20261207T000000Z-x-00031"
+	callFile := filepath.Join(r.root, export.Calls, id+".json")
+	resultFile := filepath.Join(r.root, export.Results, id+".json")
+	testkit.Run(t, func() error {
+		if err := os.WriteFile(callFile, []byte(`{"id":"`+id+`","tool":"echo","arguments":{"s":"once"}}`), 0o600); err != nil {
+			return err
+		}
+		first, err := r.owner.Once(context.Background())
+		if err != nil {
+			return err
+		}
+		answer, rerr := os.ReadFile(resultFile)
+		// The caller takes the answer. Its request is still here.
+		if err := os.Remove(resultFile); err != nil {
+			return err
+		}
+		second, err := r.owner.Once(context.Background())
+		if err != nil {
+			return err
+		}
+		_, again := os.Stat(resultFile)
+		return fp.All(
+			fp.Equal("the first look takes the request", first, 1),
+			fp.NoErr("and answers it", rerr),
+			fp.True("with the tool's result", strings.Contains(string(answer), `"status":"ok"`)),
+			fp.Equal("the second look takes nothing", second, 0),
+			fp.True("and writes no second answer", os.IsNotExist(again)),
+			fp.Equal("the tool ran once", r.fx.Calls("echo"), 1),
 		)
 	})
 }

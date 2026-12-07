@@ -1039,12 +1039,16 @@ func (host *FileSystemHost) outerPath(path string) string {
 
 // Getcontext gets information related to a file system operation.
 // FSKit calls carry no caller identity: on an FSKit mount, or without FUSE, it
-// returns the process's own uid and gid, and pid 0.
+// returns the process's own uid and gid, and pid 0. Where the FUSE library
+// gives no context (no WinFsp on Windows), it returns 0, 0, 0.
 func Getcontext() (uid uint32, gid uint32, pid int) {
 	if uid, gid, pid, ok := backendContext(); ok {
 		return uid, gid, pid
 	}
 	context := c_fuse_get_context()
+	if nil == context {
+		return 0, 0, 0
+	}
 	uid = uint32(context.uid)
 	gid = uint32(context.gid)
 	pid = int(context.pid)

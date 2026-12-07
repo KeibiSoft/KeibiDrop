@@ -267,7 +267,7 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 			return nil, ErrGRPCFailedPrecondition
 		}
 
-		if handled, err := kd.lateAnnounceOfMovedName(logger, req); handled {
+		if handled, err := kd.lateAnnounceOfGoneName(logger, req); handled {
 			if err != nil {
 				return nil, ErrGRPCInvalidArgument
 			}
@@ -347,7 +347,7 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 			return nil, ErrGRPCFailedPrecondition
 		}
 
-		if handled, err := kd.lateAnnounceOfMovedName(logger, req); handled {
+		if handled, err := kd.lateAnnounceOfGoneName(logger, req); handled {
 			if err != nil {
 				return nil, ErrGRPCFailedPrecondition
 			}

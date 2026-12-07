@@ -12,16 +12,24 @@ import (
 	bindings "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
 )
 
-// lateAnnounceOfMovedName handles a friend's ADD or EDIT of a name this side
-// just renamed away from: the moved version must not bring the old name back,
-// and an edit on it lands on the new name. It reports whether it handled req.
-func (kd *KeibidropServiceImpl) lateAnnounceOfMovedName(logger *slog.Logger, req *bindings.NotifyRequest) (bool, error) {
+// lateAnnounceOfGoneName handles a friend's ADD or EDIT of a name this side
+// just renamed away from or removed. The moved version must not bring the old
+// name back, and an edit on it lands on the new name. The removed version
+// must not come back either: the friend removes its copy on our word, so the
+// name would be a file that is nowhere. It reports whether it handled req.
+func (kd *KeibidropServiceImpl) lateAnnounceOfGoneName(logger *slog.Logger, req *bindings.NotifyRequest) (bool, error) {
 	root := kd.FS().Root()
 	if req.Attr == nil || root.HasFileEntry(req.Path) {
 		return false, nil
 	}
 	to, versions, ok := root.RenamedAway(req.Path)
 	if !ok {
+		gone, size, removed := root.RemovedHere(req.Path)
+		ns := int64(req.Attr.ModificationTime)
+		if removed && ns != 0 && (ns == gone[0] || ns == gone[1]) && int64(req.Attr.Size) == size {
+			logger.Debug("A friend's announce of a file removed here: that version stays removed")
+			return true, nil
+		}
 		return false, nil
 	}
 	moved := func(ns int64) bool { return ns != 0 && (ns == versions[0] || ns == versions[1]) }

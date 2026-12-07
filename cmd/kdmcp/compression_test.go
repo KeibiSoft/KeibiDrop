@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -76,6 +77,16 @@ func TestNewPeer_CompressionFollowsTheConfigFile(t *testing.T) {
 			p, err := newPeer(ctx)
 			require.NoError(t, err)
 			t.Cleanup(func() {
+				// The end that kdmcp runs: it closes the log file, so the
+				// TempDir can go on Windows too. Then wait for Run.
+				p.shutdown()
+				// A second close of a closed file says so. This holds on every
+				// system, also where an open file can be deleted.
+				if p.logFile == nil {
+					t.Errorf("newPeer opened no log file")
+				} else if err := p.logFile.Close(); !errors.Is(err, os.ErrClosed) {
+					t.Errorf("shutdown left the log file open: a second close gave %v", err)
+				}
 				p.kd.ShutdownAndWait(10 * time.Second)
 				cancel()
 			})

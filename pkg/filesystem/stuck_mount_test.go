@@ -6,6 +6,7 @@
 package filesystem
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -62,13 +63,16 @@ func TestStuckCallReleasesTheMount(t *testing.T) {
 	}
 	host := winfuse.NewFileSystemHost(&hangFS{release: release})
 	aborted := make(chan string, 1)
+	// The failsafe reports here and the test logs it: its goroutine can end
+	// after the test, and a t.Logf after the end panics.
+	released := make(chan string, 1)
 	host.SetOpWatchdog(winfuse.NewOpWatchdog(100*time.Millisecond, time.Second, nil, func(op string, _ time.Duration) {
 		aborted <- op
 		go func() {
 			t0 := time.Now()
 			kerr := abortKernelSide(mnt)
 			ok := host.Unmount()
-			t.Logf("failsafe for %q: kernel-side release err=%v, host.Unmount=%v, took %v", op, kerr, ok, time.Since(t0))
+			released <- fmt.Sprintf("failsafe for %q: kernel-side release err=%v, host.Unmount=%v, took %v", op, kerr, ok, time.Since(t0))
 		}()
 	}))
 	// macFUSE: the kernel's daemon_timeout is what frees a stuck caller there (a
@@ -139,5 +143,11 @@ func TestStuckCallReleasesTheMount(t *testing.T) {
 		}
 	default:
 		t.Fatal("the read failed, but not through the failsafe")
+	}
+	select {
+	case s := <-released:
+		t.Log(s)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the failsafe did not return")
 	}
 }

@@ -244,6 +244,10 @@ var (
 	/* optional */
 	fuse_notify *syscall.Proc
 
+	// fsploadFn loads the WinFsp DLL. A test replaces it to act as a machine
+	// without WinFsp.
+	fsploadFn = fspload
+
 	hostOptParseOptProc = syscall.NewCallbackCDecl(c_hostOptParseOptProc)
 
 	cgofuse_stat_ex bool
@@ -299,6 +303,12 @@ func c_free(p unsafe.Pointer) {
 }
 
 func c_fuse_get_context() *c_struct_fuse_context {
+	// Load WinFsp on first use, as the cgo host does: a call before the first
+	// mount must not use a procedure that is not loaded. Without WinFsp there
+	// is no context.
+	if 0 == c_hostFuseInit() {
+		return nil
+	}
 	p, _, _ := fuse_get_context.Call()
 	return (*c_struct_fuse_context)(unsafe.Pointer(p))
 }
@@ -473,7 +483,7 @@ func c_hostStaticInit() {
 }
 func c_hostFuseInit() c_int {
 	fuseOnce.Do(func() {
-		fuseDll, _ = fspload()
+		fuseDll, _ = fsploadFn()
 		if nil != fuseDll {
 			fuse_main_real = fuseDll.MustFindProc("fuse_main_real")
 			fuse_exit = fuseDll.MustFindProc("fuse_exit")

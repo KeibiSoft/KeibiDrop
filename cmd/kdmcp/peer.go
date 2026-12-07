@@ -70,6 +70,10 @@ type peer struct {
 	kd  *common.KeibiDrop
 	cfg config.Config
 
+	// logFile is the log file that newPeer opened, or nil when the log goes to
+	// stderr. shutdown closes it.
+	logFile io.Closer
+
 	// shareRoot is the only directory kd_send_file may read from. Empty means
 	// sending is disabled.
 	shareRoot string
@@ -109,9 +113,11 @@ func newPeer(ctx context.Context) (*peer, error) {
 	// to stderr when there is none; writing to stdout would corrupt the
 	// protocol stream.
 	var logWriter io.Writer = os.Stderr
+	var logFile io.Closer
 	if cfg.LogFile != "" {
 		if f, err := config.OpenLogFile(cfg.LogFile); err == nil {
 			logWriter = f
+			logFile = f
 		}
 	}
 	logger := slog.New(slog.NewTextHandler(logWriter,
@@ -123,6 +129,9 @@ func newPeer(ctx context.Context) (*peer, error) {
 		cfg.InboundPort, cfg.OutboundPort, cfg.MountPath, cfg.SavePath,
 		cfg.PrefetchOnOpen, cfg.PushOnWrite)
 	if err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
 		return nil, fmt.Errorf("engine init: %w", err)
 	}
 	kd.Surface = "mcp" // names this MCP server's purchases
@@ -150,6 +159,7 @@ func newPeer(ctx context.Context) (*peer, error) {
 	p := &peer{
 		kd:        kd,
 		cfg:       cfg,
+		logFile:   logFile,
 		transfers: map[string]*transfer{},
 		events:    make(chan string, 128),
 	}
@@ -1201,6 +1211,10 @@ func (p *peer) shutdown() {
 	p.kd.NotifyDisconnect()
 	_ = p.kd.UnmountFilesystem()
 	p.kd.Shutdown()
+	// Close the log last, as kd does. Windows cannot delete an open file.
+	if p.logFile != nil {
+		_ = p.logFile.Close()
+	}
 }
 
 // classify maps an engine error to a stable tool error.

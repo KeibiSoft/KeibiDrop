@@ -2475,6 +2475,10 @@ func (d *Dir) unlinkInternal(path string, notifyPeer bool) (errCode int) {
 	var removeBase int64
 	if notifyPeer {
 		removeBase = d.targetIdentity(path)
+		// Before the entry leaves the maps: a friend's announce of this
+		// version that is on its way must find the record, not an empty name.
+		versions, size := d.versionsOf(path)
+		d.noteRemovedHere(path, versions, size)
 	}
 
 	// Before the maps and the disk: a warm landing in flight must not write
@@ -2537,11 +2541,13 @@ func (d *Dir) unlinkInternal(path string, notifyPeer bool) (errCode int) {
 			} else {
 				// No remote entry and no local file - file doesn't exist.
 				logger.Error("Failed to unlink - file not found", "error", err)
+				d.forgetRemovedHere(path)
 				return int(convertOsErrToSyscallErrno("unlink", err))
 			}
 		} else {
 			// Real error (permission denied, etc.) - fail regardless.
 			logger.Error("Failed to unlink", "error", err)
+			d.forgetRemovedHere(path)
 			return int(convertOsErrToSyscallErrno("unlink", err))
 		}
 	}
