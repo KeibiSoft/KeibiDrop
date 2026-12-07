@@ -7,6 +7,7 @@
 package codec
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -98,6 +99,78 @@ func TestPack_ReusesItsScratchAcrossMessages(t *testing.T) {
 	require.Equal(t, first, &frames[0].Data[0], "the frames alias the scratch")
 	_, frames = pk.Pack(text, KindBlock)
 	require.Equal(t, first, &frames[0].Data[0], "the next message lands in the same scratch")
+}
+
+// The scratch follows the message. A packer lives for one file, and its scratch was sized for a
+// full frame whatever the message: 641 KiB for a 64 KiB file, on every small file sent. Every
+// attempt must still fit without growth, the one on bytes that do not compress too.
+func TestPack_ScratchFollowsTheMessage(t *testing.T) {
+	s := samples(t)
+	type scratchCase struct {
+		sample string
+		n      int
+	}
+	var cases []scratchCase
+	for _, sample := range []string{"text", "random", "mixed"} {
+		for _, n := range []int{1 << 10, 64 << 10, MaxFrame - 1, MaxFrame, MaxFrame + 1, 2*MaxFrame + 77} {
+			cases = append(cases, scratchCase{sample, min(n, len(s[sample]))})
+		}
+	}
+	testkit.RunTable(t, cases, func(c scratchCase) string { return fmt.Sprintf("%s, %d bytes", c.sample, c.n) },
+		func(t *testing.T, c scratchCase) error {
+			g := testGovernor(newFakeClock(), 8, 0, nil, nil)
+			src := s[c.sample][:c.n]
+			pk := NewPacker(g, zstdPeer, "alice.dat", src[:min(64, len(src))])
+			data, frames := pk.Pack(src, KindStream)
+			out, err := Unpack(data, frames)
+			require.NoError(t, err)
+			require.Equal(t, xxh3.Hash(src), xxh3.Hash(out), "byte-exact after the round trip")
+
+			require.Equal(t, c.n+min(c.n, MaxFrame)/8+1024, cap(pk.scratch),
+				"the scratch is the message and one attempt's margin: no more, and no less")
+			// Packed frames lie one after the other in the scratch: no attempt outgrew it.
+			whole, used := pk.scratch[:cap(pk.scratch)], 0
+			for _, f := range frames {
+				if ID(f.Codec) == Raw || len(f.Data) == 0 {
+					continue
+				}
+				require.Same(t, &whole[used], &f.Data[0], "a packed frame lies in the scratch")
+				used += len(f.Data)
+			}
+			return nil
+		})
+}
+
+// The margin the scratch leaves for one attempt, a frame's length over 8 plus 1024, holds the
+// output of both codecs for a frame of any length, the one that does not compress included: the
+// result lies in the buffer it was given. A frame that stays raw hides its attempt, so this
+// asks the codecs themselves.
+func TestAttempt_FitsItsMarginForAnyFrameLength(t *testing.T) {
+	s := samples(t)
+	type marginCase struct {
+		sample string
+		n      int
+	}
+	var cases []marginCase
+	for _, sample := range []string{"random", "text", "mixed"} {
+		for _, n := range []int{1, 17, 1 << 10, 4 << 10, 64 << 10, 128<<10 + 1, MaxFrame - 1, MaxFrame} {
+			cases = append(cases, marginCase{sample, n})
+		}
+	}
+	testkit.RunTable(t, cases, func(c marginCase) string { return fmt.Sprintf("%s, %d bytes", c.sample, c.n) },
+		func(t *testing.T, c marginCase) error {
+			src := s[c.sample][:c.n]
+			for name, attempt := range map[string]func(dst []byte) []byte{
+				"zstd":    func(dst []byte) []byte { return zstdEncoder().EncodeAll(src, dst) },
+				"deflate": func(dst []byte) []byte { return deflateEncode(dst, src) },
+			} {
+				dst := make([]byte, 0, c.n+c.n/8+1024)
+				out := attempt(dst)
+				require.NotEmpty(t, out, name)
+				require.Same(t, &dst[:1][0], &out[0], "%s wrote into the buffer it was given", name)
+			}
+			return nil
+		})
 }
 
 // A packer tells the governor how its stream spends its time: the gap

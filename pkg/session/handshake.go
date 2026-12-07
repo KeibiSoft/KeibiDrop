@@ -6,6 +6,7 @@ package session
 import (
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -1167,97 +1168,6 @@ func deriveQUICInboundKey(own *kbc.OwnKeys, peer *kbc.PeerKeys, encSeeds map[str
 	return kbc.DeriveKey(suite, append([][]byte{seed1, seed2}, bound...)...)
 }
 
-// FinalizeInboundSession completes the inbound session setup after peer is verified.
-// It decapsulates seeds, derives the SEKInbound, wraps the net.Conn in SecureConn, and finalizes state.
-func FinalizeInboundSession(session *Session, conn net.Conn, encSeeds map[string]string) error {
-	if session == nil || conn == nil {
-		return fmt.Errorf("nil pointer deference")
-	}
-	logger := session.logger.With("phase", "inbound-finalize")
-
-	// === Pre-check: make sure peer is verified ===
-	if err := session.ValidatePeer(); err != nil {
-		logger.Error("Failed to validate peer", "error", err)
-		return fmt.Errorf("cannot finalize session: peer not verified: %w", err)
-	}
-
-	// === Step 1: Decode base64-encoded ciphertexts ===
-	ctKEM_b64, ok1 := encSeeds["mlkem"]
-	ctXDH_b64, ok2 := encSeeds["x25519"]
-	if !ok1 || !ok2 {
-		logger.Error("Missing ecnapsulated seeds", "mlkem-present", ok1, "x25519-present", ok2)
-		return fmt.Errorf("missing encapsulated seeds (mlkem or x25519)")
-	}
-
-	ctKEM, err := decodeBase64(ctKEM_b64)
-	if err != nil {
-		logger.Error("Failed to decode mlkem seed", "error", err)
-		return fmt.Errorf("failed to decode mlkem ciphertext: %w", err)
-	}
-
-	ctXDH, err := decodeBase64(ctXDH_b64)
-	if err != nil {
-		logger.Error("Failed to decode x25519 seed", "error", err)
-		return fmt.Errorf("failed to decode x25519 ciphertext: %w", err)
-	}
-
-	// === Step 2: Decapsulate both secrets ===
-	sharedKEM, err := session.OwnKeys.MlKemPrivate.Decapsulate(ctKEM)
-	if err != nil {
-		logger.Error("Failed to decapsulate mlkem seed", "error", err)
-		return fmt.Errorf("mlkem decapsulation failed: %w", err)
-	}
-
-	seed1, err := kbc.X25519Decapsulate(ctXDH, session.OwnKeys.X25519Private, session.PeerPubKeys.X25519Public)
-	if err != nil {
-		logger.Error("Failed to decapsulate x25519 seed", "error", err)
-		return fmt.Errorf("x25519 decapsulation failed: %w", err)
-	}
-
-	// === Step 3: Derive KEK ===
-	// The inbound handshake that ran before this adopted the peer's declared
-	// suite; a guess here would be the pre-0.5.0 negotiation in another coat.
-	suite := session.CipherSuite
-	if suite == "" {
-		return fmt.Errorf("no cipher suite adopted before finalize: %w", ErrPeerTooOld)
-	}
-	// Bind the peer's advertised key-update capability (learned by the preceding inbound
-	// handshake) into the key; must match the dialer's outbound binding.
-	sek, err := kbc.DeriveKey(suite, seed1, sharedKEM, keyUpdateBinding(session.PeerSupportsKeyUpdate))
-	if err != nil {
-		logger.Error("Failed to derive SEK", "error", err)
-		return fmt.Errorf("SEK derivation failed: %w", err)
-	}
-	session.SEKInbound = sek
-
-	// QUIC control-channel key from the extra seeds in the same payload (optional).
-	// Version 1 only: this path reads the seeds, not the message bytes version 2 binds.
-	quicInboundKey, err := deriveQUICInboundKey(session.OwnKeys, session.PeerPubKeys, encSeeds, suite, kbc.X25519Decapsulate, nil)
-	if err != nil {
-		logger.Error("Failed to derive quic inbound key", "error", err)
-		return err
-	}
-	session.SEKInboundQUIC = quicInboundKey
-
-	// === Step 4: Upgrade connection to SecureConn (acceptor role -> inbound prefix) ===
-	secure := NewSecureConn(conn, sek, suite, NoncePrefixInbound)
-	if session.Session == nil {
-		session.Session = &SessionSockets{}
-	}
-	session.installInbound(secure)
-
-	// TODO: Uncomment this and do the transition.
-	/*
-		// === Step 5: Transition to connected state ===
-		if err := session.Transition(SessionStateConnected); err != nil {
-			return fmt.Errorf("failed to transition to connected state: %w", err)
-		}
-	*/
-	logger.Info("Inbound session finalized and secured")
-
-	return nil
-}
-
 // dialWithStableAddr dials a remote address using a net.Dialer that binds to the machine's
 // stable (non-temporary) IPv6 address, so connections survive macOS/Linux deprecating temporary
 // privacy addresses (RFC 4941).
@@ -1343,4 +1253,12 @@ func firstGlobalIPv6(iface *net.Interface) string {
 		}
 	}
 	return ""
+}
+
+func decodeBase64(s string) ([]byte, error) {
+	return base64.RawURLEncoding.DecodeString(s)
+}
+
+func encodeBase64(in []byte) string {
+	return base64.RawURLEncoding.EncodeToString(in)
 }

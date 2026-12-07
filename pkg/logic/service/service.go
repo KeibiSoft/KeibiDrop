@@ -1414,8 +1414,8 @@ func (kd *KeibidropServiceImpl) StreamFile(req *bindings.StreamFileRequest, stre
 		return status.Errorf(codes.OutOfRange, "start_offset %d exceeds file size %d", req.StartOffset, fileSize)
 	}
 
-	// StreamFile sends at most BlockSize per frame; a larger buffer is waste.
-	buf := make([]byte, config.BlockSize)
+	// StreamFile sends at most BlockSize per frame, and never more than the file holds.
+	buf := make([]byte, streamBufSize(fileSize, req.StartOffset))
 	chunkSize := uint64(config.BlockSize)
 	offset := req.StartOffset
 

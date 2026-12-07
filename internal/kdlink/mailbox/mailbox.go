@@ -190,20 +190,6 @@ func (b Box) Messages(f string) ([]string, error) {
 	return out, nil
 }
 
-// Newest is the newest message name in folder f by modification time, or "".
-func (b Box) Newest(f string) string {
-	names, _ := b.Messages(f)
-	var best string
-	var bestT time.Time
-	for _, n := range names {
-		st, err := os.Stat(b.Path(f, n))
-		if err == nil && (best == "" || st.ModTime().After(bestT)) {
-			best, bestT = n, st.ModTime()
-		}
-	}
-	return best
-}
-
 // Recent lists up to n message names in folder f, newest first by modification
 // time.
 func (b Box) Recent(f string, n int) []string {

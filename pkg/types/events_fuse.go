@@ -38,27 +38,3 @@ func StatToAttr(stat *fuse.Stat_t) *keibidrop.Attr {
 		Flags:            stat.Flags,
 	}
 }
-
-// AttrToStat converts a protobuf Attr back to a FUSE Stat_t.
-func AttrToStat(attr *keibidrop.Attr) *fuse.Stat_t {
-	if attr == nil {
-		return nil
-	}
-
-	return &fuse.Stat_t{
-		Dev:      attr.Dev,
-		Ino:      attr.Ino,
-		Mode:     attr.Mode,
-		Size:     attr.Size,
-		Atim:     NanoToTimespec(attr.AccessTime),
-		Mtim:     NanoToTimespec(attr.ModificationTime),
-		Ctim:     NanoToTimespec(attr.ChangeTime),
-		Birthtim: NanoToTimespec(attr.BirthTime),
-		Flags:    attr.Flags,
-	}
-}
-
-// NanoToTimespec converts nanoseconds since Unix epoch to a fuse.Timespec.
-func NanoToTimespec(ns uint64) fuse.Timespec {
-	return fuse.NewTimespec(time.Unix(0, int64(ns))) //nolint:gosec // G115: nanoseconds fit int64 until year 2262
-}

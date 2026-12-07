@@ -58,7 +58,10 @@ func (pk *Packer) Pack(src []byte, kind Kind) (data []byte, frames []*bindings.F
 		}
 		pk.lastEnd = end
 	}()
-	if need := len(src) + Bound; cap(pk.scratch) < need {
+	// Room for every attempt without growth: the message, and what an attempt on its
+	// largest frame may add. Bound is that margin for a full frame; a 64 KiB file needs
+	// 73 KiB, not 641.
+	if need := len(src) + min(len(src), MaxFrame)/8 + 1024; cap(pk.scratch) < need {
 		pk.scratch = make([]byte, 0, need)
 	}
 	fr := make([]Frame, 0, (len(src)+MaxFrame-1)/MaxFrame)

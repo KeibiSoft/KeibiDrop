@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -51,6 +52,14 @@ type PreConnectFunc func(alice, bob *common.KeibiDrop, aliceSave, bobSave string
 // SetupPeerPair creates two KeibiDrop instances connected through a mock relay.
 // Uses t.TempDir() for all directories, dynamic ports in the 26100-26999 range,
 // and ::1 for IPv6 loopback. Returns a fully connected pair ready for file operations.
+// testReadAheadMB is the read-ahead window of the test peers. The tests run with it off
+// (0) unless KD_TEST_READAHEAD_MB says otherwise; the product's default is 64. One run of
+// the suite with KD_TEST_READAHEAD_MB=64 covers the read path people have.
+func testReadAheadMB() int {
+	mb, _ := strconv.Atoi(os.Getenv("KD_TEST_READAHEAD_MB"))
+	return mb
+}
+
 func SetupPeerPair(t *testing.T, isFuse bool) *TestPair {
 	return SetupPeerPairWithTimeout(t, isFuse, 30*time.Second)
 }
@@ -133,6 +142,7 @@ func setupPeerPairImpl(t *testing.T, aliceFuse bool, bobFuse bool, timeout time.
 		aliceMount, aliceSave, prefetchOnOpen, true, "::1")
 	require.NoError(err)
 	kdAlice.AutoCache = liveCollab
+	kdAlice.ReadAheadWindowMB = testReadAheadMB()
 
 	// Create Bob with ::1 loopback
 	kdBob, err := common.NewKeibiDropWithIP(ctx, logger.With("peer", "bob"),
@@ -140,6 +150,7 @@ func setupPeerPairImpl(t *testing.T, aliceFuse bool, bobFuse bool, timeout time.
 		bobMount, bobSave, prefetchOnOpen, true, "::1")
 	require.NoError(err)
 	kdBob.AutoCache = liveCollab
+	kdBob.ReadAheadWindowMB = testReadAheadMB()
 
 	// Exchange fingerprints
 	aliceFp, err := kdAlice.ExportFingerprint()

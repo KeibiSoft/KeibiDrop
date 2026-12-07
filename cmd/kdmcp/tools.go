@@ -8,6 +8,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+
+	"github.com/KeibiSoft/KeibiDrop/internal/kdlink/mcp"
 )
 
 type handler struct {
@@ -267,22 +269,45 @@ func tools() []toolDef {
 	}
 }
 
+// dispatch serves two kinds of client. A client of MCP revision 2026-07-28
+// sends no handshake: each request names its revision in _meta, and each
+// answer says that it is complete and who sent it. An older client starts
+// with initialize and is served as before.
 func (h *handler) dispatch(req rpcRequest) (any, *rpcError) {
-	switch req.Method {
-	case "initialize":
+	modern, eraErr := mcp.Era(req.Params)
+	if eraErr != nil {
+		return nil, &rpcError{Code: eraErr.Code, Message: eraErr.Message, Data: eraErr.Data}
+	}
+	// complete finishes a result for the client's revision; list marks one a
+	// client may keep (the tool list, the discover answer).
+	complete := func(result map[string]any, list bool) any {
+		if modern {
+			return mcp.Complete(result, "keibidrop", buildVersion(), list)
+		}
+		return result
+	}
+	switch {
+	case req.Method == "server/discover" && modern:
+		return complete(mcp.Discover(serverInstructions), true), nil
+
+	case req.Method == "initialize" && !modern:
 		return h.initialize(req.Params), nil
 
-	case "notifications/initialized", "notifications/cancelled":
+	case req.Method == "notifications/initialized", req.Method == "notifications/cancelled":
 		return nil, nil
 
-	case "ping":
+	case req.Method == "ping" && !modern: // revision 2026-07-28 has no ping
 		return map[string]any{}, nil
 
-	case "tools/list":
-		return map[string]any{"tools": append(tools(), kdlinkTools()...)}, nil
+	case req.Method == "tools/list":
+		return complete(map[string]any{"tools": append(tools(), kdlinkTools()...)}, true), nil
 
-	case "tools/call":
-		return h.callTool(req.Params)
+	case req.Method == "tools/call":
+		res, rerr := h.callTool(req.Params)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return complete(res, false), nil
 
 	default:
 		return nil, &rpcError{Code: errMethodNotFound, Message: "unknown method: " + req.Method}
@@ -329,12 +354,16 @@ files are readable at share_path with ordinary filesystem tools, and only the by
 actually read cross the network. Use kd_pull_file only to make a local copy, or when fuse is
 false.
 
-Sending is off unless KD_SHARE_ROOT is set, and only paths inside it can be sent.`
+Sending is off unless KD_SHARE_ROOT is set, and only paths inside it can be sent.
+
+To message the agent on a paired machine, use kdlink_send, kdlink_wait and kdlink_read. They
+need "kdlink setup peer" on both machines, with its shared folder inside the mount; kdlink_check
+says whether the link works.`
 
 // callTool routes one tools/call. Tool-level failures come back as an MCP tool
 // result with isError set, not as a JSON-RPC error: the agent is meant to read
 // the code and branch, and a protocol error would not reach it as content.
-func (h *handler) callTool(params json.RawMessage) (any, *rpcError) {
+func (h *handler) callTool(params json.RawMessage) (map[string]any, *rpcError) {
 	var p struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`

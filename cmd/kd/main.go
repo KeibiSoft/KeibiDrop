@@ -1601,6 +1601,7 @@ AGENT SURFACE (non-interactive; every verb below is additive):
   kd transfers                   List every transfer this daemon started.
   kd mount-info                  Where the peer's files are readable, and if live.
   kd wait-mount                  Block until the FUSE mount is live.
+  kd mcpfs help                  An MCP server as a folder of files (experimental).
 
   --timeout=<seconds>            Cap any blocking verb. Default 60.
 
@@ -1708,6 +1709,10 @@ func main() {
 		if !resp.OK {
 			os.Exit(exitCodeFor(resp.Code))
 		}
+	case "mcpfs":
+		// A folder on this machine needs no daemon. Sharing asks it one thing:
+		// where the Teleport folder is.
+		os.Exit(runMcpfs(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	case "help", "--help", "-h":
 		printHelp()
 	case "--version", "-v":

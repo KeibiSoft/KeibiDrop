@@ -87,6 +87,8 @@ func main() {
 	// live_collab toggle: when set, enable macFUSE auto_cache so a peer's
 	// same-size in-place edit is seen live (at the cost of mmap-write integrity).
 	kd.AutoCache = os.Getenv("KEIBIDROP_LIVE_COLLAB") == "1"
+	// The read-ahead window, off unless the test run sets it (the product's default is 64).
+	kd.ReadAheadWindowMB, _ = strconv.Atoi(os.Getenv("KD_TEST_READAHEAD_MB"))
 
 	go kd.Run()
 	fmt.Println("READY")

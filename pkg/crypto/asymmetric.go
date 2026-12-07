@@ -140,11 +140,6 @@ func DeriveFoldSalt(ikm []byte) ([]byte, error) {
 	return deriveKeyInternal(sha512.New, "KeibiDrop-fold-salt-v1", KeySize, ikm)
 }
 
-func Fingerprint(pub []byte) string {
-	sum := sha512.Sum512(pub)
-	return base64.RawURLEncoding.EncodeToString(sum[:])
-}
-
 // ProtocolFingerprintV0 computes a stable fingerprint hash of ordered public keys.
 func ProtocolFingerprintV0(pubkeys map[string][]byte) (string, error) {
 	// Deterministic key order

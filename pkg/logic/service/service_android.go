@@ -586,8 +586,8 @@ func (kd *KeibidropServiceImpl) StreamFile(req *bindings.StreamFileRequest, stre
 	fileSize := uint64(finfo.Size())
 	packer := kd.packerFor(fh, req.Path)
 
-	// StreamFile sends at most BlockSize per frame; a larger buffer is waste.
-	buf := make([]byte, config.BlockSize)
+	// StreamFile sends at most BlockSize per frame, and never more than the file holds.
+	buf := make([]byte, streamBufSize(fileSize, req.StartOffset))
 	chunkSize := uint64(config.BlockSize)
 	offset := req.StartOffset
 
