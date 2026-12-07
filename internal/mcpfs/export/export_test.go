@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -125,6 +126,8 @@ func TestWrite_ScriptsOnlyWithADriver(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		// Windows keeps no run bit on a file: there the .cmd script is the one that runs.
+		canRun := runtime.GOOS == "windows" || st.Mode()&0o100 != 0
 		return fp.All(
 			fp.True("a script per tool", slices.Contains(f.Files, "tools/search") && slices.Contains(f.Files, "tools/search.cmd")),
 			fp.True("it starts as a shell script", strings.HasPrefix(sh, "#!/bin/sh\n# search\n")),
@@ -132,7 +135,7 @@ func TestWrite_ScriptsOnlyWithADriver(t *testing.T) {
 			fp.True("it runs the driver", strings.HasSuffix(sh, `exec '/opt/it'\''s here/kd' mcpfs invoke "$0" "$@"`+"\n")),
 			fp.True("a description of two lines is two comment lines", strings.Contains(odd, "# A name with a quote.\n# Two lines.\n")),
 			fp.Equal("the Windows script", read(t, root, "tools/search.cmd"), "@echo off\r\n\"/opt/it's here/kd\" mcpfs invoke \"%~f0\" %*\r\n"),
-			fp.True("the script can be run", st.Mode()&0o100 != 0),
+			fp.True("the script can be run", canRun),
 		)
 	})
 }
