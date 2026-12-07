@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 	"io"
 	"log/slog"
 	"os"
@@ -19,11 +20,13 @@ import (
 	"time"
 
 	bindings "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
+	"github.com/KeibiSoft/KeibiDrop/internal/wallclock"
+	"github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
+	"github.com/KeibiSoft/KeibiDrop/pkg/codec"
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 	synctracker "github.com/KeibiSoft/KeibiDrop/pkg/sync-tracker"
-	"github.com/winfsp/cgofuse/fuse"
 	"github.com/zeebo/xxh3"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -46,6 +49,14 @@ type KeibidropServiceImpl struct {
 	SyncTracker  *synctracker.SyncTracker
 	OnEvent      func(string)
 	OnDisconnect func() // Called (in goroutine) when peer sends DISCONNECT; cancels context to trigger cleanup.
+	// OnTransferOffer receives a friend's transfer offer (0.6.0, send.go).
+	OnTransferOffer func(*bindings.TransferOfferRequest)
+	// OnSharedFileRead receives the LocalFiles key of a no-FUSE shared file the
+	// friend opens, so the sharer checks it for edits. It must not block.
+	OnSharedFileRead func(name string)
+	// PeerCodec is what this side may pack for the connected peer, derived from
+	// the handshake. Nil means raw frames.
+	PeerCodec func() codec.Policy
 
 	// ShareReadOnly rejects every inbound mutation (add/edit/remove/rename,
 	// file or dir) before it touches disk or the tracker. The origin-side
@@ -69,6 +80,10 @@ type KeibidropServiceImpl struct {
 	// cancelled (it was part of git's atomic .lock→rename dance, not a real deletion).
 	pendingRemovesMu sync.Mutex
 	pendingRemoves   map[string]*pendingRemove
+	// pendingDirRemoves: a friend's folder removals waiting for their files'
+	// buffered removes (bufferRemoveDir); under pendingRemovesMu.
+	pendingDirRemoves map[string]*time.Timer
+	dirRemoveMu       sync.Mutex // one folder removal at a time (removeFriendDir)
 }
 
 // FS returns the current FUSE tree, or nil before the first publish or after
@@ -164,6 +179,7 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 		return nil, ErrGRPCInvalidArgument
 	case bindings.NotifyType_ADD_DIR:
 		logger.Info("Mkdir called")
+		kd.cancelPendingDirRemove(req.Path) // the folder is back
 
 		// Without a mount there is no tree to add a folder to; files under it
 		// still arrive with their paths. Same rule as ADD_FILE.
@@ -185,15 +201,11 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 		logger.Info("Edit dir is not implemented")
 		// TODO: Modify the attr time as per the client payload.
 	case bindings.NotifyType_REMOVE_DIR:
-		// Peer stopped sharing this directory. Remove from our view but keep any local data.
-		logger.Info("Remove dir reference", "path", req.Path)
-
-		if kd.FS() != nil && kd.FS().Root() != nil {
-			kd.FS().Root().Adm.Lock()
-			delete(kd.FS().Root().AllDirMap, req.Path)
-			kd.FS().Root().Adm.Unlock()
-			logger.Info("Removed directory reference from view", "path", req.Path)
-		}
+		// The friend removed the folder. Its files' removes wait 1000 ms
+		// (bufferRemove), so the folder's removal waits longer, then takes
+		// what is left only when none of it is this side's (removeFriendDir).
+		logger.Info("Buffering folder remove", "path", req.Path)
+		kd.bufferRemoveDir(req.Path, logger)
 	case bindings.NotifyType_ADD_FILE:
 		// Cancel any pending buffered REMOVE for this path — the file wasn't
 		// really deleted, git just did REMOVE→CREATE as part of atomic write.
@@ -253,6 +265,13 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 		if kd.FS().Root() == nil {
 			logger.Warn("Nil Root FS")
 			return nil, ErrGRPCFailedPrecondition
+		}
+
+		if handled, err := kd.lateAnnounceOfGoneName(logger, req); handled {
+			if err != nil {
+				return nil, ErrGRPCInvalidArgument
+			}
+			return &bindings.NotifyResponse{}, nil
 		}
 
 		err := kd.FS().Root().AddRemoteFileWithBase(logger, req.Path, req.Name, statFromAttr(req.Attr), req.BaseMtimeNs)
@@ -328,6 +347,13 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 			return nil, ErrGRPCFailedPrecondition
 		}
 
+		if handled, err := kd.lateAnnounceOfGoneName(logger, req); handled {
+			if err != nil {
+				return nil, ErrGRPCFailedPrecondition
+			}
+			return &bindings.NotifyResponse{}, nil
+		}
+
 		err := kd.FS().Root().EditRemoteFileWithBase(logger, req.Path, req.Name, statFromAttr(req.Attr), req.BaseMtimeNs)
 
 		if err != nil {
@@ -354,7 +380,24 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 		logger.Info("Rename file", "oldPath", req.OldPath, "newPath", req.Path)
 
 		isDirRename := false
+		ownSource := false // the friend moved a file of ours, not one it sent
 		if kd.FS() != nil && kd.FS().Root() != nil {
+			// On a disk that ignores case, a source that folds onto another
+			// entry never entered the mount: the friend's file comes in under
+			// its new name. A target that folds onto an entry stays out.
+			r := kd.FS().Root()
+			if r.CaseAlias(req.OldPath) {
+				logger.Info("Rename of a name that is not an entry here: it folds onto another entry, whose file stays", "oldPath", req.OldPath)
+				if req.Attr != nil {
+					_ = r.AddRemoteFileWithBase(logger, req.Path, filepath.Base(req.Path), statFromAttr(req.Attr), req.BaseMtimeNs)
+				}
+				return &bindings.NotifyResponse{}, nil
+			}
+			if r.CaseClash(req.Path, req.OldPath) != "" {
+				return &bindings.NotifyResponse{}, nil
+			}
+			defer r.CaseUnclaim(req.Path)
+			defer r.CaseRenamed(req.Path)
 			oldDiskPath := filepath.Clean(filepath.Join(kd.FS().Root().RealPathOfFile, req.OldPath))
 			newDiskPath := filepath.Clean(filepath.Join(kd.FS().Root().RealPathOfFile, req.Path))
 
@@ -445,6 +488,7 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 			// (collision), only retire the old-path entry.
 			kd.FS().Root().AfmLock.Lock()
 			if f, ok := kd.FS().Root().AllFileMap[req.OldPath]; ok {
+				ownSource = !exists
 				delete(kd.FS().Root().AllFileMap, req.OldPath)
 				tgtLocal, hasTgtLocal := kd.FS().Root().AllFileMap[req.Path]
 				if !collision && (!hasTgtLocal || tgtLocal == f) {
@@ -515,7 +559,7 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 			// RENAME arrives immediately. If the target already exists in
 			// RemoteFiles (e.g., .git/HEAD), trigger re-download now so the
 			// peer doesn't read stale content during the debounce window.
-			if !exists && !isDirRename && !collision && !conflictSkip && req.Attr != nil && req.Attr.Size > 0 {
+			if !exists && !ownSource && !isDirRename && !collision && !conflictSkip && req.Attr != nil && req.Attr.Size > 0 {
 				// The rename's SOURCE was a transient temp the peer never received
 				// (git writes tmp_pack_XXX / *.lock then renames to the FINAL name),
 				// so neither map had it and the disk rename above failed with
@@ -535,6 +579,13 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 					return nil, ErrGRPCFailedPrecondition
 				}
 			}
+
+			// The friend moved a file of ours, and the bytes stay ours: when
+			// ours is newer than the version moved, it goes out under the new
+			// name.
+			if ownSource && !isDirRename && req.Attr != nil {
+				kd.FS().Root().AnnounceIfNewer(req.Path, int64(req.Attr.ModificationTime))
+			}
 		}
 
 		// Handle non-FUSE mode.
@@ -550,7 +601,7 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 				}
 				kd.SyncTracker.RemoteFiles[req.Path] = f
 				logger.Info("Renamed file in sync tracker", "oldPath", req.OldPath, "newPath", req.Path, "size", f.Size)
-			} else if !isDirRename && req.Attr != nil && req.Attr.Size > 0 {
+			} else if !isDirRename && !ownSource && req.Attr != nil && req.Attr.Size > 0 {
 				// Old path wasn't tracked (temp file notification was debounced away).
 				// Create entry with the correct size from the RENAME attr.
 				kd.SyncTracker.RemoteFiles[req.Path] = &synctracker.File{
@@ -593,8 +644,16 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 	case bindings.NotifyType_RENAME_DIR:
 		// Peer renamed/moved a directory. OldPath -> Path.
 		logger.Info("Rename directory", "oldPath", req.OldPath, "newPath", req.Path)
+		kd.cancelPendingDirRemove(req.OldPath)
+		kd.cancelPendingDirRemove(req.Path)
 
 		if kd.FS() != nil && kd.FS().Root() != nil {
+			r := kd.FS().Root()
+			if r.CaseAlias(req.OldPath) || r.CaseClash(req.Path, req.OldPath) != "" {
+				return &bindings.NotifyResponse{}, nil
+			}
+			defer r.CaseUnclaim(req.Path)
+			defer r.CaseRenamed(req.Path)
 			kd.FS().Root().Adm.Lock()
 			if dir, ok := kd.FS().Root().AllDirMap[req.OldPath]; ok {
 				delete(kd.FS().Root().AllDirMap, req.OldPath)
@@ -621,22 +680,35 @@ func (kd *KeibidropServiceImpl) reportPeerChange(req *bindings.NotifyRequest) {
 	if fs == nil {
 		return
 	}
+	for _, c := range peerChanges(req) {
+		fs.PeerChanged(c.path, c.kind)
+	}
+}
+
+// peerChange is one path a friend's notification touches, and what happened
+// to it.
+type peerChange struct {
+	path string
+	kind filesystem.PeerChange
+}
+
+// peerChanges lists what a notification did to each path, for the file manager
+// refresh and the kernel push. A rename removes the old path and adds the new.
+// Removes report after their buffers.
+func peerChanges(req *bindings.NotifyRequest) []peerChange {
 	switch req.Type {
 	case bindings.NotifyType_ADD_FILE:
-		fs.PeerChanged(req.Path, filesystem.PeerAdded)
+		return []peerChange{{req.Path, filesystem.PeerAdded}}
 	case bindings.NotifyType_EDIT_FILE:
-		fs.PeerChanged(req.Path, filesystem.PeerEdited)
+		return []peerChange{{req.Path, filesystem.PeerEdited}}
 	case bindings.NotifyType_ADD_DIR:
-		fs.PeerChanged(req.Path, filesystem.PeerDirAdded)
-	case bindings.NotifyType_REMOVE_DIR:
-		fs.PeerChanged(req.Path, filesystem.PeerDirRemoved)
+		return []peerChange{{req.Path, filesystem.PeerDirAdded}}
 	case bindings.NotifyType_RENAME_FILE:
-		fs.PeerChanged(req.OldPath, filesystem.PeerRemoved)
-		fs.PeerChanged(req.Path, filesystem.PeerAdded)
+		return []peerChange{{req.OldPath, filesystem.PeerRemoved}, {req.Path, filesystem.PeerAdded}}
 	case bindings.NotifyType_RENAME_DIR:
-		fs.PeerChanged(req.OldPath, filesystem.PeerDirRemoved)
-		fs.PeerChanged(req.Path, filesystem.PeerDirAdded)
+		return []peerChange{{req.OldPath, filesystem.PeerDirRemoved}, {req.Path, filesystem.PeerDirAdded}}
 	}
+	return nil
 }
 
 // BatchNotify processes multiple notifications in a single RPC call.
@@ -678,6 +750,10 @@ type pendingRemove struct {
 	armedAt time.Time
 }
 
+// removeBufferDelay is how long a friend's REMOVE_FILE waits for an ADD or a
+// RENAME that cancels it. A variable so a test can shrink it.
+var removeBufferDelay = seam.New(1000 * time.Millisecond)
+
 // bufferRemove delays a REMOVE_FILE by 1000ms; CancelPendingRemove discards
 // it. The declared base rides along for the edit-race check.
 func (kd *KeibidropServiceImpl) bufferRemove(path string, baseMtimeNs int64, logger *slog.Logger) {
@@ -695,7 +771,7 @@ func (kd *KeibidropServiceImpl) bufferRemove(path string, baseMtimeNs int64, log
 
 	armedAt := time.Now()
 	pr := &pendingRemove{armedAt: armedAt}
-	pr.timer = time.AfterFunc(1000*time.Millisecond, func() {
+	pr.timer = time.AfterFunc(removeBufferDelay.Load(), func() {
 		kd.pendingRemovesMu.Lock()
 		delete(kd.pendingRemoves, path)
 		kd.pendingRemovesMu.Unlock()
@@ -734,6 +810,146 @@ func (kd *KeibidropServiceImpl) cancelAllPendingRemoves() {
 		pr.timer.Stop()
 	}
 	kd.pendingRemoves = nil
+	for _, t := range kd.pendingDirRemoves {
+		t.Stop()
+	}
+	kd.pendingDirRemoves = nil
+}
+
+// dirRemoveDelay is how long a friend's folder removal waits: past the 1000
+// ms buffer of the file removes before it (rm -r sends a folder's files
+// first). A variable so a test can shrink it.
+var dirRemoveDelay = seam.New(1200 * time.Millisecond)
+
+// bufferRemoveDir delays a friend's REMOVE_DIR by dirRemoveDelay. An ADD_DIR
+// or a rename of the folder cancels it (cancelPendingDirRemove).
+func (kd *KeibidropServiceImpl) bufferRemoveDir(path string, logger *slog.Logger) {
+	kd.pendingRemovesMu.Lock()
+	defer kd.pendingRemovesMu.Unlock()
+	if kd.pendingDirRemoves == nil {
+		kd.pendingDirRemoves = make(map[string]*time.Timer)
+	}
+	if t, ok := kd.pendingDirRemoves[path]; ok {
+		t.Stop()
+	}
+	var t *time.Timer
+	t = time.AfterFunc(dirRemoveDelay.Load(), func() {
+		kd.pendingRemovesMu.Lock()
+		current := kd.pendingDirRemoves[path] == t // not cancelled or replaced meanwhile
+		if current {
+			delete(kd.pendingDirRemoves, path)
+		}
+		kd.pendingRemovesMu.Unlock()
+		if current {
+			kd.removeFriendDir(path, logger)
+		}
+	})
+	kd.pendingDirRemoves[path] = t
+}
+
+// cancelPendingDirRemove drops a buffered folder removal: the friend made the
+// folder again, or moved it.
+func (kd *KeibidropServiceImpl) cancelPendingDirRemove(path string) {
+	kd.pendingRemovesMu.Lock()
+	defer kd.pendingRemovesMu.Unlock()
+	if t, ok := kd.pendingDirRemoves[path]; ok {
+		t.Stop()
+		delete(kd.pendingDirRemoves, path)
+		kd.Logger.Info("Cancelled buffered folder remove", "path", path)
+	}
+}
+
+// removeFriendDir runs a friend's buffered folder removal, bottom-up, when only
+// empty folders and files that never sync remain. A folder that holds a file of
+// this side's stays, with the folders above it.
+func (kd *KeibidropServiceImpl) removeFriendDir(path string, logger *slog.Logger) {
+	fs := kd.FS()
+	if fs == nil {
+		return
+	}
+	root := fs.Root()
+	if root == nil {
+		return
+	}
+	saveRoot := filepath.Clean(root.LocalDownloadFolder)
+	disk := filepath.Clean(filepath.Join(saveRoot, path))
+	rel, err := filepath.Rel(saveRoot, disk)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		logger.Warn("Refusing a folder removal outside the save folder", "path", path)
+		return
+	}
+	// One removal at a time: rm -r's folders arrive together, their timers
+	// fire together, and their trees overlap.
+	kd.dirRemoveMu.Lock()
+	kept := !pruneFriendDir(disk)
+	kd.dirRemoveMu.Unlock()
+	if kept {
+		logger.Info("Folder kept: it holds this side's files", "path", path)
+		return
+	}
+	fusePath := path
+	if !strings.HasPrefix(fusePath, "/") {
+		fusePath = "/" + fusePath
+	}
+	root.Adm.Lock()
+	for k := range root.AllDirMap {
+		if k == fusePath || strings.HasPrefix(k, fusePath+"/") {
+			delete(root.AllDirMap, k)
+		}
+	}
+	root.Adm.Unlock()
+	logger.Info("Executed buffered folder remove", "path", path)
+	fs.PeerChanged(path, filesystem.PeerDirRemoved)
+}
+
+// pruneFriendDir removes dir bottom-up when all that is left in it can go. It
+// never follows a symlink and reports whether dir is gone.
+func pruneFriendDir(dir string) bool {
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return true
+	}
+	if err != nil || !info.IsDir() {
+		return false // a symlink or a file under the folder's name
+	}
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	keep := false
+	var leftovers []string
+	for _, e := range entries {
+		p := filepath.Join(dir, e.Name())
+		switch {
+		case e.IsDir():
+			if !pruneFriendDir(p) {
+				keep = true
+			}
+		case e.Type().IsRegular() && leftoverOnly(e.Name()):
+			leftovers = append(leftovers, p)
+		default:
+			keep = true // this side's file, or a symlink
+		}
+	}
+	if keep {
+		return false
+	}
+	for _, p := range leftovers {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return false
+		}
+	}
+	err = os.Remove(dir)
+	return err == nil || os.IsNotExist(err)
+}
+
+// leftoverOnly reports whether a file never syncs and means nothing once the
+// friend's folder is gone: a sidecar, a SQLite -shm, OS metadata.
+func leftoverOnly(name string) bool {
+	return IsInternalPath("/"+name) || strings.HasPrefix(name, "._")
 }
 
 // executeRemove runs the buffered REMOVE_FILE. armedAt: a cache file written
@@ -753,6 +969,13 @@ func (kd *KeibidropServiceImpl) executeRemove(path string, baseMtimeNs int64, lo
 		if !strings.HasPrefix(fusePath, "/") {
 			fusePath = "/" + fusePath
 		}
+		// On a disk that ignores case, a friend's name that folds onto another
+		// entry here never entered the mount, and its disk path is that
+		// entry's file: nothing of the friend's to delete on the disk.
+		alias := root.CaseAlias(fusePath)
+		if alias {
+			logger.Info("Remove of a name that is not an entry here: it folds onto another entry, whose file stays", "path", path)
+		}
 		if st, err := os.Stat(cachePath); err == nil && !armedAt.IsZero() && st.ModTime().After(armedAt) {
 			// A read also makes and fills the cache file. Only a write of
 			// this peer outranks the delete: a newer mtime alone kept a
@@ -762,6 +985,10 @@ func (kd *KeibidropServiceImpl) executeRemove(path string, baseMtimeNs int64, lo
 				return
 			}
 		}
+		// held: this side had the file (an item, a friend entry, a copy on
+		// disk). Without one, the friend deleted a file before this side heard
+		// of it: nothing is stale, so nothing refreshes.
+		held := false
 		// A delete below local authority raced an unseen edit: preserve as
 		// a sibling first. Base 0 keeps the plain delete.
 		if baseMtimeNs != 0 && root.SwapWouldConflict(fusePath, baseMtimeNs) {
@@ -770,15 +997,26 @@ func (kd *KeibidropServiceImpl) executeRemove(path string, baseMtimeNs int64, lo
 					"path", path, "error", pErr)
 				return
 			}
+			held = true
 		}
+		// Mark the friend's object before the maps change: Getattr and OpenEx
+		// refuse to adopt a marked object, so none comes back between the two
+		// deletes.
+		root.RemoteFilesLock.RLock()
+		if rf := root.RemoteFiles[fusePath]; rf != nil {
+			rf.PeerStoppedSharing.Store(true)
+		}
+		root.RemoteFilesLock.RUnlock()
+
 		// Web and no-FUSE peers send bare names; the FUSE maps key by "/".
 		hasOpenHandles := false
 		root.AfmLock.Lock()
 		file, exists := root.AllFileMap[fusePath]
 		if exists && file != nil {
+			held = true
+			file.PeerStoppedSharing.Store(true)
 			openCount := file.CountOpenDescriptors()
 			if openCount > 0 {
-				file.PeerStoppedSharing = true
 				hasOpenHandles = true
 				logger.Info("File has open handles, marking for removal after download", "path", path, "openHandles", openCount)
 			} else {
@@ -789,6 +1027,7 @@ func (kd *KeibidropServiceImpl) executeRemove(path string, baseMtimeNs int64, lo
 
 		root.RemoteFilesLock.Lock()
 		if rf, rfOk := root.RemoteFiles[fusePath]; rfOk {
+			held = true
 			if rf.PrefetchCancel != nil {
 				rf.PrefetchCancel()
 				rf.PrefetchCancel = nil
@@ -797,12 +1036,19 @@ func (kd *KeibidropServiceImpl) executeRemove(path string, baseMtimeNs int64, lo
 		}
 		root.RemoteFilesLock.Unlock()
 
-		if !hasOpenHandles {
-			if rmErr := os.Remove(cachePath); rmErr != nil && !os.IsNotExist(rmErr) {
+		if !hasOpenHandles && !alias {
+			rmErr := os.Remove(cachePath)
+			if rmErr != nil && !os.IsNotExist(rmErr) {
 				logger.Warn("Failed to remove cache file", "path", cachePath, "error", rmErr)
 			}
+			held = held || !os.IsNotExist(rmErr)
+			// Its sidecar too, as the local unlink drops it: an orphan
+			// outlives the file and reads as a later same-name file's state.
+			_ = os.Remove(filesystem.BitmapPath(cachePath))
 		}
-		fs.PeerChanged(path, filesystem.PeerRemoved)
+		if held {
+			fs.PeerChanged(path, filesystem.PeerRemoved)
+		}
 	}
 
 	if kd.SyncTracker != nil {
@@ -850,20 +1096,33 @@ func (kd *KeibidropServiceImpl) upsertRemoteInTracker(req *bindings.NotifyReques
 
 // resolveFUSEPath returns the on-disk path for a peer-requested path in FUSE
 // mode: AllFileMap first (keys carry a leading "/"), then SyncTracker.LocalFiles
-// (drag-and-drop AddFile entries). Returns "" if not found. Each map lock is
-// held only briefly and never across the returned path's use. Caller must have
-// verified kd.FS() and kd.FS().Root() are non-nil.
+// (drag-and-drop AddFile entries), except that a file this side shared wins
+// over the peer's own copy. Returns "" if not found. Each map lock is held
+// briefly; the caller has checked that kd.FS() and its Root are non-nil.
 func (kd *KeibidropServiceImpl) resolveFUSEPath(path string) string {
 	fuseKey := path
 	if !strings.HasPrefix(fuseKey, "/") {
 		fuseKey = "/" + fuseKey
 	}
-	kd.FS().Root().AfmLock.RLock()
-	f, ok := kd.FS().Root().AllFileMap[fuseKey]
-	kd.FS().Root().AfmLock.RUnlock()
+	root := kd.FS().Root()
+	root.AfmLock.RLock()
+	f, ok := root.AllFileMap[fuseKey]
+	root.AfmLock.RUnlock()
+	if ok && !root.HoldsPeersCopy(fuseKey) {
+		return f.RealPathOfFile
+	}
+	if shared := kd.sharedFilePath(path); shared != "" {
+		return shared
+	}
 	if ok {
 		return f.RealPathOfFile
 	}
+	return ""
+}
+
+// sharedFilePath is the on-disk path of a file this side shared with AddFile
+// under path, with or without its leading "/"; "" when there is none.
+func (kd *KeibidropServiceImpl) sharedFilePath(path string) string {
 	if kd.SyncTracker == nil {
 		return ""
 	}
@@ -888,6 +1147,7 @@ func (kd *KeibidropServiceImpl) Read(stream bindings.KeibiService_ReadServer) er
 		var openedPath string
 		// Allocated on the first request. A stream that never reads costs no buffer.
 		var buf []byte
+		var packer *codec.Packer
 
 		for {
 			rec, err := stream.Recv()
@@ -902,7 +1162,7 @@ func (kd *KeibidropServiceImpl) Read(stream bindings.KeibiService_ReadServer) er
 				if fh != nil {
 					fh.Close()
 				}
-				if err == context.Canceled || status.Code(err) == codes.Canceled {
+				if peerCancelled(err) {
 					logger.Debug("Stream cancelled by peer", "error", err)
 					return nil
 				}
@@ -917,10 +1177,12 @@ func (kd *KeibidropServiceImpl) Read(stream bindings.KeibiService_ReadServer) er
 				lookupPath := strings.TrimPrefix(rec.Path, "/")
 				// Lock only the lookup; copy the path and stream lock-free.
 				kd.SyncTracker.LocalFilesMu.RLock()
-				f, ok := kd.SyncTracker.LocalFiles[lookupPath]
+				key := lookupPath
+				f, ok := kd.SyncTracker.LocalFiles[key]
 				if !ok {
 					// Fallback: try original path (e.g. full path stored by PullFile).
-					f, ok = kd.SyncTracker.LocalFiles[rec.Path]
+					key = rec.Path
+					f, ok = kd.SyncTracker.LocalFiles[key]
 				}
 				var realPath string
 				if ok {
@@ -931,6 +1193,9 @@ func (kd *KeibidropServiceImpl) Read(stream bindings.KeibiService_ReadServer) er
 					logger.Warn("File not found", "rec", rec)
 					return status.Error(codes.NotFound, "file not found")
 				}
+				if kd.OnSharedFileRead != nil {
+					kd.OnSharedFileRead(key)
+				}
 
 				fh, err = kd.openServeRead(realPath)
 				if err != nil {
@@ -938,6 +1203,7 @@ func (kd *KeibidropServiceImpl) Read(stream bindings.KeibiService_ReadServer) er
 					return status.Error(codes.Internal, "error accessing file")
 				}
 				openedPath = rec.Path
+				packer = kd.packerFor(fh, rec.Path)
 			} else if openedPath != rec.Path {
 				fh.Close()
 				logger.Error("Multiple paths in same stream not supported", "requested", rec.Path)
@@ -966,8 +1232,10 @@ func (kd *KeibidropServiceImpl) Read(stream bindings.KeibiService_ReadServer) er
 				return status.Error(codes.Internal, "error reading file")
 			}
 
+			data, frames := packer.Pack(buf[:n], readKind(size))
 			err = stream.Send(&bindings.ReadResponse{
-				Data: buf[:n],
+				Data:   data,
+				Frames: frames,
 			})
 			if err != nil {
 				if errors.Is(err, io.EOF) {
@@ -1000,6 +1268,7 @@ func (kd *KeibidropServiceImpl) Read(stream bindings.KeibiService_ReadServer) er
 	var openedPath string
 	// Allocated on the first request. A stream that never reads costs no buffer.
 	var buf []byte
+	var packer *codec.Packer
 
 	for {
 		rec, err := stream.Recv()
@@ -1013,6 +1282,10 @@ func (kd *KeibidropServiceImpl) Read(stream bindings.KeibiService_ReadServer) er
 			}
 			if fh != nil {
 				fh.Close()
+			}
+			if peerCancelled(err) {
+				logger.Debug("Stream cancelled by peer", "error", err)
+				return nil
 			}
 			logger.Error("Failed to receive from stream", "error", err)
 			return status.Error(codes.Internal, "failed to receive read request")
@@ -1033,6 +1306,7 @@ func (kd *KeibidropServiceImpl) Read(stream bindings.KeibiService_ReadServer) er
 				return status.Error(codes.Internal, "error accessing file")
 			}
 			openedPath = rec.Path
+			packer = kd.packerFor(fh, rec.Path)
 		} else if openedPath != rec.Path {
 			fh.Close()
 			logger.Error("Multiple paths in same stream not supported", "requested", rec.Path)
@@ -1061,8 +1335,10 @@ func (kd *KeibidropServiceImpl) Read(stream bindings.KeibiService_ReadServer) er
 			return status.Error(codes.Internal, "error reading file")
 		}
 
+		data, frames := packer.Pack(buf[:n], readKind(size))
 		err = stream.Send(&bindings.ReadResponse{
-			Data: buf[:n],
+			Data:   data,
+			Frames: frames,
 		})
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -1093,13 +1369,18 @@ func (kd *KeibidropServiceImpl) StreamFile(req *bindings.StreamFileRequest, stre
 	if (kd.FS() == nil || kd.FS().Root() == nil) && kd.SyncTracker != nil {
 		lookupPath := strings.TrimPrefix(req.Path, "/")
 		kd.SyncTracker.LocalFilesMu.RLock()
-		f, ok := kd.SyncTracker.LocalFiles[lookupPath]
+		key := lookupPath
+		f, ok := kd.SyncTracker.LocalFiles[key]
 		if !ok {
-			f, ok = kd.SyncTracker.LocalFiles[req.Path]
+			key = req.Path
+			f, ok = kd.SyncTracker.LocalFiles[key]
 		}
 		kd.SyncTracker.LocalFilesMu.RUnlock()
 		if ok {
 			realPath = f.RealPathOfFile
+			if kd.OnSharedFileRead != nil {
+				kd.OnSharedFileRead(key)
+			}
 		}
 	} else if kd.FS() != nil && kd.FS().Root() != nil {
 		realPath = kd.resolveFUSEPath(req.Path)
@@ -1123,6 +1404,7 @@ func (kd *KeibidropServiceImpl) StreamFile(req *bindings.StreamFileRequest, stre
 		return status.Error(codes.Internal, "error stat file")
 	}
 	fileSize := uint64(finfo.Size())
+	packer := kd.packerFor(fh, req.Path)
 
 	// A start offset PAST EOF is an invalid request (for example a stale resume): reject it
 	// rather than return an empty stream a client could mistake for a successful zero-byte
@@ -1132,8 +1414,8 @@ func (kd *KeibidropServiceImpl) StreamFile(req *bindings.StreamFileRequest, stre
 		return status.Errorf(codes.OutOfRange, "start_offset %d exceeds file size %d", req.StartOffset, fileSize)
 	}
 
-	// StreamFile sends at most BlockSize per frame; a larger buffer is waste.
-	buf := make([]byte, config.BlockSize)
+	// StreamFile sends at most BlockSize per frame, and never more than the file holds.
+	buf := make([]byte, streamBufSize(fileSize, req.StartOffset))
 	chunkSize := uint64(config.BlockSize)
 	offset := req.StartOffset
 
@@ -1150,12 +1432,18 @@ func (kd *KeibidropServiceImpl) StreamFile(req *bindings.StreamFileRequest, stre
 			logger.Error("Failed to read file", "offset", offset, "error", readErr)
 			return status.Error(codes.Internal, "error reading file")
 		}
-		if n == 0 {
-			break
+		// A short read inside the stream's starting size means the file shrank:
+		// abort, as a short frame and a clean end read as a complete file. The
+		// text reaches 0.5.x receivers as it is.
+		if uint64(n) < size {
+			logger.Warn("File shrank while it was being sent", "offset", offset, "read", n, "want", size)
+			return status.Error(codes.Aborted, "file changed while it was being sent")
 		}
 
+		data, frames := packer.Pack(buf[:n], codec.KindStream)
 		if sendErr := stream.Send(&bindings.StreamFileResponse{
-			Data:      buf[:n],
+			Data:      data,
+			Frames:    frames,
 			Offset:    offset,
 			TotalSize: fileSize,
 		}); sendErr != nil {
@@ -1228,7 +1516,7 @@ func (kd *KeibidropServiceImpl) ReadBatch(req *bindings.ReadBatchRequest, stream
 			}
 			continue
 		}
-		if err := kd.streamBatchFile(stream, p, realPath, buf, &sent); err != nil {
+		if err := kd.streamBatchFile(stream, p, realPath, buf, req.MaxFileBytes, &sent); err != nil {
 			return err
 		}
 		served++
@@ -1240,7 +1528,7 @@ func (kd *KeibidropServiceImpl) ReadBatch(req *bindings.ReadBatchRequest, stream
 // streamBatchFile sends one file as frames. A read failure sends an err_code
 // frame and returns nil so the batch continues; a Send failure returns the
 // error and kills the batch.
-func (kd *KeibidropServiceImpl) streamBatchFile(stream bindings.KeibiService_ReadBatchServer, path, realPath string, buf []byte, sent *uint64) error {
+func (kd *KeibidropServiceImpl) streamBatchFile(stream bindings.KeibiService_ReadBatchServer, path, realPath string, buf []byte, head uint64, sent *uint64) error {
 	fh, err := kd.openServeRead(realPath)
 	if err != nil {
 		return stream.Send(&bindings.ReadBatchResponse{Path: path, ErrCode: 2, FileDone: true})
@@ -1254,18 +1542,26 @@ func (kd *KeibidropServiceImpl) streamBatchFile(stream bindings.KeibiService_Rea
 	if total == 0 {
 		return stream.Send(&bindings.ReadBatchResponse{Path: path, FileDone: true})
 	}
+	// A head (max_file_bytes) is the first head bytes, file_done on the last.
+	limit := total
+	if head > 0 && head < total {
+		limit = head
+	}
+	packer := kd.packerFor(fh, path)
 	var offset uint64
-	for offset < total {
-		want := min(total-offset, uint64(len(buf)))
+	for offset < limit {
+		want := min(limit-offset, uint64(len(buf)))
 		n, rerr := fh.ReadAt(buf[:want], int64(offset))
 		if n > 0 {
 			end := offset + uint64(n)
+			data, frames := packer.Pack(buf[:n], codec.KindBatch)
 			if serr := stream.Send(&bindings.ReadBatchResponse{
 				Path:      path,
 				Offset:    offset,
-				Data:      buf[:n],
+				Data:      data,
+				Frames:    frames,
 				TotalSize: total,
-				FileDone:  end >= total,
+				FileDone:  end >= limit,
 			}); serr != nil {
 				return serr
 			}
@@ -1273,7 +1569,7 @@ func (kd *KeibidropServiceImpl) streamBatchFile(stream bindings.KeibiService_Rea
 			*sent += uint64(n)
 		}
 		if rerr != nil {
-			if errors.Is(rerr, io.EOF) && offset >= total {
+			if errors.Is(rerr, io.EOF) && offset >= limit {
 				return nil
 			}
 			return stream.Send(&bindings.ReadBatchResponse{Path: path, ErrCode: 2, FileDone: true})
@@ -1389,7 +1685,7 @@ func (kd *KeibidropServiceImpl) Rekey(_ context.Context, req *bindings.RekeyRequ
 // Used by HealthMonitor to detect connection loss.
 func (kd *KeibidropServiceImpl) Heartbeat(_ context.Context, req *bindings.HeartbeatRequest) (*bindings.HeartbeatResponse, error) {
 	return &bindings.HeartbeatResponse{
-		Timestamp:    uint64(time.Now().UnixNano()),
+		Timestamp:    uint64(wallclock.Now().UnixNano()), //nolint:gosec // G115: UnixNano is positive after 1970
 		ReqTimestamp: req.Timestamp,
 		Seq:          req.Seq,
 	}, nil

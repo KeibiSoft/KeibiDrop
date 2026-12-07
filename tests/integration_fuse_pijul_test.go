@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/stretchr/testify/require"
 )
 
@@ -82,6 +83,8 @@ func TestFUSEtoFUSE_Pijul(t *testing.T) {
 		getFreePortInRange(t, 26700, 26749), getFreePortInRange(t, 26750, 26799), aliceMount))
 	bob := spawnPeer(t, binary, peerEnv(
 		getFreePortInRange(t, 26800, 26849), getFreePortInRange(t, 26850, 26899), bobMount))
+	// The peers' files show in the share folder of each volume.
+	aliceMount, bobMount = filesystem.SharePath(aliceMount), filesystem.SharePath(bobMount)
 
 	t.Cleanup(func() {
 		for _, p := range []*testPeer{alice, bob} {
@@ -256,6 +259,8 @@ func TestFUSEtoFUSE_PijulPull(t *testing.T) {
 		getFreePortInRange(t, 26700, 26749), getFreePortInRange(t, 26750, 26799), aliceMount))
 	bob := spawnPeer(t, binary, peerEnv(
 		getFreePortInRange(t, 26800, 26849), getFreePortInRange(t, 26850, 26899), bobMount))
+	// The peers' files show in the share folder of each volume.
+	aliceMount, bobMount = filesystem.SharePath(aliceMount), filesystem.SharePath(bobMount)
 
 	t.Cleanup(func() {
 		for _, p := range []*testPeer{alice, bob} {

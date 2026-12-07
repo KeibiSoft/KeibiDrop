@@ -17,13 +17,16 @@ import (
 	"time"
 
 	bindings "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 	kbc "github.com/KeibiSoft/KeibiDrop/pkg/crypto"
 	"github.com/KeibiSoft/KeibiDrop/pkg/logic/service"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 	"github.com/KeibiSoft/KeibiDrop/pkg/transport"
 	cpb "github.com/KeibiSoft/KeibiDrop/pkg/transport/proto/control"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // The QUIC control channel mirrors the TCP pair on UDP: one outbound conn, one inbound
@@ -37,22 +40,86 @@ import (
 // TCP pair. The KEM fold also stages on these conns via quicFoldConns/ExtraFoldConns.
 // A re-handshake re-derives fresh QUIC keys.
 
+func init() {
+	session.AdvertiseCap(session.CapLaneShare1)
+}
+
 // DialQUICControl brings up the outbound QUIC control channel to peerUDPAddr. It wraps
 // a migratable QUIC stream in the outbound SecureConn and returns the migration handle.
 // It errors when the peer negotiated no QUIC key, so the caller falls back to TCP-only.
 func DialQUICControl(ctx context.Context, s *session.Session, peerUDPAddr string) (net.Conn, *transport.MigratableConn, error) {
-	if s == nil {
-		return nil, nil, fmt.Errorf("quic control: nil session")
-	}
-	key := s.SEKOutboundQUIC
-	if len(key) == 0 {
-		return nil, nil, fmt.Errorf("quic control: no outbound QUIC key (peer did not negotiate QUIC)")
+	key, err := outboundQUICKey(s)
+	if err != nil {
+		return nil, nil, err
 	}
 	mc, err := transport.DialQUICMigratable(ctx, peerUDPAddr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("quic control dial %s: %w", peerUDPAddr, err)
 	}
-	sc := session.NewSecureConn(mc, key, s.NegotiatedSuite(), session.NoncePrefixOutbound)
+	return wrapOutboundLane(s, key, mc)
+}
+
+// errNoKeptLane: no lane to share a connection with, so the new lane dials its own.
+var errNoKeptLane = errors.New("quic control: no kept lane on a shareable connection")
+
+// openOnKeptLane opens the new outbound lane as one more stream on the connection
+// of the lane a reconnect kept. That connection's congestion window has grown. A
+// fresh connection starts in slow start: at a 200 ms round trip its first 2 MiB
+// fetch takes 7 round trips (1.4 s) and its second 2.5, where a warm one takes 1.5
+// (Andrei's report and the cold-lane bench, 2026-12-04). It needs the friend's
+// CapLaneShare1, a kept lane that reaches peerAddr, and the quic-go engine; else
+// errNoKeptLane. The lane gets the session's current key and its own salt, as a
+// dialed lane does.
+func (kd *KeibiDrop) openOnKeptLane(ctx context.Context, s *session.Session, peerAddr string) (net.Conn, *transport.MigratableConn, error) {
+	kd.mu.Lock()
+	kept := kd.quicControlMig
+	kd.mu.Unlock()
+	if kept == nil || s == nil || !s.PeerHas(session.CapLaneShare1) || !kept.Reaches(peerAddr) {
+		return nil, nil, errNoKeptLane
+	}
+	key, err := outboundQUICKey(s)
+	if err != nil {
+		return nil, nil, err
+	}
+	mc, err := kept.OpenLane(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("quic control lane on the kept connection: %w", err)
+	}
+	return wrapOutboundLane(s, key, mc)
+}
+
+// keptLaneVerifyBudget bounds the verification Ping of a lane opened on a kept
+// connection. The friend's server is already up, so the Ping answers in about two
+// round trips. A connection whose path died answers never: give up after the
+// budget and dial fresh, not after quicVerifyTimeout.
+func keptLaneVerifyBudget(rtt time.Duration) time.Duration {
+	return max(2*time.Second, 8*rtt)
+}
+
+// outboundQUICKey is the session's outbound lane key. It errors when the friend
+// negotiated no QUIC key, or does not salt lane conns.
+func outboundQUICKey(s *session.Session) ([]byte, error) {
+	if s == nil {
+		return nil, fmt.Errorf("quic control: nil session")
+	}
+	key := s.SEKOutboundQUIC
+	if len(key) == 0 {
+		return nil, fmt.Errorf("quic control: no outbound QUIC key (peer did not negotiate QUIC)")
+	}
+	if !s.PeerHas(session.CapSalt1) {
+		return nil, errLaneUnsalted
+	}
+	return key, nil
+}
+
+// wrapOutboundLane wraps a lane stream in the outbound SecureConn. On error it
+// closes mc.
+func wrapOutboundLane(s *session.Session, key []byte, mc *transport.MigratableConn) (net.Conn, *transport.MigratableConn, error) {
+	sc, err := session.NewLaneConn(mc, key, s.NegotiatedSuite(), session.NoncePrefixOutbound)
+	if err != nil {
+		_ = mc.Close()
+		return nil, nil, fmt.Errorf("quic control salt: %w", err)
+	}
 	// Opt into the negotiated ratchet before any I/O. The SessionSockets opt-in does
 	// not reach these conns.
 	sc.SetKeyUpdate(s.UseKeyUpdate())
@@ -70,11 +137,20 @@ func ListenQUICControl(s *session.Session, udpAddr string) (net.Listener, error)
 	if err != nil {
 		return nil, fmt.Errorf("quic control listen %s: %w", udpAddr, err)
 	}
-	return newQUICControlListener(s, ln, key), nil
+	l := newQUICControlListener(s, ln, key)
+	l.(*quicControlListener).direct = true
+	return l, nil
 }
 
+// errLaneUnsalted keeps a friend on an older build off the QUIC lane. Every conn of a lane
+// starts from one lane key, so only conns that both sides salt (session.NewLaneConn) never
+// reuse a (key, nonce) pair. This build runs no unsalted lane at all, so a stripped cap can
+// switch the lane off, never bring the reuse back.
+var errLaneUnsalted = errors.New("quic control: the friend does not salt lane conns (an older build); staying on TCP")
+
 // inboundQUICKey returns the session's inbound QUIC key. It errors when the peer
-// negotiated no QUIC lane, so no listener binds for a channel that cannot key.
+// negotiated no QUIC lane, or does not salt lane conns, so no listener binds for a
+// channel that cannot key safely.
 func inboundQUICKey(s *session.Session) ([]byte, error) {
 	if s == nil {
 		return nil, fmt.Errorf("quic control: nil session")
@@ -82,28 +158,80 @@ func inboundQUICKey(s *session.Session) ([]byte, error) {
 	if len(s.SEKInboundQUIC) == 0 {
 		return nil, fmt.Errorf("quic control: no inbound QUIC key (peer did not negotiate QUIC)")
 	}
+	if !s.PeerHas(session.CapSalt1) {
+		return nil, errLaneUnsalted
+	}
 	return s.SEKInboundQUIC, nil
 }
 
+// laneEngine names the QUIC engine behind a lane listener, for logs.
+func laneEngine(ln net.Listener) string {
+	if w, ok := ln.(*quicControlListener); ok {
+		ln = w.Listener
+	}
+	return transport.EngineOf(ln)
+}
+
+// dialEngine names the QUIC engine of an outbound lane, for logs. The relayed
+// lane (no migration handle) always runs on quic-go.
+func dialEngine(mc *transport.MigratableConn) string {
+	if mc == nil {
+		return "quic-go"
+	}
+	return mc.Engine()
+}
+
 func newQUICControlListener(s *session.Session, ln net.Listener, key []byte) net.Listener {
-	return &quicControlListener{Listener: ln, key: key, suite: s.NegotiatedSuite(), keyUpdate: s.UseKeyUpdate()}
+	return &quicControlListener{Listener: ln, keying: laneKeying{key: key, suite: s.NegotiatedSuite(),
+		keyUpdate: s.UseKeyUpdate(), adopt: s.AdoptFoldCustody}}
+}
+
+// laneKeying is what a listener gives the conns it accepts.
+type laneKeying struct {
+	key       []byte
+	suite     kbc.CipherSuite
+	keyUpdate bool                      // The negotiated ratchet capability.
+	adopt     func(*session.SecureConn) // Fold rounds staged before the accept.
 }
 
 // quicControlListener upgrades every accepted QUIC stream to the inbound control
-// SecureConn. keyUpdate is the negotiated ratchet capability, snapshotted at listen time.
+// SecureConn.
 type quicControlListener struct {
 	net.Listener
-	key       []byte
-	suite     kbc.CipherSuite
-	keyUpdate bool
+	direct    bool                  // A direct UDP listener: a reconnect can keep it (carryQUICLane).
 	onAccept  func()                // Fold trigger on conn-up. Set before Serve.
 	onInbound func(remote net.Addr) // Inbound-half visibility. Set before Serve.
 
 	accepts atomic.Uint64 // Conns accepted by THIS listener. Zero means the peer never reached it.
 	live    atomic.Int64  // Accepted conns not yet closed. Zero means no peer is on the inbound half.
 
-	mu   sync.Mutex
-	last *session.SecureConn // Most recent accepted conn: epoch observability and fold staging.
+	mu     sync.Mutex
+	keying laneKeying          // A reconnect replaces it; conns accepted before keep theirs.
+	keyGen uint64              // Bumped with keying, and when last is forgotten.
+	last   *session.SecureConn // Most recent accepted conn: epoch observability and fold staging.
+}
+
+// rekey gives the conns accepted from now on the session's current keys. The
+// conns accepted before keep theirs and leave the fold set.
+func (l *quicControlListener) rekey(s *session.Session) error {
+	key, err := inboundQUICKey(s)
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	l.keying = laneKeying{key: key, suite: s.NegotiatedSuite(), keyUpdate: s.UseKeyUpdate(), adopt: s.AdoptFoldCustody}
+	l.keyGen++
+	l.last = nil
+	l.mu.Unlock()
+	return nil
+}
+
+// forgetLast takes the accepted conns out of the fold set, as a reconnect begins.
+func (l *quicControlListener) forgetLast() {
+	l.mu.Lock()
+	l.keyGen++
+	l.last = nil
+	l.mu.Unlock()
 }
 
 func (l *quicControlListener) Accept() (net.Conn, error) {
@@ -120,11 +248,27 @@ func (l *quicControlListener) Accept() (net.Conn, error) {
 	}
 	// laneConn goes UNDER the SecureConn, so Accept still returns a *session.SecureConn
 	// and SecureConn.Close, which closes what it wraps, reports the death for us.
-	sc := session.NewSecureConn(&laneConn{Conn: c, closed: &l.live}, l.key, l.suite, session.NoncePrefixInbound)
-	sc.SetKeyUpdate(l.keyUpdate)
 	l.mu.Lock()
-	l.last = sc
+	k, gen := l.keying, l.keyGen
 	l.mu.Unlock()
+	lc := &laneConn{Conn: c, closed: &l.live}
+	sc, err := session.NewLaneConn(lc, k.key, k.suite, session.NoncePrefixInbound)
+	if err != nil {
+		_ = lc.Close()
+		return nil, fmt.Errorf("quic control salt: %w", err)
+	}
+	sc.SetKeyUpdate(k.keyUpdate)
+	l.mu.Lock()
+	current := l.keyGen == gen // A conn keyed before a reconnect stays out of the new fold set.
+	if current {
+		l.last = sc
+	}
+	l.mu.Unlock()
+	// Publish, then adopt, before the server reads a byte, as installInbound does.
+	// A round then reaches this reader, by the fold set or by the adopt.
+	if current && k.adopt != nil {
+		k.adopt(sc)
+	}
 	// Signal the fold trigger so this new wire gets fresh entropy too. Arrivals coalesce
 	// into one deferred round, so a signal per accepted conn is cheap and safe.
 	if l.onAccept != nil {
@@ -199,6 +343,9 @@ func (kd *KeibiDrop) dialQUICControlRelay(ctx context.Context, s *session.Sessio
 	if len(key) == 0 {
 		return nil, fmt.Errorf("quic control: no outbound QUIC key (peer did not negotiate QUIC)")
 	}
+	if !s.PeerHas(session.CapSalt1) {
+		return nil, errLaneUnsalted
+	}
 	udp, relayAddr, err := rs.pair(ctx, s, logger.With("half", "dial"))
 	if err != nil {
 		return nil, err
@@ -209,7 +356,11 @@ func (kd *KeibiDrop) dialQUICControlRelay(ctx context.Context, s *session.Sessio
 		return nil, fmt.Errorf("quic control relay dial %s: %w", room, err)
 	}
 	rs.release() // QUIC owns the socket now.
-	sc := session.NewSecureConn(conn, key, s.NegotiatedSuite(), session.NoncePrefixOutbound)
+	sc, err := session.NewLaneConn(conn, key, s.NegotiatedSuite(), session.NoncePrefixOutbound)
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("quic control salt: %w", err)
+	}
 	sc.SetKeyUpdate(s.UseKeyUpdate())
 	return sc, nil
 }
@@ -364,6 +515,10 @@ func (kd *KeibiDrop) StartQUICControlChannel() {
 		logger.Info("peer did not negotiate a QUIC channel; staying TCP-only")
 		return
 	}
+	if !s.PeerHas(session.CapSalt1) {
+		logger.Info("friend runs a build that does not salt lane conns; staying TCP-only")
+		return
+	}
 	// KEIBIDROP_NO_QUIC=1 keeps every session TCP-only, for A/B measurements of the
 	// lane on a direct path (the relay-only switch below predates it).
 	if os.Getenv("KEIBIDROP_NO_QUIC") == "1" {
@@ -373,7 +528,7 @@ func (kd *KeibiDrop) StartQUICControlChannel() {
 
 	// Bridge mode has no direct path, so a local bind and a peer dial can never meet.
 	// KEIBIDROP_NO_QUIC_RELAY=1 keeps bridge sessions TCP-only, for A/B against the lane.
-	if kd.ConnectionMode == "bridge" && kd.BridgeAddr != "" && os.Getenv("KEIBIDROP_NO_QUIC_RELAY") != "1" {
+	if kd.ConnectionMode == ModeBridge && kd.BridgeAddr != "" && os.Getenv("KEIBIDROP_NO_QUIC_RELAY") != "1" {
 		dialRoom, listenRoom := relayQUICRooms(s)
 		logger.Info("Bridge mode: bringing the QUIC lane up over the relay",
 			"relay", kd.BridgeAddr, "dial", dialRoom, "listen", listenRoom)
@@ -390,7 +545,7 @@ func (kd *KeibiDrop) StartQUICControlChannel() {
 	} else {
 		if qln, ok := ln.(*quicControlListener); ok {
 			qln.onAccept = kd.maybeStartEagerFoldSoon // Set before Serve starts accepting.
-			qln.onInbound = kd.inboundQUICObserver(gen, "direct")
+			qln.onInbound = kd.inboundQUICObserver(gen, string(ModeDirect))
 		}
 		kd.mu.Lock()
 		kd.quicControlLn = ln
@@ -432,9 +587,9 @@ func (kd *KeibiDrop) maintainQUICControl(ctx context.Context, gen uint64, peerAd
 	for first := true; ; first = false {
 		kd.mu.Lock()
 		cur := kd.quicPeerAddr
-		up := kd.quicControlClient != nil
+		up := kd.quicControlClient != nil && kd.quicClientGen == gen
 		kd.mu.Unlock()
-		if ctx.Err() != nil || cur != peerAddr || up {
+		if ctx.Err() != nil || cur != peerAddr || up || kd.quicGen.Load() != gen {
 			return
 		}
 		ok, lastErr := kd.dialQUICControlWithRetry(ctx, gen, peerAddr)
@@ -445,7 +600,7 @@ func (kd *KeibiDrop) maintainQUICControl(ctx context.Context, gen uint64, peerAd
 		if first {
 			// In bridge mode the lane is the product's latency feature and there is no
 			// direct path to fall back to, so its loss is an operator signal, not a note.
-			if kd.ConnectionMode == "bridge" {
+			if kd.ConnectionMode == ModeBridge {
 				logger.Warn("QUIC lane down in bridge mode; on-demand reads fall back to TCP",
 					"peer", peerAddr, "every", quicReprobeInterval, "error", lastErr)
 			} else {
@@ -483,8 +638,8 @@ func (kd *KeibiDrop) ensureQUICMaintainer(ctx context.Context, gen uint64, peerA
 	defer kd.quicArming.Store(false)
 	for {
 		kd.mu.Lock()
-		current := kd.ctx == ctx && kd.quicPeerAddr == peerAddr
-		up := kd.quicControlClient != nil
+		current := kd.ctx == ctx && kd.quicPeerAddr == peerAddr && kd.quicGen.Load() == gen
+		up := kd.quicControlClient != nil && kd.quicClientGen == gen
 		kd.mu.Unlock()
 		if !current || up || ctx.Err() != nil {
 			return
@@ -554,17 +709,31 @@ func (kd *KeibiDrop) dialQUICControlWithRetry(ctx context.Context, gen uint64, p
 		}
 		dctx, cancel := context.WithTimeout(ctx, timeout)
 		var (
-			conn net.Conn
-			mc   *transport.MigratableConn
-			err  error
+			conn   net.Conn
+			mc     *transport.MigratableConn
+			err    error
+			shared bool // The lane rides the kept lane's connection.
 		)
-		if relayed {
+		if !relayed && attempt == 0 {
+			var sErr error
+			if conn, mc, sErr = kd.openOnKeptLane(dctx, s, peerAddr); sErr == nil {
+				shared = true
+			} else if !errors.Is(sErr, errNoKeptLane) {
+				logger.Debug("QUIC lane on the kept connection failed; dialing a new one", "error", sErr)
+			}
+		}
+		switch {
+		case shared:
+		case relayed:
 			conn, err = kd.dialQUICControlRelay(dctx, s, room, rs, logger.With("attempt", attempt))
-		} else {
+		default:
 			conn, mc, err = DialQUICControl(dctx, s, peerAddr)
 		}
 		cancel()
 		if err == nil {
+			// The peer's end joins its fold set at accept, so this end joins before its
+			// first byte. Else the peer can fold a frame this reader cannot open.
+			untrack := kd.trackQUICDial(s, conn)
 			cc, cErr := grpc.NewClient("passthrough:///quic-control",
 				append([]grpc.DialOption{
 					grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -572,6 +741,7 @@ func (kd *KeibiDrop) dialQUICControlWithRetry(ctx context.Context, gen uint64, p
 				}, kdDialOptions()...)...,
 			)
 			if cErr != nil {
+				untrack()
 				logger.Warn("QUIC control client build failed; staying TCP-only", "error", cErr)
 				_ = conn.Close()
 				if mc != nil { // Nil on the relay path: not migratable.
@@ -580,18 +750,28 @@ func (kd *KeibiDrop) dialQUICControlWithRetry(ctx context.Context, gen uint64, p
 				return false, cErr
 			}
 			logger.Debug("outbound QUIC transport handshake complete (unverified)",
-				"attempt", attempt, "peer", peerAddr)
+				"attempt", attempt, "peer", peerAddr, "engine", dialEngine(mc), "shared", shared)
 			// A relay room pairs on address, not identity, so the handshake can complete
 			// against a stale socket. Verify the PEER answers before publishing the lane.
 			t0 := time.Now()
-			if vErr := verifyQUICPeer(ctx, cc); vErr != nil {
+			vctx, vcancel := ctx, context.CancelFunc(func() {})
+			if shared {
+				vctx, vcancel = context.WithTimeout(ctx, keptLaneVerifyBudget(mc.SmoothedRTT()))
+			}
+			vErr := verifyQUICPeer(vctx, cc)
+			vcancel()
+			if vErr != nil {
+				untrack()
 				logger.Debug("QUIC control verification failed; treating as a failed attempt",
-					"attempt", attempt, "error", vErr)
+					"attempt", attempt, "error", vErr, "shared", shared)
 				lastErr = vErr
 				_ = cc.Close()
 				_ = conn.Close()
 				if mc != nil { // Nil on the relay path: not migratable.
 					_ = mc.Close()
+				}
+				if shared && ctx.Err() == nil {
+					continue // The next attempt dials a connection of its own, at once.
 				}
 				select {
 				case <-time.After(1 * time.Second):
@@ -601,9 +781,11 @@ func (kd *KeibiDrop) dialQUICControlWithRetry(ctx context.Context, gen uint64, p
 				continue
 			}
 			rtt := time.Since(t0)
+			kd.quicPingOK.Store(time.Now().UnixNano())
 			kd.mu.Lock()
-			if kd.quicPeerAddr != peerAddr { // Channel stopped or superseded during the dial.
+			if kd.quicPeerAddr != peerAddr || kd.quicGen.Load() != gen { // Stopped or superseded during the dial.
 				kd.mu.Unlock()
+				untrack()
 				_ = cc.Close()
 				if mc != nil { // Nil on the relay path: not migratable.
 					_ = mc.Close()
@@ -614,20 +796,29 @@ func (kd *KeibiDrop) dialQUICControlWithRetry(ctx context.Context, gen uint64, p
 			old := kd.quicControlClient
 			oldMig := kd.quicControlMig
 			oldHB := kd.quicHBCancel
+			oldGen := kd.quicClientGen
 			kd.quicControlClient = cc
+			kd.quicClientGen = gen
 			kd.quicControlMig = mc
 			kd.quicHBCancel = hbCancel
 			kd.quicControlSC, _ = conn.(*session.SecureConn) // Epoch observability handle.
+			if kd.quicDialSC == kd.quicControlSC {
+				kd.quicDialSC = nil // Same lock: the conn never leaves the fold set.
+			}
 			kd.quicLastDialErr = ""
 			kd.mu.Unlock()
+			kd.laneGen.Add(1)
 			if oldHB != nil {
 				oldHB() // The superseded heartbeat exits now.
 			}
-			if old != nil {
+			switch {
+			case old != nil && oldGen != gen:
+				kd.retireQUICClient(old, oldMig) // The lane a reconnect kept: reads on it finish.
+			case old != nil:
 				_ = old.Close() // Exactly one live client.
-			}
-			if oldMig != nil {
-				_ = oldMig.Close()
+				if oldMig != nil {
+					_ = oldMig.Close()
+				}
 			}
 			// verify_ms is the round trip PLUS whatever the peer's server took to attach,
 			// so it is a bring-up cost, not a link RTT. Do not read it as latency.
@@ -688,9 +879,10 @@ func (kd *KeibiDrop) serveQUICControl(ln net.Listener, inAddr string) {
 		return
 	}
 	kd.quicControlServer = srv
+	kd.quicServerFull = svc != nil
 	kd.mu.Unlock()
 
-	logger.Info("QUIC control channel listening", "addr", inAddr, "keibiservice", svc != nil)
+	logger.Info("QUIC control channel listening", "addr", inAddr, "keibiservice", svc != nil, "engine", laneEngine(ln))
 	if serveErr := srv.Serve(ln); serveErr != nil {
 		logger.Debug("QUIC control server exited", "error", serveErr)
 	}
@@ -713,11 +905,18 @@ func (kd *KeibiDrop) StopQUICControlChannel() {
 	kd.rollQUICWireLocked()
 	kd.quicControlSC = nil
 	kd.quicPeerAddr = "" // A later demote redial has nowhere to dial.
+	kd.quicServerFull = false
+	retired := kd.quicRetired
+	kd.quicRetired = nil
 	kd.mu.Unlock()
+	for _, r := range retired {
+		r.close()
+	}
 	if hb != nil {
 		hb()
 	}
 	if cc != nil {
+		kd.laneGen.Add(1)
 		_ = cc.Close()
 	}
 	if srv != nil {
@@ -731,6 +930,114 @@ func (kd *KeibiDrop) StopQUICControlChannel() {
 	}
 }
 
+// quicRetireGrace is how long a client that a reconnect's new lane replaced
+// stays open, so the reads still on it finish. Its pools move at the next read.
+var quicRetireGrace = seam.New(30 * time.Second)
+
+// quicCarryMax bounds how long a client a reconnect kept serves on its old keys
+// when the new lane does not come up.
+var quicCarryMax = seam.New(60 * time.Second)
+
+// errQUICCarryExpired demotes a kept client whose new lane never came up.
+var errQUICCarryExpired = errors.New("quic control: the lane kept through a reconnect timed out")
+
+// retiredLane is a client a newer lane replaced, open for its grace.
+type retiredLane struct {
+	once sync.Once
+	cc   *grpc.ClientConn
+	mc   *transport.MigratableConn
+}
+
+func (r *retiredLane) close() {
+	r.once.Do(func() {
+		_ = r.cc.Close()
+		if r.mc != nil {
+			_ = r.mc.Close()
+		}
+	})
+}
+
+// retireQUICClient closes a client a newer lane replaced after quicRetireGrace,
+// or at a full stop when that comes first.
+func (kd *KeibiDrop) retireQUICClient(cc *grpc.ClientConn, mc *transport.MigratableConn) {
+	r := &retiredLane{cc: cc, mc: mc}
+	kd.mu.Lock()
+	kd.quicRetired = append(kd.quicRetired, r)
+	kd.mu.Unlock()
+	time.AfterFunc(quicRetireGrace.Load(), func() {
+		r.close()
+		kd.mu.Lock()
+		for i, x := range kd.quicRetired {
+			if x == r {
+				kd.quicRetired = append(kd.quicRetired[:i], kd.quicRetired[i+1:]...)
+				break
+			}
+		}
+		kd.mu.Unlock()
+	})
+}
+
+// retireQUICFoldMembers takes this side's QUIC conns out of the fold set as a
+// reconnect begins, before the new session can fold; the friend does the same.
+// It also ends the old keys' dials, and bounds how long the kept client serves.
+func (kd *KeibiDrop) retireQUICFoldMembers() {
+	kd.quicGen.Add(1)
+	kd.mu.Lock()
+	kd.rollQUICWireLocked()
+	kd.quicControlSC = nil
+	kd.quicDialSC = nil
+	ln, _ := kd.quicControlLn.(*quicControlListener)
+	kept := kd.quicControlClient
+	kd.mu.Unlock()
+	if ln != nil {
+		ln.forgetLast()
+	}
+	if kept != nil {
+		time.AfterFunc(quicCarryMax.Load(), func() { kd.demoteQUICControl(kept, errQUICCarryExpired) })
+	}
+}
+
+// restartQUICAfterReconnect keeps a direct lane through the reconnect
+// (carryQUICLane), else restarts the lane.
+func (kd *KeibiDrop) restartQUICAfterReconnect() {
+	if !kd.carryQUICLane() {
+		kd.StartQUICControlChannel()
+	}
+}
+
+// carryQUICLane keeps a direct lane through a reconnect: new accepts get the new
+// keys, the conns in use go on, and the client stays until the new one verifies.
+// False when a full restart is due: no direct lane, bridge, Ping only, no keys.
+func (kd *KeibiDrop) carryQUICLane() bool {
+	kd.mu.Lock()
+	s := kd.session
+	ctx := kd.ctx
+	ln, _ := kd.quicControlLn.(*quicControlListener)
+	full := kd.quicServerFull
+	kd.mu.Unlock()
+	if ln == nil || !ln.direct || !full || s == nil || len(s.SEKOutboundQUIC) == 0 ||
+		!s.PeerHas(session.CapSalt1) ||
+		kd.ConnectionMode == ModeBridge || os.Getenv("KEIBIDROP_NO_QUIC") == "1" {
+		return false
+	}
+	if err := ln.rekey(s); err != nil {
+		return false
+	}
+	gen := kd.quicGen.Add(1)
+	peerIP := kd.quicLaneIP()
+	if peerIP == "" {
+		return true // The server half goes on; no dial half to bring up.
+	}
+	peerAddr := net.JoinHostPort(peerIP, strconv.Itoa(s.PeerPort))
+	kd.mu.Lock()
+	kd.quicPeerAddr = peerAddr
+	kd.mu.Unlock()
+	kd.logger.Info("QUIC lane kept through the reconnect; dialing the new one",
+		"component", "quic-control", "gen", gen, "peer", peerAddr)
+	go kd.ensureQUICMaintainer(ctx, gen, peerAddr)
+	return true
+}
+
 // MigrateQUICControl moves the live QUIC control connection to a fresh local UDP socket
 // without a drop: QUIC keys the connection on connection ID, not the 5-tuple. It pings
 // after, so the peer migrates its send path. On error the channel demotes and the
@@ -738,18 +1045,19 @@ func (kd *KeibiDrop) StopQUICControlChannel() {
 func (kd *KeibiDrop) MigrateQUICControl(ctx context.Context) error {
 	kd.mu.Lock()
 	mc := kd.quicControlMig
+	moved := kd.quicControlClient
 	kd.mu.Unlock()
 	if mc == nil {
 		return fmt.Errorf("quic control: no migratable channel")
 	}
 	oldAddr, newAddr, err := mc.Migrate(ctx)
 	if err != nil {
-		kd.demoteQUICControl(err)
+		kd.demoteQUICControl(moved, err)
 		return fmt.Errorf("quic control migrate: %w", err)
 	}
 	// Send from the new path so the peer switches its send direction over.
 	if err := kd.PingQUICControl(ctx); err != nil {
-		kd.demoteQUICControl(err)
+		kd.demoteQUICControl(moved, err)
 		return fmt.Errorf("quic control post-migration ping: %w", err)
 	}
 
@@ -775,6 +1083,13 @@ func (kd *KeibiDrop) MigrateQUICControl(ctx context.Context) error {
 	return nil
 }
 
+// quicLaneAnswered reports that the QUIC lane answered a control Ping within two
+// heartbeat intervals.
+func (kd *KeibiDrop) quicLaneAnswered() bool {
+	t := kd.quicPingOK.Load()
+	return t != 0 && time.Since(time.Unix(0, t)) < 2*quicHeartbeatInterval
+}
+
 // QUICKeibiClient returns a KeibiService client over the QUIC control channel, or nil
 // when it is down. The channel is transport-isolated from TCP bulk, so metadata never
 // queues behind a prefetch.
@@ -791,17 +1106,42 @@ func (kd *KeibiDrop) QUICKeibiClient() bindings.KeibiServiceClient {
 // QUICMetadataSent reports how many metadata RPCs rode the QUIC channel.
 func (kd *KeibiDrop) QUICMetadataSent() uint64 { return kd.quicMetaSent.Load() }
 
-// quicFoldConns returns the live QUIC control SecureConns, dial-side plus last accepted,
-// so a fold round can stage its secret on them. Wired as session.ExtraFoldConns.
-// An empty result means the fold covers TCP alone.
+// trackQUICDial puts a dialed lane conn in the fold set, then adopts the rounds staged
+// before it, as installOutbound does for TCP. The caller runs it before the first byte
+// and calls the returned func when the attempt fails.
+func (kd *KeibiDrop) trackQUICDial(s *session.Session, conn net.Conn) (untrack func()) {
+	sc, _ := conn.(*session.SecureConn)
+	if sc == nil {
+		return func() {}
+	}
+	kd.mu.Lock()
+	kd.quicDialSC = sc
+	kd.mu.Unlock()
+	s.AdoptFoldCustody(sc)
+	return func() {
+		kd.mu.Lock()
+		if kd.quicDialSC == sc {
+			kd.quicDialSC = nil
+		}
+		kd.mu.Unlock()
+	}
+}
+
+// quicFoldConns returns the QUIC control SecureConns a fold round stages its secret on:
+// dial-side (live or still verifying) plus last accepted. Wired as
+// session.ExtraFoldConns. An empty result means the fold covers TCP alone.
 func (kd *KeibiDrop) quicFoldConns() []*session.SecureConn {
 	kd.mu.Lock()
 	sc := kd.quicControlSC
+	dialing := kd.quicDialSC
 	ln, _ := kd.quicControlLn.(*quicControlListener)
 	kd.mu.Unlock()
-	conns := make([]*session.SecureConn, 0, 2)
+	conns := make([]*session.SecureConn, 0, 3)
 	if sc != nil {
 		conns = append(conns, sc)
+	}
+	if dialing != nil {
+		conns = append(conns, dialing)
 	}
 	if ln != nil {
 		if a := ln.LastAccepted(); a != nil {
@@ -847,11 +1187,15 @@ func (kd *KeibiDrop) rollQUICWireLocked() {
 	kd.wireBaseRecv.Add(br)
 }
 
-// demoteQUICControl drops the outbound QUIC client, so later RPCs skip the
-// quicMetaTimeout cost and go straight to TCP. A single-flight background redial
-// heals transient failures. The inbound server stays up throughout.
-func (kd *KeibiDrop) demoteQUICControl(err error) {
+// demoteQUICControl drops the outbound QUIC client that failed, unless a newer
+// lane replaced it, so later RPCs go straight to TCP. A single-flight redial
+// heals transient failures; the inbound server stays up.
+func (kd *KeibiDrop) demoteQUICControl(failed *grpc.ClientConn, err error) {
 	kd.mu.Lock()
+	if kd.quicControlClient != failed {
+		kd.mu.Unlock()
+		return // Already demoted, or replaced by a newer lane.
+	}
 	cc := kd.quicControlClient
 	mc := kd.quicControlMig
 	hb := kd.quicHBCancel
@@ -869,6 +1213,7 @@ func (kd *KeibiDrop) demoteQUICControl(err error) {
 	if cc == nil {
 		return // Already demoted by a concurrent failure.
 	}
+	kd.laneGen.Add(1)
 	kd.logger.Warn("QUIC control lane failed; demoting, redialing in background", "error", err)
 	_ = cc.Close()
 	if mc != nil {
@@ -901,6 +1246,12 @@ func metadataSend[Req, Resp any](kd *KeibiDrop, ctx context.Context, req Req,
 		}
 		tcpErr = err
 	}
+	var zero Resp
+	// An answer from the peer (a refused edit, a read-only share) is final. The
+	// QUIC lane reaches the same peer and gets the same answer.
+	if !isLaneFailure(tcpErr) {
+		return zero, tcpErr
+	}
 	// TCP failed. The QUIC fallback is bounded, so a dead lane cannot hang the notify.
 	if qc := kd.QUICKeibiClient(); qc != nil {
 		qctx, cancel := context.WithTimeout(ctx, quicMetaTimeout)
@@ -911,8 +1262,22 @@ func metadataSend[Req, Resp any](kd *KeibiDrop, ctx context.Context, req Req,
 			return resp, nil
 		}
 	}
-	var zero Resp
 	return zero, tcpErr
+}
+
+// isLaneFailure reports whether err says that the lane failed, not that the
+// peer answered. A lane failure is no session or client, the transport down,
+// or our own deadline or cancel. Only a lane failure is worth the other lane.
+func isLaneFailure(err error) bool {
+	st, ok := status.FromError(err)
+	if !ok {
+		return true
+	}
+	switch st.Code() {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
+		return true
+	}
+	return false
 }
 
 // sendNotify and sendBatchNotify are the metadata RPCs. Each names its call.
@@ -1003,9 +1368,10 @@ func (kd *KeibiDrop) quicControlHeartbeat(ctx context.Context, cc *grpc.ClientCo
 			_, err := client.Ping(pctx, &cpb.PingRequest{})
 			cancel()
 			if err != nil {
-				kd.demoteQUICControl(err) // Closes cc and kicks the self-heal maintainer.
+				kd.demoteQUICControl(cc, err) // Closes cc and kicks the self-heal maintainer.
 				return
 			}
+			kd.quicPingOK.Store(time.Now().UnixNano())
 		}
 	}
 }
@@ -1067,10 +1433,10 @@ func (s quicControlService) Announce(_ context.Context, req *cpb.AnnounceRequest
 	kd.quicPeerAddr = net.JoinHostPort(req.Ip, strconv.Itoa(port)) // The maintainer redials the new address.
 	kd.mu.Unlock()
 
-	// The old TCP pair is dead. Reconnect with the fresh coordinates. onDisconnect
-	// guards re-entrancy.
+	// The old TCP pair is dead. Reconnect with the fresh coordinates at once,
+	// even during a transfer. disconnect guards re-entrancy.
 	if kd.ReconnectManager != nil {
-		go kd.onDisconnect()
+		go kd.onNetworkLost("peer_moved")
 	}
 	return &cpb.AnnounceReply{}, nil
 }

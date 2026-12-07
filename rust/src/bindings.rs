@@ -8409,6 +8409,9 @@ extern "C" {
     pub fn KD_GetQUICLane() -> *mut ::std::os::raw::c_char;
 }
 extern "C" {
+    pub fn KD_RTCLane() -> ::std::os::raw::c_int;
+}
+extern "C" {
     pub fn KD_SetStrictMode(enabled: ::std::os::raw::c_int);
 }
 extern "C" {
@@ -8416,6 +8419,9 @@ extern "C" {
 }
 extern "C" {
     pub fn KD_CheckUpdate() -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn KD_CheckUpdateJSON(force: ::std::os::raw::c_int) -> *mut ::std::os::raw::c_char;
 }
 extern "C" {
     pub fn KD_SendFeedback(
@@ -8433,6 +8439,9 @@ extern "C" {
 }
 extern "C" {
     pub fn KD_GetConfig() -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn KD_GetMountBackend() -> *mut ::std::os::raw::c_char;
 }
 extern "C" {
     pub fn KD_TokensAdd(code: *mut ::std::os::raw::c_char) -> *mut ::std::os::raw::c_char;
@@ -8461,6 +8470,9 @@ extern "C" {
 }
 extern "C" {
     pub fn KD_SetShareReadOnly(v: ::std::os::raw::c_int) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn KD_SetCompression(v: ::std::os::raw::c_int) -> ::std::os::raw::c_int;
 }
 extern "C" {
     pub fn KD_SetMountReadOnly(v: ::std::os::raw::c_int) -> ::std::os::raw::c_int;
@@ -8526,7 +8538,128 @@ extern "C" {
     pub fn KD_SessionStateLine() -> *mut ::std::os::raw::c_char;
 }
 extern "C" {
+    pub fn KD_TrayModel() -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
     pub fn KD_SessionStateJSON() -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn KD_SetName(name: *mut ::std::os::raw::c_char) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn KD_GetName() -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn KD_DefaultDeviceName() -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn KD_SafetyWords(fp: *mut ::std::os::raw::c_char) -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn KD_SetUsage(usage: *mut ::std::os::raw::c_char) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn KD_GetUsage() -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn KD_SetInbox(path: *mut ::std::os::raw::c_char) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn KD_GetInbox() -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn KD_InviteCreate(
+        form: *mut ::std::os::raw::c_char,
+        trust: *mut ::std::os::raw::c_char,
+    ) -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn KD_InviteCancel(id: *mut ::std::os::raw::c_char);
+}
+extern "C" {
+    pub fn KD_OpenInvites() -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn KD_InviteJoin(secret: *mut ::std::os::raw::c_char) -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn KD_Requests() -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn KD_AcceptRequest(fp: *mut ::std::os::raw::c_char) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn KD_AcceptInvite(
+        fp: *mut ::std::os::raw::c_char,
+        ownDevice: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn KD_DeclineRequest(fp: *mut ::std::os::raw::c_char) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn KD_AnswerRequest(
+        fp: *mut ::std::os::raw::c_char,
+        accept: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn KD_AnswerOffer(
+        id: *mut ::std::os::raw::c_char,
+        accept: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn KD_SetContactTrust(
+        fp: *mut ::std::os::raw::c_char,
+        level: *mut ::std::os::raw::c_char,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn KD_SetContactAlwaysAccept(
+        fp: *mut ::std::os::raw::c_char,
+        on: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn KD_SetContactBlocked(
+        fp: *mut ::std::os::raw::c_char,
+        on: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn KD_GetContactInfo(index: ::std::os::raw::c_int) -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn KD_Send(
+        contact: *mut ::std::os::raw::c_char,
+        pathsJSON: *mut ::std::os::raw::c_char,
+        note: *mut ::std::os::raw::c_char,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn KD_Offer() -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn KD_InboxEntries() -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn KD_StartNearby();
+}
+extern "C" {
+    pub fn KD_Nearby() -> *mut ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn KD_SetPeerHint(name: *mut ::std::os::raw::c_char, kind: *mut ::std::os::raw::c_char);
+}
+extern "C" {
+    pub fn KD_ListenLAN() -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn KD_StopListenLAN();
+}
+extern "C" {
+    pub fn KD_PeerInfo() -> *mut ::std::os::raw::c_char;
 }
 pub type __builtin_va_list = [__va_list_tag; 1usize];
 #[repr(C)]

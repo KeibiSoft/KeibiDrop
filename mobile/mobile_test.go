@@ -95,3 +95,15 @@ func TestGetConnectionStatus_ReconnectInFlightReadsReconnecting(t *testing.T) {
 		t.Fatalf("GetConnectionStatus during a reconnect = %d, want 3", got)
 	}
 }
+
+// RTCLane is a plain read of the engine's lane flag, safe before Initialize.
+func TestRTCLane_FalseWithoutALane(t *testing.T) {
+	api := &API{}
+	if api.RTCLane() {
+		t.Fatal("no engine, no lane")
+	}
+	api.kd = &common.KeibiDrop{}
+	if api.RTCLane() {
+		t.Fatal("a fresh engine is not on the lane")
+	}
+}

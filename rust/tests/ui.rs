@@ -45,7 +45,12 @@ fn assert_on_screen(el: &ElementHandle, what: &str) {
     let pos = el.absolute_position();
     let size = el.size();
     assert!(size.height > 0.0, "{} has zero height", what);
-    assert!(pos.y >= 0.0, "{} starts above the window: y={}", what, pos.y);
+    assert!(
+        pos.y >= 0.0,
+        "{} starts above the window: y={}",
+        what,
+        pos.y
+    );
     assert!(
         pos.y + size.height <= WIN_H as f32,
         "{} ends below the window: y={} h={}",
@@ -101,12 +106,17 @@ fn advanced_settings_stay_closed_until_asked() {
     // Closing the card closes them again.
     app.set_settings_visible(false);
     assert!(
-        ElementHandle::find_by_accessible_label(&app, "Edit config file").next().is_none(),
+        ElementHandle::find_by_accessible_label(&app, "Edit config file")
+            .next()
+            .is_none(),
         "the card stayed after closing"
     );
     app.set_settings_visible(true);
     scroll_settings_to_end(&app);
-    assert!(strict().is_none(), "advanced settings stayed open across a reopen");
+    assert!(
+        strict().is_none(),
+        "advanced settings stayed open across a reopen"
+    );
 }
 
 // The wheel over the Settings card, as far down as it goes.
@@ -141,9 +151,17 @@ fn settings_switches_send_their_config_keys() {
     for (label, key, value) in [
         ("Direct connections only", "strict_mode", "true"),
         ("Check for updates", "update_check", "false"),
-        ("Fetch every opened file in full", "prefetch_on_open", "true"),
+        (
+            "Fetch every opened file in full",
+            "prefetch_on_open",
+            "true",
+        ),
         ("Check files at each open (Mac)", "live_collab", "true"),
-        ("Share the whole save folder", "scan_shared_on_start", "true"),
+        (
+            "Share the whole save folder",
+            "scan_shared_on_start",
+            "true",
+        ),
     ] {
         toggle(&app, label).invoke_accessible_default_action();
         assert_eq!(
@@ -167,8 +185,11 @@ fn settings_number_sends_its_value_on_enter() {
     press(&app, at);
     release(&app, at);
     let enter: slint::SharedString = slint::platform::Key::Return.into();
-    app.window().dispatch_event(WindowEvent::KeyPressed { text: enter.clone() });
-    app.window().dispatch_event(WindowEvent::KeyReleased { text: enter });
+    app.window().dispatch_event(WindowEvent::KeyPressed {
+        text: enter.clone(),
+    });
+    app.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: enter });
     assert_eq!(
         sent.borrow().last(),
         Some(&("read_ahead_window_mb".to_string(), "128".to_string()))
@@ -204,13 +225,18 @@ fn settings_name_explains_itself_on_hover() {
     // The name starts 48px right of the switch.
     let p = switch.absolute_position();
     let over_name = slint::LogicalPosition::new(p.x + 60.0, p.y + switch.size().height / 2.0);
-    app.window().dispatch_event(WindowEvent::PointerMoved { position: over_name });
+    app.window().dispatch_event(WindowEvent::PointerMoved {
+        position: over_name,
+    });
     assert_on_screen(&shown().expect("no explanation on hover"), "explanation");
 
     app.window().dispatch_event(WindowEvent::PointerMoved {
         position: slint::LogicalPosition::new(5.0, 5.0),
     });
-    assert!(shown().is_none(), "explanation stayed after the pointer left");
+    assert!(
+        shown().is_none(),
+        "explanation stayed after the pointer left"
+    );
 }
 
 #[test]
@@ -287,7 +313,11 @@ fn update_notice_sits_on_the_version_line_under_the_logo() {
     let app = app();
     app.set_version_text("0.5.0 (test)".into());
     app.set_update_available("9.9.9".into());
-    let (notice, version, logo) = (one(&app, "Update notice"), one(&app, "0.5.0 (test)"), one(&app, "KEIBIDROP"));
+    let (notice, version, logo) = (
+        one(&app, "Update notice"),
+        one(&app, "0.5.0 (test)"),
+        one(&app, "KEIBIDROP"),
+    );
     let mid = |e: &ElementHandle| e.absolute_position().y + e.size().height / 2.0;
     assert!(
         (mid(&notice) - mid(&version)).abs() < 0.01,
@@ -311,8 +341,14 @@ fn help_has_a_subtitle_on_every_screen() {
     app.set_help_visible(true);
     for (screen, line) in [
         (0, "Exchange fingerprints to establish a secure connection"),
-        (1, "Send files to your friend and save the ones they send you"),
-        (2, "Open shared files instantly from one folder on both computers"),
+        (
+            1,
+            "Send files to your friend and save the ones they send you",
+        ),
+        (
+            2,
+            "Open shared files instantly from one folder on both computers",
+        ),
     ] {
         app.set_current_screen(screen);
         assert_on_screen(&one(&app, line), line);
@@ -337,9 +373,21 @@ fn contacts_box_fits_up_to_three_rows() {
         heights.push(one(&app, "Contacts list").size().height);
     }
     let pitch = 34.15;
-    assert!((heights[2] - 111.0).abs() < 0.01, "three rows: {} (her box is 111)", heights[2]);
-    assert!((heights[2] - heights[1] - pitch).abs() < 0.01, "two rows: {}", heights[1]);
-    assert!((heights[1] - heights[0] - pitch).abs() < 0.01, "one row: {}", heights[0]);
+    assert!(
+        (heights[2] - 111.0).abs() < 0.01,
+        "three rows: {} (her box is 111)",
+        heights[2]
+    );
+    assert!(
+        (heights[2] - heights[1] - pitch).abs() < 0.01,
+        "two rows: {}",
+        heights[1]
+    );
+    assert!(
+        (heights[1] - heights[0] - pitch).abs() < 0.01,
+        "one row: {}",
+        heights[0]
+    );
     assert!(
         (heights[3] - heights[2]).abs() < 0.01 && (heights[4] - heights[2]).abs() < 0.01,
         "past three the box keeps the size of three: {:?}",
@@ -408,7 +456,12 @@ fn no_menu_offers_save_log() {
     for screen in 0..4 {
         app.set_current_screen(screen);
         app.set_menu_open(true);
-        assert_eq!(ElementHandle::find_by_accessible_label(&app, "Save log").count(), 0, "screen {}", screen);
+        assert_eq!(
+            ElementHandle::find_by_accessible_label(&app, "Save log").count(),
+            0,
+            "screen {}",
+            screen
+        );
     }
 }
 
@@ -442,6 +495,7 @@ fn fuse_offer_buttons_fire_accept_and_decline() {
 #[test]
 fn invite_link_button_fires_and_fits_the_window() {
     let app = app();
+    app.set_new_view(false); // the old view's Invite link button
     let fired = Rc::new(Cell::new(false));
     let f = fired.clone();
     app.on_copy_invite_link(move || f.set(true));
@@ -458,6 +512,7 @@ fn invite_link_button_fires_and_fits_the_window() {
 fn invite_link_button_clears_the_contacts_panel() {
     const CONTACTS_TOP: f32 = 546.0;
     let app = app();
+    app.set_new_view(false); // the old view's Invite link button
     let btn = one(&app, "Copy invite link");
     let bottom = btn.absolute_position().y + btn.size().height;
     assert!(
@@ -484,6 +539,7 @@ fn invite_link_button_clears_the_contacts_panel() {
 fn invite_button_ends_at_the_card_content_edge() {
     const CONTENT_RIGHT: f32 = 744.35;
     let app = app();
+    app.set_new_view(false); // the old view's Invite link button
     let btn = one(&app, "Copy invite link");
     let right = btn.absolute_position().x + btn.size().width;
     assert!(
@@ -515,7 +571,10 @@ fn a_nearby_device_row_connects_to_that_device() {
     app.on_discovery_peer_selected(move |i| p.set(i));
     app.set_local_mode(true);
     app.set_discovery_name("Sneaky Robin".into());
-    let peer = |name: &str| keibidrop_rust::DiscoveredPeer { name: name.into(), addr: "fe80::1".into() };
+    let peer = |name: &str| keibidrop_rust::DiscoveredPeer {
+        name: name.into(),
+        addr: "fe80::1".into(),
+    };
     app.set_discovered_peers(slint::ModelRc::new(slint::VecModel::from(vec![
         peer("Gibbi Radish"),
         peer("Pale Heron"),
@@ -541,6 +600,47 @@ fn connect_takes_a_typed_code_without_add() {
     app.set_peer_code("a-code-from-a-chat".into());
     one(&app, "Connect").invoke_accessible_default_action();
     assert!(fired.get(), "Connect ignored a typed code");
+}
+
+// The engine's own sentence for a refused code shows under the field, in place
+// of the stock line.
+#[test]
+fn a_bad_code_shows_the_engines_sentence() {
+    let app = app();
+    let sentence = "No invite matches this code. A code lasts ten minutes; check the characters or ask your friend for a new one.";
+    app.set_peer_code_error(true);
+    app.set_peer_code_hint(sentence.into());
+    assert_eq!(
+        ElementHandle::find_by_accessible_label(&app, sentence).count(),
+        1,
+        "the engine's sentence is not on the connect screen"
+    );
+    app.set_peer_code_hint("".into());
+    assert_eq!(
+        ElementHandle::find_by_accessible_label(
+            &app,
+            "Invalid code. Check that you copied the full code from your friend."
+        )
+        .count(),
+        1,
+        "the stock line did not come back"
+    );
+}
+
+// Start at login is a switch in Settings, off by default.
+#[test]
+fn start_at_login_switch_fires_its_callback() {
+    let app = app();
+    app.set_settings_visible(true);
+    let fired = Rc::new(Cell::new(None::<bool>));
+    let f = fired.clone();
+    app.on_login_item_toggled(move |v| f.set(Some(v)));
+    assert!(!app.get_cfg_login_item(), "start at login is on by default");
+    let el = toggle(&app, "Start at login");
+    assert_on_screen(&el, "start at login switch");
+    el.invoke_accessible_default_action();
+    assert_eq!(fired.get(), Some(true), "login item callback");
+    assert!(app.get_cfg_login_item(), "login item state");
 }
 
 #[test]
@@ -629,7 +729,8 @@ fn centre(el: &ElementHandle) -> slint::LogicalPosition {
 }
 
 fn press(app: &MainWindow, at: slint::LogicalPosition) {
-    app.window().dispatch_event(WindowEvent::PointerMoved { position: at });
+    app.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: at });
     app.window().dispatch_event(WindowEvent::PointerPressed {
         position: at,
         button: PointerEventButton::Left,
@@ -662,10 +763,18 @@ fn first_save_click_fires_once_and_leaves_the_card_to_the_handler() {
     press(&app, at);
     release(&app, at);
 
-    assert_eq!(saves.borrow().as_slice(), ["signal.jpeg"], "one click, one save");
+    assert_eq!(
+        saves.borrow().as_slice(),
+        ["signal.jpeg"],
+        "one click, one save"
+    );
     // The .slint layer changes nothing by itself; the cue is the handler's job
     // (main.rs on_save_file calls mark_row_downloading), pinned below.
-    assert_eq!(button_text(&save_button(&app)), "Save", "the card waits for the handler");
+    assert_eq!(
+        button_text(&save_button(&app)),
+        "Save",
+        "the card waits for the handler"
+    );
 }
 
 #[test]
@@ -674,12 +783,30 @@ fn marking_a_row_downloading_shows_the_cue_at_once() {
     connected_no_fuse(&app);
     assert_eq!(button_text(&save_button(&app)), "Save");
 
-    assert!(keibidrop_rust::mark_row_downloading(&app.get_file_list(), "signal.jpeg"));
-    assert_eq!(button_text(&save_button(&app)), "0%", "progress shows on the click itself");
-    let card = ElementHandle::find_by_element_type_name(&app, "FileCard").next().unwrap();
-    assert!(card.query_descendants().match_type_name("ProgressRing").find_first().is_some(), "progress ring on the card");
+    assert!(keibidrop_rust::mark_row_downloading(
+        &app.get_file_list(),
+        "signal.jpeg"
+    ));
+    assert_eq!(
+        button_text(&save_button(&app)),
+        "0%",
+        "progress shows on the click itself"
+    );
+    let card = ElementHandle::find_by_element_type_name(&app, "FileCard")
+        .next()
+        .unwrap();
+    assert!(
+        card.query_descendants()
+            .match_type_name("ProgressRing")
+            .find_first()
+            .is_some(),
+        "progress ring on the card"
+    );
 
-    assert!(!keibidrop_rust::mark_row_downloading(&app.get_file_list(), "missing.bin"), "unknown name touches nothing");
+    assert!(
+        !keibidrop_rust::mark_row_downloading(&app.get_file_list(), "missing.bin"),
+        "unknown name touches nothing"
+    );
 }
 
 #[test]
@@ -694,8 +821,15 @@ fn save_click_across_a_list_rebuild() {
     set_files(&app, &["signal.jpeg"]);
     release(&app, at);
 
-    eprintln!("RECORD save_file calls with a rebuild mid-click: {:?}", saves.borrow());
-    assert_eq!(saves.borrow().as_slice(), ["signal.jpeg"], "a click that spans a list rebuild");
+    eprintln!(
+        "RECORD save_file calls with a rebuild mid-click: {:?}",
+        saves.borrow()
+    );
+    assert_eq!(
+        saves.borrow().as_slice(),
+        ["signal.jpeg"],
+        "a click that spans a list rebuild"
+    );
 }
 
 #[test]
@@ -720,7 +854,12 @@ fn logo_and_menu_pill_keep_their_place_on_every_screen_and_size() {
     let app = app();
     let header = |app: &MainWindow| {
         let (menu, logo) = (one(app, "Menu"), one(app, "KEIBIDROP"));
-        (menu.absolute_position(), menu.size(), logo.absolute_position(), logo.size())
+        (
+            menu.absolute_position(),
+            menu.size(),
+            logo.absolute_position(),
+            logo.size(),
+        )
     };
     for (w, h) in [(WIN_W, WIN_H), (1600, 1000)] {
         app.window().set_size(slint::PhysicalSize::new(w, h));
@@ -730,17 +869,38 @@ fn logo_and_menu_pill_keep_their_place_on_every_screen_and_size() {
                 header(&app)
             })
             .collect();
-        assert!(at.iter().all(|p| *p == at[0]), "{}x{}: the header moves between screens: {:?}", w, h, at);
+        assert!(
+            at.iter().all(|p| *p == at[0]),
+            "{}x{}: the header moves between screens: {:?}",
+            w,
+            h,
+            at
+        );
         if w != WIN_W {
-            app.window().set_size(slint::PhysicalSize::new(WIN_W, WIN_H));
+            app.window()
+                .set_size(slint::PhysicalSize::new(WIN_W, WIN_H));
             app.set_current_screen(0);
             let base = header(&app);
             let shift = (w - WIN_W) as f32 / 2.0;
             // Her pill is 201.04px wide, which f32 does not hold exactly.
             let centred = |moved: f32| (moved - shift).abs() < 0.01;
-            assert!(centred(at[0].0.x - base.0.x), "the pill's column is not centred: {} for {}", at[0].0.x - base.0.x, shift);
-            assert!(centred(at[0].2.x - base.2.x), "the logo's column is not centred: {} for {}", at[0].2.x - base.2.x, shift);
-            assert_eq!((at[0].0.y, at[0].2.y), (base.0.y, base.2.y), "the header moved down");
+            assert!(
+                centred(at[0].0.x - base.0.x),
+                "the pill's column is not centred: {} for {}",
+                at[0].0.x - base.0.x,
+                shift
+            );
+            assert!(
+                centred(at[0].2.x - base.2.x),
+                "the logo's column is not centred: {} for {}",
+                at[0].2.x - base.2.x,
+                shift
+            );
+            assert_eq!(
+                (at[0].0.y, at[0].2.y),
+                (base.0.y, base.2.y),
+                "the header moved down"
+            );
         }
     }
 }
@@ -772,10 +932,17 @@ fn the_teleport_switch_says_direct_transfer_while_off() {
     app.set_fuse_available(true);
     app.set_fuse_mode(false);
     let count = |label: &str| ElementHandle::find_by_accessible_label(&app, label).count();
-    assert_eq!((count("Direct transfer"), count("Select files to send")), (1, 1));
+    assert_eq!(
+        (count("Direct transfer"), count("Select files to send")),
+        (1, 1)
+    );
     toggle(&app, "Teleport").invoke_accessible_default_action();
     assert!(app.get_fuse_mode(), "the switch did not turn Teleport on");
-    assert_eq!(count("Direct transfer"), 0, "Direct transfer still shown with Teleport on");
+    assert_eq!(
+        count("Direct transfer"),
+        0,
+        "Direct transfer still shown with Teleport on"
+    );
     assert_eq!(count("Instantly open shared files"), 1);
 }
 
@@ -798,7 +965,10 @@ fn a_download_pauses_from_its_card() {
     let paused = Rc::new(RefCell::new(Vec::<String>::new()));
     let seen = paused.clone();
     app.on_pause_file(move |name| seen.borrow_mut().push(name.to_string()));
-    assert!(keibidrop_rust::mark_row_downloading(&app.get_file_list(), "signal.jpeg"));
+    assert!(keibidrop_rust::mark_row_downloading(
+        &app.get_file_list(),
+        "signal.jpeg"
+    ));
 
     let at = centre(&save_button(&app));
     press(&app, at);
@@ -815,9 +985,16 @@ fn a_scrolled_grid_shows_each_file_in_its_place() {
     connected_no_fuse(&app);
     let names: Vec<String> = (0..1000).map(|i| format!("f{i:04}.txt")).collect();
     set_files(&app, &names.iter().map(String::as_str).collect::<Vec<_>>());
-    let at = |name: &str| ElementHandle::find_by_accessible_label(&app, name).next().map(|e| e.absolute_position());
+    let at = |name: &str| {
+        ElementHandle::find_by_accessible_label(&app, name)
+            .next()
+            .map(|e| e.absolute_position())
+    };
 
-    let (top_left, top_fifth) = (at("f0000.txt").expect("first file"), at("f0004.txt").expect("fifth file"));
+    let (top_left, top_fifth) = (
+        at("f0000.txt").expect("first file"),
+        at("f0004.txt").expect("fifth file"),
+    );
     assert!(at("f0040.txt").is_none(), "row 10 is out of view");
 
     // Ten rows down: the 41st file takes the first file's place.
@@ -827,7 +1004,11 @@ fn a_scrolled_grid_shows_each_file_in_its_place() {
         delta_y: -1830.0,
     });
     assert!(at("f0000.txt").is_none(), "row 0 still in view");
-    assert_eq!(at("f0040.txt"), Some(top_left), "41st file not at the top left");
+    assert_eq!(
+        at("f0040.txt"),
+        Some(top_left),
+        "41st file not at the top left"
+    );
     assert_eq!(at("f0044.txt"), Some(top_fifth), "45th file not under it");
 }
 
@@ -841,7 +1022,10 @@ fn save_all_is_in_the_menu_on_the_no_fuse_screen() {
     one(&app, "Menu").invoke_accessible_default_action();
     // Her order: Disconnect first.
     let row = |label: &str| one(&app, label).absolute_position().y;
-    assert!(row("Disconnect") < row("Save all"), "Disconnect is not the first row");
+    assert!(
+        row("Disconnect") < row("Save all"),
+        "Disconnect is not the first row"
+    );
     one(&app, "Save all").invoke_accessible_default_action();
     assert!(fired.get(), "Save all did not fire save_all_pressed");
     assert!(!app.get_menu_open(), "the menu stayed open");
@@ -858,7 +1042,11 @@ fn connected_help_drops_the_fingerprint_line_and_the_gap() {
     assert_eq!(count(&app), 1, "the connect screen's help lost its line");
     let on_connect = one(&app, "Question?").absolute_position().y;
     app.set_current_screen(2);
-    assert_eq!(count(&app), 0, "a connected screen's help still talks about fingerprints");
+    assert_eq!(
+        count(&app),
+        0,
+        "a connected screen's help still talks about fingerprints"
+    );
     let on_teleport = one(&app, "Question?").absolute_position().y;
     assert_eq!(on_connect - on_teleport, 74.0, "the card did not close up");
 }
@@ -875,7 +1063,10 @@ fn save_contact_offer_saves_or_declines() {
     app.set_save_contact_visible(true);
     one(&app, "No thanks").invoke_accessible_default_action();
     assert_eq!(declined.get(), 1, "No thanks did not reach Rust");
-    assert!(!app.get_save_contact_visible(), "No thanks left the offer open");
+    assert!(
+        !app.get_save_contact_visible(),
+        "No thanks left the offer open"
+    );
 
     let saved = Rc::new(RefCell::new(Vec::<String>::new()));
     let s = saved.clone();
@@ -899,4 +1090,534 @@ fn the_teleport_folder_and_title_open_the_folder() {
     one(&app, "Open Teleport Folder").invoke_accessible_default_action();
     one(&app, "Open Folder").invoke_accessible_default_action();
     assert_eq!(opened.get(), 2);
+}
+
+// ---- Send with KeibiDrop and the update chip ------------------------------
+
+fn contacts_model(names: &[&str]) -> slint::ModelRc<keibidrop_rust::ContactInfo> {
+    let rows: Vec<keibidrop_rust::ContactInfo> = names
+        .iter()
+        .map(|n| keibidrop_rust::ContactInfo {
+            name: (*n).into(),
+            fingerprint: "AbCdEfGhIjKlMnOp...".into(),
+            online: true,
+            auto_connect: false,
+        })
+        .collect();
+    slint::ModelRc::new(slint::VecModel::from(rows))
+}
+
+fn names_model(names: &[&str]) -> slint::ModelRc<slint::SharedString> {
+    let rows: Vec<slint::SharedString> = names.iter().map(|n| (*n).into()).collect();
+    slint::ModelRc::new(slint::VecModel::from(rows))
+}
+
+// The queued names are on the card, Send waits for a friend, the picked
+// friend's name reaches the callback, Cancel closes without a send.
+#[test]
+fn the_send_dialog_lists_the_queued_names_and_needs_a_friend() {
+    let app = app();
+    app.set_contacts(contacts_model(&["Bob", "Alice"]));
+    app.set_send_names(names_model(&["trip.jpg", "notes.txt", "photo.heic"]));
+    app.set_send_visible(true);
+    let sent = Rc::new(RefCell::new(String::new()));
+    let cancelled = Rc::new(Cell::new(0));
+    {
+        let sent = sent.clone();
+        app.on_send_confirm(move |name| *sent.borrow_mut() = name.to_string());
+        let cancelled = cancelled.clone();
+        app.on_send_cancel(move || cancelled.set(cancelled.get() + 1));
+    }
+    for name in ["trip.jpg", "notes.txt", "photo.heic"] {
+        assert_on_screen(&one(&app, name), name);
+    }
+    one(&app, "Send files").invoke_accessible_default_action();
+    assert!(sent.borrow().is_empty(), "Send sent with no friend picked");
+    one(&app, "Send to Alice").invoke_accessible_default_action();
+    assert_eq!(app.get_send_selected(), 1);
+    one(&app, "Send files").invoke_accessible_default_action();
+    assert_eq!(sent.borrow().as_str(), "Alice");
+
+    app.set_send_visible(true);
+    one(&app, "Cancel send").invoke_accessible_default_action();
+    assert_eq!(cancelled.get(), 1);
+    assert_eq!(sent.borrow().as_str(), "Alice", "cancel did not send again");
+}
+
+// A person can see and click what the dialog asks for: the friends, Send and
+// Cancel lie inside the window. The test above presses them through
+// accessibility actions, which work off screen too.
+#[test]
+fn the_send_dialog_buttons_and_friends_are_on_screen() {
+    let app = app();
+    app.set_contacts(contacts_model(&["Bob", "Alice"]));
+    app.set_send_names(names_model(&["trip.jpg"]));
+    app.set_send_visible(true);
+    for label in ["Send to Bob", "Send to Alice", "Send files", "Cancel send"] {
+        let el = one(&app, label);
+        assert_on_screen(&el, label);
+        let (x, w) = (el.absolute_position().x, el.size().width);
+        assert!(
+            x >= 0.0 && x + w <= WIN_W as f32,
+            "{label} leaves the window sideways: x={x} w={w}"
+        );
+    }
+    // The card sits under the Overlay's heading, not over it.
+    let sub = one(&app, "1 file queued");
+    let first = one(&app, "trip.jpg");
+    assert!(
+        first.absolute_position().y >= sub.absolute_position().y + sub.size().height,
+        "the card covers the heading: first name at y={}, subheading ends at y={}",
+        first.absolute_position().y,
+        sub.absolute_position().y + sub.size().height
+    );
+}
+
+// The smallest window the app allows, zoomed the way main.rs fit_zoom does:
+// 858x547 pixels at Theme.zoom-min (0.75). The card stays whole inside it.
+#[test]
+fn the_send_dialog_buttons_stay_on_screen_in_the_smallest_window() {
+    let app = app();
+    let (w, h, zoom) = (858u32, 547u32, 0.75f32);
+    app.window().set_size(slint::PhysicalSize::new(w, h));
+    app.set_zoom(zoom);
+    app.window()
+        .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: zoom });
+    let (lw, lh) = (w as f32 / zoom, h as f32 / zoom); // the logical window
+    app.set_contacts(contacts_model(&["Bob"]));
+    app.set_send_names(names_model(&["trip.jpg"]));
+    app.set_send_visible(true);
+    for label in ["Send to Bob", "Send files", "Cancel send"] {
+        let el = one(&app, label);
+        let (p, s) = (el.absolute_position(), el.size());
+        assert!(s.width > 0.0 && s.height > 0.0, "{label} has no size");
+        assert!(
+            p.x >= 0.0 && p.y >= 0.0 && p.x + s.width <= lw + 0.5 && p.y + s.height <= lh + 0.5,
+            "{label} leaves the {w}x{h} window at zoom {zoom}: x={} y={} w={} h={}",
+            p.x,
+            p.y,
+            s.width,
+            s.height
+        );
+    }
+}
+
+// The chip names the version, its click fires the opener, "Check now" in
+// Settings asks again.
+#[test]
+fn the_update_chip_names_the_version_and_check_now_asks_again() {
+    let app = app();
+    let opened = Rc::new(Cell::new(0));
+    let asked = Rc::new(Cell::new(0));
+    {
+        let opened = opened.clone();
+        app.on_open_update_page(move || opened.set(opened.get() + 1));
+        let asked = asked.clone();
+        app.on_check_update_now(move || asked.set(asked.get() + 1));
+    }
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "Update notice")
+            .next()
+            .is_none(),
+        "no chip before a newer version is known"
+    );
+    app.set_update_available("0.7.0".into());
+    app.set_update_hint("brew upgrade keibidrop".into());
+    let chip = one(&app, "Update notice");
+    assert_on_screen(&chip, "update chip");
+    chip.invoke_accessible_default_action();
+    assert_eq!(opened.get(), 1);
+
+    // "Check for updates" and its "Check now" sit in the Advanced section.
+    app.set_settings_visible(true);
+    open_advanced(&app);
+    one(&app, "Check now").invoke_accessible_default_action();
+    assert_eq!(asked.get(), 1);
+}
+
+// Paths that arrive within a second (Explorer's one process per item, the
+// Finder service's batch) make ONE dialog; a quiet second closes the batch.
+#[test]
+fn paths_within_a_second_join_one_send_dialog() {
+    use keibidrop_rust::sendqueue::{display_name, SendCollector, JOIN_WINDOW};
+    use slint::Model;
+    use std::time::{Duration, Instant};
+    let t0 = Instant::now();
+    let mut batch = SendCollector::default();
+    batch.push("/Users/bob/Pictures/trip.jpg", t0);
+    batch.push("/Users/bob/notes.txt", t0 + Duration::from_millis(250));
+    batch.push(
+        "/Users/bob/Pictures/trip.jpg",
+        t0 + Duration::from_millis(400),
+    );
+    batch.push("/Users/bob/photo.heic", t0 + Duration::from_millis(800));
+    assert!(
+        !batch.due(t0 + Duration::from_millis(1500)),
+        "the last path restarted the window"
+    );
+    assert!(batch.due(t0 + Duration::from_millis(800) + JOIN_WINDOW));
+    let names: Vec<String> = batch.take().iter().map(|p| display_name(p)).collect();
+    assert_eq!(names, vec!["trip.jpg", "notes.txt", "photo.heic"]);
+    assert!(batch.is_empty(), "the next batch starts empty");
+
+    let app = app();
+    app.set_send_names(names_model(&["trip.jpg", "notes.txt", "photo.heic"]));
+    app.set_send_visible(true);
+    assert_eq!(app.get_send_names().row_count(), 3);
+}
+
+// Windows only: the WinFsp notice sits on the Settings card with its link.
+#[test]
+fn the_winfsp_notice_shows_on_windows_only() {
+    let app = app();
+    app.set_settings_visible(true);
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "WinFsp notice")
+            .next()
+            .is_none()
+    );
+    let opened = Rc::new(Cell::new(0));
+    {
+        let opened = opened.clone();
+        app.on_open_winfsp_page(move || opened.set(opened.get() + 1));
+    }
+    app.set_windows(true);
+    scroll_settings_to_end(&app);
+    one(&app, "WinFsp notice").invoke_accessible_default_action();
+    assert_eq!(opened.get(), 1);
+}
+
+// In Local mode the friend field takes an address: its lines say address, not
+// code.
+#[test]
+fn local_mode_lines_say_address_not_code() {
+    let app = app();
+    app.set_local_mode(true);
+    app.set_peer_code_added(true);
+    one(&app, "Friend's address added");
+    assert_eq!(
+        ElementHandle::find_by_accessible_label(&app, "Friend's code added").count(),
+        0,
+        "Local mode still says code"
+    );
+    app.set_peer_code_added(false);
+    app.set_peer_code_error(true);
+    one(
+        &app,
+        "Invalid address. Check the address shown on your friend's screen.",
+    );
+}
+
+// A click on the toast asks Rust to copy its text, so a long error can be
+// pasted into a report.
+#[test]
+fn a_click_on_the_toast_asks_to_copy_it() {
+    let app = app();
+    let clicked = Rc::new(Cell::new(0));
+    let c = clicked.clone();
+    app.on_toast_clicked(move || c.set(c.get() + 1));
+    app.set_toast_message("Could not save the setting.".into());
+    one(&app, "Copy this message").invoke_accessible_default_action();
+    assert_eq!(clicked.get(), 1, "the toast did not ask to copy its text");
+}
+
+// With a tray icon the header X hides the window and KeibiDrop goes on: a
+// screen reader hears "Close window", not "Quit".
+#[test]
+fn the_header_x_says_close_window_when_a_tray_exists() {
+    let app = app();
+    assert_eq!(
+        ElementHandle::find_by_accessible_label(&app, "Close window").count(),
+        0,
+        "no tray yet: the X quits"
+    );
+    app.set_tray_present(true);
+    one(&app, "Close window");
+}
+
+// ---- The request card: a request or a file offer that waits for an answer ----
+
+use keibidrop_rust::answer::{Answer, Queue, Waiting};
+
+fn waiting(what: Answer, title: &str) -> Waiting {
+    Waiting {
+        what,
+        title: title.into(),
+        body: "Their words: apple river stone cloud. Your words: maple tiger lamp ocean.".into(),
+    }
+}
+
+// Every Accept and Decline the card sent, in order.
+fn record_answers(app: &MainWindow) -> Rc<RefCell<Vec<(String, String, bool)>>> {
+    let got = Rc::new(RefCell::new(Vec::new()));
+    let g = got.clone();
+    app.on_answer_request(move |kind, key, accept| {
+        g.borrow_mut()
+            .push((kind.to_string(), key.to_string(), accept))
+    });
+    got
+}
+
+fn card_shown(app: &MainWindow) -> bool {
+    ElementHandle::find_by_accessible_label(app, "Accept")
+        .next()
+        .is_some()
+}
+
+#[test]
+fn request_card_shows_a_connect_request_and_a_file_offer() {
+    let app = app();
+    assert!(!card_shown(&app), "a card with nothing waiting");
+    for w in [
+        waiting(Answer::Request("fp1".into()), "Laptop wants to connect"),
+        waiting(
+            Answer::Offer("o1".into()),
+            "Alice is sending 3 files (2.1 GB)",
+        ),
+    ] {
+        keibidrop_rust::show_request(&app, Some(&w));
+        assert_on_screen(&one(&app, &w.title), "the card's title");
+        assert_on_screen(&one(&app, &w.body), "the card's words");
+        assert_on_screen(&one(&app, "Accept"), "Accept");
+        assert_on_screen(&one(&app, "Decline"), "Decline");
+        assert!(app.get_overlay_open(), "the card blurs the window");
+    }
+}
+
+#[test]
+fn request_card_buttons_send_the_typed_answer_once() {
+    let app = app();
+    let got = record_answers(&app);
+    keibidrop_rust::show_request(
+        &app,
+        Some(&waiting(
+            Answer::Request("fp1".into()),
+            "Laptop wants to connect",
+        )),
+    );
+    one(&app, "Accept").invoke_accessible_default_action();
+    one(&app, "Accept").invoke_accessible_default_action();
+    one(&app, "Decline").invoke_accessible_default_action();
+    assert_eq!(
+        *got.borrow(),
+        vec![("request".to_string(), "fp1".to_string(), true)]
+    );
+
+    keibidrop_rust::show_request(
+        &app,
+        Some(&waiting(
+            Answer::Offer("o1".into()),
+            "Alice is sending 1 file",
+        )),
+    );
+    one(&app, "Decline").invoke_accessible_default_action();
+    one(&app, "Decline").invoke_accessible_default_action();
+    assert_eq!(
+        got.borrow().last(),
+        Some(&("offer".to_string(), "o1".to_string(), false))
+    );
+    assert_eq!(got.borrow().len(), 2, "one answer per card");
+}
+
+#[test]
+fn request_card_refused_accept_says_why_and_stays() {
+    let app = app();
+    let got = record_answers(&app);
+    keibidrop_rust::show_request(
+        &app,
+        Some(&waiting(
+            Answer::Request("fp1".into()),
+            "Laptop wants to connect",
+        )),
+    );
+    one(&app, "Accept").invoke_accessible_default_action();
+    // What main.rs answer does when the engine refuses the accept.
+    let why = "You are connected to another friend. Disconnect first.";
+    app.set_request_note(why.into());
+    app.set_request_busy(false);
+    assert_on_screen(&one(&app, why), "the refusal");
+    assert!(card_shown(&app), "the card went after a refused accept");
+    one(&app, "Accept").invoke_accessible_default_action();
+    assert_eq!(got.borrow().len(), 2, "Accept again after the refusal");
+}
+
+#[test]
+fn request_card_goes_when_the_request_goes_and_the_next_follows() {
+    let app = app();
+    let mut q = Queue::default();
+    let first = waiting(Answer::Request("fp1".into()), "Laptop wants to connect");
+    let second = waiting(Answer::Offer("o1".into()), "Alice is sending 1 file");
+
+    let shown = q.update(vec![first.clone(), second.clone()]);
+    keibidrop_rust::show_request(&app, shown.as_ref());
+    assert_eq!(app.get_request_key(), "fp1", "the oldest shows first");
+
+    // The first is answered elsewhere (a notification, the tray).
+    let shown = q.update(vec![second.clone()]);
+    keibidrop_rust::show_request(&app, shown.as_ref());
+    assert_eq!(app.get_request_key(), "o1", "the next follows");
+    assert_on_screen(&one(&app, &second.title), "the next card's title");
+
+    let shown = q.update(vec![]);
+    keibidrop_rust::show_request(&app, shown.as_ref());
+    assert!(!card_shown(&app), "the card stayed after its request went");
+    assert!(!app.get_overlay_open());
+}
+
+#[test]
+fn header_x_sets_the_request_card_aside() {
+    let app = app();
+    let aside = Rc::new(RefCell::new(Vec::new()));
+    let a = aside.clone();
+    app.on_request_set_aside(move |kind, key| {
+        a.borrow_mut().push((kind.to_string(), key.to_string()))
+    });
+    let mut q = Queue::default();
+    let first = waiting(Answer::Request("fp1".into()), "Laptop wants to connect");
+    let second = waiting(Answer::Offer("o1".into()), "Alice is sending 1 file");
+    keibidrop_rust::show_request(&app, q.update(vec![first.clone()]).as_ref());
+
+    one(&app, "Close").invoke_accessible_default_action();
+    assert_eq!(
+        *aside.borrow(),
+        vec![("request".to_string(), "fp1".to_string())]
+    );
+    // What main.rs does with it: the card hides until the request goes, and a
+    // later one shows meanwhile.
+    q.set_aside(Answer::Request("fp1".into()));
+    assert_eq!(q.update(vec![first.clone()]), None);
+    assert_eq!(
+        q.update(vec![first.clone(), second.clone()]),
+        Some(second.clone())
+    );
+    assert_eq!(q.update(vec![second.clone()]), Some(second.clone()));
+    assert_eq!(
+        q.update(vec![second.clone(), first.clone()]),
+        Some(second.clone()),
+        "a request that came back after it went is new"
+    );
+}
+
+#[test]
+fn a_notification_carries_what_it_answers() {
+    for what in [Answer::Request("fp1".into()), Answer::Offer("o1".into())] {
+        let (kind, key) = what.parts();
+        assert_eq!(Answer::from_parts(kind, key), Some(what.clone()));
+    }
+    // A notification from an older build carries a code only: no answer.
+    assert_eq!(Answer::from_parts("", "fp1"), None);
+    assert_eq!(Answer::from_parts("offer", ""), None);
+}
+
+// ---- The one-link invite sheet and the old view / new view chip ----
+
+const VIEW_CHIP: &str = "Switch between the old view and the new view";
+
+fn tap(app: &MainWindow, label: &str) {
+    one(app, label).invoke_accessible_default_action();
+}
+
+fn absent(app: &MainWindow, label: &str) -> bool {
+    ElementHandle::find_by_accessible_label(app, label)
+        .next()
+        .is_none()
+}
+
+// Records which of the two Invite link routes fired.
+fn record_invite_routes(app: &MainWindow) -> (Rc<Cell<bool>>, Rc<Cell<bool>>) {
+    let opened = Rc::new(Cell::new(false));
+    let copied = Rc::new(Cell::new(false));
+    let (o, c) = (opened.clone(), copied.clone());
+    app.on_add_open(move || o.set(true));
+    app.on_copy_invite_link(move || c.set(true));
+    (opened, copied)
+}
+
+#[test]
+fn new_view_invite_link_opens_the_sheet() {
+    let app = app();
+    assert!(app.get_new_view(), "the app must start in the new view");
+    let (opened, copied) = record_invite_routes(&app);
+    tap(&app, "Add a device or friend");
+    assert!(opened.get(), "new view: Invite link did not open the sheet");
+    assert!(!copied.get(), "new view: Invite link copied the old link");
+}
+
+#[test]
+fn old_view_invite_link_copies_the_old_link() {
+    let app = app();
+    let (opened, copied) = record_invite_routes(&app);
+    tap(&app, VIEW_CHIP);
+    assert!(!app.get_new_view(), "the chip did not switch to the old view");
+    tap(&app, "Copy invite link");
+    assert!(copied.get(), "old view: Invite link did not copy the old link");
+    assert!(!opened.get(), "old view: Invite link opened the sheet");
+    tap(&app, VIEW_CHIP);
+    assert!(app.get_new_view(), "the chip did not switch back");
+}
+
+#[test]
+fn view_chip_closes_the_sheet() {
+    let app = app();
+    app.set_add_visible(true);
+    tap(&app, VIEW_CHIP);
+    assert!(!app.get_add_visible(), "the sheet stayed open in the old view");
+}
+
+#[test]
+fn invite_sheet_sends_form_and_trust() {
+    let app = app();
+    app.set_add_visible(true);
+    let made = Rc::new(RefCell::new(Vec::new()));
+    let m = made.clone();
+    app.on_add_make(move |form, own| m.borrow_mut().push((form.to_string(), own)));
+    tap(&app, "Make an invite link and copy it");
+    tap(&app, "Invite one of my own devices");
+    tap(&app, "Make a short invite code");
+    tap(&app, "Invite a friend");
+    tap(&app, "Make a short invite code");
+    assert_eq!(
+        *made.borrow(),
+        vec![
+            ("link".to_string(), false),
+            ("code".to_string(), true),
+            ("code".to_string(), false),
+        ]
+    );
+}
+
+#[test]
+fn invite_sheet_join_copy_cancel_and_close_fire() {
+    let app = app();
+    app.set_add_visible(true);
+    let fired = Rc::new(RefCell::new(Vec::<&str>::new()));
+    let (j, c, x) = (fired.clone(), fired.clone(), fired.clone());
+    app.on_add_join(move |_| j.borrow_mut().push("join"));
+    app.on_add_copy_link(move || c.borrow_mut().push("copy"));
+    app.on_add_cancel_invites(move || x.borrow_mut().push("cancel"));
+    assert!(
+        absent(&app, "Cancel every open invite"),
+        "Cancel invites shows with no open invite"
+    );
+    app.set_add_open_count(2);
+    tap(&app, "Join with this code or link");
+    tap(&app, "Copy the invite link");
+    tap(&app, "Cancel every open invite");
+    assert_eq!(*fired.borrow(), vec!["join", "copy", "cancel"]);
+    assert_on_screen(&one(&app, "Close the invite sheet"), "the sheet's Close");
+    tap(&app, "Close the invite sheet");
+    assert!(!app.get_add_visible(), "Close left the sheet open");
+}
+
+#[test]
+fn invite_sheet_shows_the_code_in_place_of_the_link() {
+    let app = app();
+    app.set_add_visible(true);
+    app.set_add_code("K7Q2-M4XP".into());
+    assert!(
+        absent(&app, "Copy the invite link"),
+        "the link field shows while a code is on screen"
+    );
+    app.set_add_code("".into());
+    assert!(!absent(&app, "Copy the invite link"), "the link field is gone");
 }

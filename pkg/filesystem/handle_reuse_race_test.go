@@ -10,9 +10,9 @@ import (
 	"sync"
 	"testing"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
 	"github.com/stretchr/testify/require"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 // TestHandleReuseRace exercises the fd-recycling race that caused 50% data loss

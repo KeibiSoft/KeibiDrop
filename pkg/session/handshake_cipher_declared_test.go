@@ -6,11 +6,14 @@
 // our own preference list would not have picked. A browser offers ChaCha20 only
 // and must still read a desktop's AES-256-GCM; a desktop that optimistically
 // pre-set AES must adopt a browser's ChaCha20 rather than derive the wrong key.
+// Since 0.6.0 the field is mandatory: a flight without it comes from a build
+// older than 0.5.0 and is refused with a named error.
 
 package session
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -18,7 +21,7 @@ import (
 	kbc "github.com/KeibiSoft/KeibiDrop/pkg/crypto"
 )
 
-func declaredCipherFixture(t *testing.T, declared string, preset kbc.CipherSuite) *Session {
+func declaredCipherFixture(t *testing.T, declared string, preset kbc.CipherSuite) (*Session, error) {
 	t.Helper()
 	alice, msg := buildHandshakeFixture(t)
 
@@ -38,41 +41,50 @@ func declaredCipherFixture(t *testing.T, declared string, preset kbc.CipherSuite
 
 	conn := pipeWithMessage(t, msg)
 	t.Cleanup(func() { _ = conn.Close() })
-	require.NoError(t, PerformInboundHandshake(alice, conn))
-	return alice
+	return alice, PerformInboundHandshake(alice, conn)
 }
 
 // A declared suite is adopted, even over a locally pre-set guess.
 func TestInboundAdoptsDeclaredCipher(t *testing.T) {
-	alice := declaredCipherFixture(t, string(kbc.CipherChaCha20), kbc.CipherAES256)
+	alice, err := declaredCipherFixture(t, string(kbc.CipherChaCha20), kbc.CipherAES256)
+	require.NoError(t, err)
 	require.Equal(t, kbc.CipherChaCha20, alice.CipherSuite,
 		"a peer that names its committed suite is believed; that is how a ChaCha20-only browser is read")
-	require.True(t, alice.PeerDeclaredCipher, "a declared cipher marks a 0.4.9 or newer build")
+	version, caps, _, _ := alice.PeerInfo()
+	require.Equal(t, ProtocolVersion1, version, "a declared cipher with no version field is the 0.5.0 wire")
+	require.Empty(t, caps, "a 0.5.x peer advertises no capabilities")
 }
 
-// A legacy peer sends no cipher field, and the old negotiation stands: a
-// pre-set suite wins, and without one the lists are negotiated.
-func TestInboundWithoutDeclaredCipherIsUnchanged(t *testing.T) {
-	t.Run("pre-set suite wins", func(t *testing.T) {
-		alice := declaredCipherFixture(t, "", kbc.CipherAES256)
+// A flight with no cipher field is a build older than 0.5.0. It is refused
+// with the one named error the UI shows, whatever suite was pre-set, and the
+// pre-set suite is left alone: nothing was adopted.
+func TestInboundRefusesUndeclaredCipher(t *testing.T) {
+	t.Run("pre-set suite", func(t *testing.T) {
+		alice, err := declaredCipherFixture(t, "", kbc.CipherAES256)
+		require.ErrorIs(t, err, ErrPeerTooOld)
 		require.Equal(t, kbc.CipherAES256, alice.CipherSuite)
-		require.False(t, alice.PeerDeclaredCipher, "no cipher field, no marker")
 	})
-	t.Run("negotiated from the lists", func(t *testing.T) {
-		alice := declaredCipherFixture(t, "", "")
-		// The fixture's peer offers ChaCha20 only, so that is the overlap
-		// whatever this machine prefers.
-		require.Equal(t, kbc.CipherChaCha20, alice.CipherSuite)
+	t.Run("no pre-set suite", func(t *testing.T) {
+		alice, err := declaredCipherFixture(t, "", "")
+		require.ErrorIs(t, err, ErrPeerTooOld)
+		require.Empty(t, alice.CipherSuite)
+		version, _, _, _ := alice.PeerInfo()
+		require.Zero(t, version, "a refused flight teaches nothing about the peer")
+	})
+	t.Run("the error is the sentence the UI shows", func(t *testing.T) {
+		require.Contains(t, ErrPeerTooOld.Error(), "older than 0.5.0")
+		require.Contains(t, ErrPeerTooOld.Error(), "ask them to update")
 	})
 }
 
-// An unknown or malformed declaration cannot select an unsupported primitive:
-// it falls back to negotiation.
-func TestInboundIgnoresUnknownDeclaredCipher(t *testing.T) {
-	alice := declaredCipherFixture(t, "aes-128-siv-totally-made-up", "")
-	require.Equal(t, kbc.CipherChaCha20, alice.CipherSuite)
-	require.True(t, kbc.IsKnownCipher(alice.CipherSuite))
-	require.False(t, alice.PeerDeclaredCipher, "an unknown value sets no marker")
+// A declared suite this build cannot run is refused at the handshake: no key
+// derived here would read the flight, and the old fallback to negotiation
+// derived one that could not.
+func TestInboundRefusesUnknownDeclaredCipher(t *testing.T) {
+	alice, err := declaredCipherFixture(t, "aes-128-siv-totally-made-up", "")
+	require.ErrorIs(t, err, ErrUnknownCipher)
+	require.False(t, errors.Is(err, ErrPeerTooOld), "an unknown suite is not an old build")
+	require.Empty(t, alice.CipherSuite)
 }
 
 // The outbound flight declares what it committed, so the other side can adopt it.

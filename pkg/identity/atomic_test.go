@@ -37,10 +37,7 @@ func TestWriteFileAtomic_PreservesMode(t *testing.T) {
 	path := filepath.Join(dir, "secret.dat")
 
 	req.NoError(WriteFileAtomic(path, []byte("secret"), 0o600))
-
-	info, err := os.Stat(path)
-	req.NoError(err)
-	req.Equal(os.FileMode(0o600), info.Mode().Perm())
+	requirePerm(t, path, 0o600)
 }
 
 func TestWriteFileAtomic_OverwritesExisting(t *testing.T) {
@@ -70,9 +67,7 @@ func TestWriteFileAtomic_CreatesParentDir(t *testing.T) {
 	req.Equal([]byte("deep"), got)
 
 	// Parent dir should have been created with mode 0750.
-	info, err := os.Stat(filepath.Join(base, "sub"))
-	req.NoError(err)
-	req.Equal(os.FileMode(0o750), info.Mode().Perm())
+	requirePerm(t, filepath.Join(base, "sub"), 0o750)
 }
 
 func TestWriteFileAtomic_NoPartialWriteVisible(t *testing.T) {

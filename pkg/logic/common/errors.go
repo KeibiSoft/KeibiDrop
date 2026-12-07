@@ -26,6 +26,7 @@ var (
 	ErrFingerprintMismatch           = errors.New("fingerprint mismatch")
 	ErrRelayAtFullCapacityRetryLater = errors.New("relay at full capacity, retry later")
 	ErrNotFound                      = errors.New("not found")
+	ErrPeerNotOnRelay                = errors.New("peer not found on relay")
 	ErrInvalidResponse               = errors.New("invalid response")
 	ErrInvalidIP                     = errors.New("invalid IP")
 	ErrSessionNotEstablished         = errors.New("session not established")
@@ -39,6 +40,14 @@ var (
 	ErrDownloadPaused                = errors.New("download paused")
 	ErrDownloadInProgress            = errors.New("this file is already downloading")
 	ErrListenerNotOpen               = errors.New("can't accept a peer connection right now, please try again")
+	// ErrNoLocalTiebreak: in local mode the friend's key comes with the
+	// handshake ("TOFU"), so no fingerprint orders the two sides. The names
+	// that discovery finds pick the role (DecideLocalRole).
+	ErrNoLocalTiebreak = errors.New("local mode: the friend was not found by discovery; discover on both sides, then connect")
+	// ErrIncompleteTransfer: announced chunks never arrived or a frame did not
+	// fit its chunk; the partial file and its sidecar stay. Its text must not
+	// hold a phrase the kd and kdmcp classifiers map, such as "not found".
+	ErrIncompleteTransfer = errors.New("the file changed on the other side while it was downloading, ask them to share it again")
 )
 
 func RegisterErrorMapper(statusCode int, err error) error {

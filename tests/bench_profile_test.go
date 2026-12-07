@@ -29,6 +29,8 @@ const benchProfile1GB = 1024 * 1024 * 1024
 
 // TestPullFileProfile profiles a 1 GB no-FUSE PullFile transfer with pprof
 // CPU and heap captures. Run with -v to see throughput and profile paths.
+// The profiles are removed when the test ends; set KD_TEST_PROFILEDIR to a
+// folder to keep them there.
 func TestPullFileProfile(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping pull-file profile in short mode")
@@ -51,7 +53,11 @@ func TestPullFileProfile(t *testing.T) {
 	var memBefore, memAfter runtime.MemStats
 	runtime.ReadMemStats(&memBefore)
 
-	cpuFile, err := os.CreateTemp("", "kd-cpu-*.prof")
+	profDir := os.Getenv("KD_TEST_PROFILEDIR")
+	if profDir == "" {
+		profDir = t.TempDir()
+	}
+	cpuFile, err := os.CreateTemp(profDir, "kd-cpu-*.prof")
 	req.NoError(err)
 	req.NoError(pprof.StartCPUProfile(cpuFile))
 
@@ -65,7 +71,7 @@ func TestPullFileProfile(t *testing.T) {
 
 	runtime.ReadMemStats(&memAfter)
 
-	heapFile, err := os.CreateTemp("", "kd-heap-*.prof")
+	heapFile, err := os.CreateTemp(profDir, "kd-heap-*.prof")
 	req.NoError(err)
 	req.NoError(pprof.WriteHeapProfile(heapFile))
 	heapFile.Close()
@@ -245,6 +251,9 @@ func TestBlockSizeSweep(t *testing.T) {
 			mbps := float64(benchProfile1GB) / elapsed.Seconds() / (1024 * 1024)
 			t.Logf("SWEEP\tblock=%dKiB\trep=%d\t%.1f MB/s",
 				blockSize/1024, rep, mbps)
+			// One pulled file at a time: /tmp can be a small tmpfs (7.8 GB on
+			// Ubuntu 26.04), and every repetition pulls 1 GB to a new name.
+			_ = os.Remove(destPath)
 		}
 	}
 }
@@ -294,6 +303,9 @@ func TestWorkerCountSweep(t *testing.T) {
 			mbps := float64(benchProfile1GB) / elapsed.Seconds() / (1024 * 1024)
 			t.Logf("SWEEP\tworkers=%d\trep=%d\t%.1f MB/s",
 				nWorkers, rep, mbps)
+			// One pulled file at a time: /tmp can be a small tmpfs (7.8 GB on
+			// Ubuntu 26.04), and every repetition pulls 1 GB to a new name.
+			_ = os.Remove(destPath)
 		}
 	}
 }

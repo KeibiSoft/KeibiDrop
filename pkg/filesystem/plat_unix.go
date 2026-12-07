@@ -9,7 +9,7 @@ import (
 	"os"
 	"syscall"
 
-	winfuse "github.com/winfsp/cgofuse/fuse"
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 )
 
 const platENODATA = syscall.ENODATA

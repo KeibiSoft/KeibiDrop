@@ -4,7 +4,7 @@ Standalone test scripts for verifying FUSE filesystem correctness. These tests m
 
 ## Prerequisites
 
-- Go 1.24+
+- Go 1.26.11+
 - FUSE libraries installed:
   - **macOS**: [macFUSE](https://osxfuse.github.io/)
   - **Linux**: `sudo apt install libfuse-dev fuse` and `user_allow_other` in `/etc/fuse.conf`

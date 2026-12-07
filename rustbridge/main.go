@@ -24,18 +24,19 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"net/url"
 	"os"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/codec"
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 	"github.com/KeibiSoft/KeibiDrop/pkg/discovery"
 	"github.com/KeibiSoft/KeibiDrop/pkg/feedback"
+	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
+	"github.com/KeibiSoft/KeibiDrop/pkg/identity"
 	"github.com/KeibiSoft/KeibiDrop/pkg/logic/common"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 )
@@ -165,8 +166,24 @@ func KD_Initialize(relayURL *C.char, inbound, outbound C.int, toMount, toSave *C
 	kd = instance
 	kd.Surface = "desktop" // names the desktop app's purchases
 	kd.OnEvent = pushEvent
+	// 0.6.0: what this app says it is, the wizard's answer and the inbox.
+	kd.DeviceKind = session.KindDesktop
+	kd.Usage = cfg.Usage
+	kd.Inbox = cfg.InboxPath
+	kd.RTCOff = !cfg.RTC
+	kd.STUN = cfg.STUN
+	codec.SetEnabled(cfg.Compression) // packs for friends that decode, advertises the codecs
 	kdCtx = ctx
 	kdCancel = c
+	inviteWaiter = common.NewInviteWaiter(ctx, kd, func(ans *common.InviteAnswer) {
+		auto := "0"
+		if ans.Auto {
+			auto = "1"
+		}
+		pushEvent("invite_answered:" + ans.Fingerprint + ":" + ans.Name + ":" + auto)
+	}, func(err error) {
+		pushEvent("connect_status:" + err.Error())
+	})
 	kd.StartThroughputSampler(ctx)
 
 	if !cfg.Incognito {
@@ -183,6 +200,10 @@ func KD_Initialize(relayURL *C.char, inbound, outbound C.int, toMount, toSave *C
 		if err := kd.EnablePersistentIdentity(config.ConfigDir(), opts); err != nil {
 			logger.Warn("Failed to enable persistent identity, using ephemeral", "error", err)
 			pushEvent("identity_error:" + err.Error())
+		} else if len(kd.OpenInvites()) > 0 {
+			// An earlier run left invites waiting (a link lives seven days):
+			// keep waiting for their answers, as if this run had made them.
+			startInviteAwait()
 		}
 	} else {
 		kd.Incognito = true
@@ -267,6 +288,17 @@ func KD_DecideLocalRole(myName, peerName, peerAddr *C.char) C.int {
 func KD_AddPeerFingerprint(fp *C.char) C.int {
 	if kd == nil {
 		return -1
+	}
+	// An invite is not a code (open it with KD_InviteJoin), and your own code
+	// is not a peer.
+	switch common.ParsePeerInput(C.GoString(fp)).Kind {
+	case common.PeerInputLink, common.PeerInputTyped:
+		setLastError(fmt.Errorf("this is an invite, not a code: open it with KD_InviteJoin"))
+		return -2
+	}
+	if kd.IsOwnCode(C.GoString(fp)) {
+		setLastError(common.ErrOwnCode)
+		return -2
 	}
 	if err := kd.AddPeerFingerprint(C.GoString(fp)); err != nil {
 		setLastError(err)
@@ -691,12 +723,16 @@ func KD_GetLocalMode() C.int {
 	return 0
 }
 
+// KD_GetLinkLocalAddress returns the address a friend types for a direct LAN
+// connect (common.ShareableLANAddress): the private IPv4 with the port when
+// there is one. The name stays for the C ABI.
+//
 //export KD_GetLinkLocalAddress
 func KD_GetLinkLocalAddress() *C.char {
 	if kd == nil {
 		return C.CString("")
 	}
-	addr, err := common.GetLinkLocalAddress(kd.InboundPort())
+	addr, err := common.ShareableLANAddress(kd.InboundPort())
 	if err != nil {
 		return C.CString("")
 	}
@@ -806,7 +842,7 @@ func KD_GetConnectionMode() *C.char {
 	if kd == nil {
 		return C.CString("")
 	}
-	return C.CString(kd.ConnectionMode)
+	return C.CString(string(kd.ConnectionMode))
 }
 
 // KD_GetQUICLane reports the QUIC control lane as "up" or "down (<reason>)". On a bridge
@@ -818,6 +854,18 @@ func KD_GetQUICLane() *C.char {
 		return C.CString("")
 	}
 	return C.CString(kd.QUICLaneStatus())
+}
+
+// KD_RTCLane is 1 while the session runs on the WebRTC lane with a browser
+// friend: a direct session over data channels instead of TCP. 0 otherwise, also
+// after a reconnect, which takes the bridge.
+//
+//export KD_RTCLane
+func KD_RTCLane() C.int {
+	if kd == nil || !kd.RTCLane() {
+		return 0
+	}
+	return 1
 }
 
 //export KD_SetStrictMode
@@ -836,6 +884,7 @@ func KD_GetVersion() *C.char {
 // and returns it when this build is older. Empty string = current build,
 // check disabled in config, or site unreachable. The request carries
 // nothing about this install. Blocks up to 5s: call off the UI thread.
+// KD_CheckUpdateJSON is the same check with the platform's answer.
 //
 //export KD_CheckUpdate
 func KD_CheckUpdate() *C.char {
@@ -843,24 +892,32 @@ func KD_CheckUpdate() *C.char {
 	if !cfg.UpdateCheck {
 		return C.CString("")
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get("https://keibidrop.com/latest-version.txt")
+	info, err := config.CheckUpdate(context.Background(), common.Version)
+	if err != nil || !info.Newer {
+		return C.CString("")
+	}
+	return C.CString(info.Latest)
+}
+
+// KD_CheckUpdateJSON returns config.UpdateInfo as JSON, or "" when the check is
+// off or the site did not answer. Within a day the stamp answers; force != 0
+// asks now. It blocks up to 5 s: call it off the UI thread.
+//
+//export KD_CheckUpdateJSON
+func KD_CheckUpdateJSON(force C.int) *C.char {
+	cfg, _ := config.Load()
+	if !cfg.UpdateCheck {
+		return C.CString("")
+	}
+	info, err := config.CheckUpdateCached(context.Background(), common.Version, force != 0)
 	if err != nil {
 		return C.CString("")
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return C.CString("")
-	}
-	buf, err := io.ReadAll(io.LimitReader(resp.Body, 64))
+	b, err := json.Marshal(info)
 	if err != nil {
 		return C.CString("")
 	}
-	latest := strings.TrimSpace(string(buf))
-	if versionNewer(common.Version, latest) {
-		return C.CString(latest)
-	}
-	return C.CString("")
+	return C.CString(string(b))
 }
 
 // KD_SendFeedback posts a user-written report with an optional reply
@@ -899,43 +956,6 @@ func KD_SendFeedback(message, contact *C.char, rating C.int, includeLogs C.int) 
 	return 0
 }
 
-// versionNewer reports whether latest is strictly newer than current.
-// Versions are x.y.z with an optional v prefix; git-describe suffixes
-// (-N-gHASH) are cut. Anything unparsable compares as not newer.
-func versionNewer(current, latest string) bool {
-	cur := versionParts(current)
-	lat := versionParts(latest)
-	if cur == nil || lat == nil {
-		return false
-	}
-	for i := range 3 {
-		if lat[i] != cur[i] {
-			return lat[i] > cur[i]
-		}
-	}
-	return false
-}
-
-func versionParts(v string) []int {
-	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
-	if i := strings.IndexAny(v, "-+ ("); i >= 0 {
-		v = v[:i]
-	}
-	parts := strings.Split(v, ".")
-	if len(parts) != 3 {
-		return nil
-	}
-	out := make([]int, 3)
-	for i, p := range parts {
-		n, err := strconv.Atoi(p)
-		if err != nil {
-			return nil
-		}
-		out[i] = n
-	}
-	return out
-}
-
 //export KD_GetLogPath
 func KD_GetLogPath() *C.char {
 	cfg, _ := config.Load()
@@ -950,16 +970,42 @@ func KD_GetConfigPath() *C.char {
 //export KD_GetConfig
 func KD_GetConfig() *C.char {
 	cfg, _ := config.Load()
-	return C.CString(fmt.Sprintf(
-		"relay=%s\nsave_path=%s\nmount_path=%s\nlog_file=%s\ninbound_port=%d\noutbound_port=%d\nbridge_addr=%s\nno_fuse=%v\nstrict_mode=%v\nscan_shared_on_start=%v\nauto_connect_peer=%s\nshare_read_only=%v\nmount_read_only=%v\npreserve_metadata=%v"+
-			"\nupdate_check=%v\nprefetch_on_open=%v\nlive_collab=%v\nread_ahead_window_mb=%d\nprefetch_auto_mb=%d\nrescan_shared_seconds=%d",
-		cfg.Relay, cfg.SavePath, cfg.MountPath, cfg.LogFile,
+	mount := cfg.MountPath
+	if kd != nil && kd.ToMount != "" {
+		// The engine's mount point: on Windows the next free drive when the
+		// configured one is in use.
+		mount = kd.ToMount
+	}
+	return C.CString(configText(cfg, mount))
+}
+
+// configText is KD_GetConfig's answer, one key=value per line. share_path is
+// where the peer's files show in the mount (filesystem.SharePath); the app
+// shows that path and never builds it.
+func configText(cfg config.Config, mount string) string {
+	return fmt.Sprintf(
+		"relay=%s\nsave_path=%s\nmount_path=%s\nshare_path=%s\nlog_file=%s\ninbound_port=%d\noutbound_port=%d\nbridge_addr=%s\nno_fuse=%v\nstrict_mode=%v\nscan_shared_on_start=%v\nauto_connect_peer=%s\nshare_read_only=%v\nmount_read_only=%v\npreserve_metadata=%v"+
+			"\nupdate_check=%v\nprefetch_on_open=%v\nlive_collab=%v\nread_ahead_window_mb=%d\nprefetch_auto_mb=%d\nrescan_shared_seconds=%d\ncompression=%v",
+		cfg.Relay, cfg.SavePath, cfg.MountPath, filesystem.SharePath(mount), cfg.LogFile,
 		cfg.InboundPort, cfg.OutboundPort, cfg.BridgeAddr,
 		cfg.NoFUSE, cfg.StrictMode, cfg.ScanSharedOnStart, cfg.AutoConnectPeer,
 		cfg.ShareReadOnly, cfg.MountReadOnly, cfg.PreserveMetadata,
 		cfg.UpdateCheck, cfg.PrefetchOnOpen, cfg.LiveCollab,
 		cfg.ReadAheadWindowMB, cfg.PrefetchAutoMB, cfg.RescanSharedSeconds,
-	))
+		cfg.Compression,
+	)
+}
+
+//export KD_GetMountBackend
+func KD_GetMountBackend() *C.char {
+	return C.CString(mountBackendText(filesystem.MacMountBackend()))
+}
+
+// mountBackendText is the engine's choice of a virtual folder backend, for
+// the app to show and act on: "backend=fskit|fuse|" ("" = none) and
+// "hint=enable-module|install-macfuse|reinstall|" ("" = nothing to do).
+func mountBackendText(b filesystem.Backend, h filesystem.Hint) string {
+	return "backend=" + string(b) + "\nhint=" + string(h)
 }
 
 //export KD_TokensAdd
@@ -1083,6 +1129,22 @@ func KD_SetShareReadOnly(v C.int) C.int {
 	if kd != nil {
 		kd.ShareReadOnly = cfg.ShareReadOnly
 	}
+	return 0
+}
+
+// KD_SetCompression persists the compression switch (on by default) and
+// applies it: on packs for friends that decode and advertises the codecs; off
+// sends raw and still decodes.
+//
+//export KD_SetCompression
+func KD_SetCompression(v C.int) C.int {
+	cfg, _ := config.Load()
+	cfg.Compression = v != 0
+	if err := config.Save(cfg); err != nil {
+		setLastError(err)
+		return -1
+	}
+	codec.SetEnabled(cfg.Compression)
 	return 0
 }
 
@@ -1282,12 +1344,17 @@ func KD_GetContactName(index C.int) *C.char {
 	if kd == nil || kd.AddressBook == nil {
 		return C.CString("")
 	}
-	contacts := kd.AddressBook.List()
-	i := int(index)
+	return C.CString(contactName(kd.AddressBook.List(), int(index)))
+}
+
+// contactName is the window's name for contacts[i]: the engine's label, never
+// empty for a saved contact. The window lists contacts by these indexes, so a
+// skipped contact would shift every row below it.
+func contactName(contacts []identity.Contact, i int) string {
 	if i < 0 || i >= len(contacts) {
-		return C.CString("")
+		return ""
 	}
-	return C.CString(contacts[i].Name)
+	return contacts[i].Label()
 }
 
 //export KD_GetContactFingerprint
@@ -1400,6 +1467,22 @@ func KD_SessionStateLine() *C.char {
 	return C.CString(fmt.Sprintf("%s\t%s\t%t\t%d\t%d\t%t", st.State, st.Text, st.MountReady, st.RecvBps, st.SentBps, st.Throttled))
 }
 
+// KD_TrayModel returns the engine's TrayModel as JSON: the lines a tray icon
+// shows (status, speed, an incoming send, waiting devices), worded once for
+// every surface.
+//
+//export KD_TrayModel
+func KD_TrayModel() *C.char {
+	if kd == nil {
+		return C.CString(`{"status":"Not started"}`)
+	}
+	b, err := json.Marshal(kd.TrayModel())
+	if err != nil {
+		return C.CString(`{"status":""}`)
+	}
+	return C.CString(string(b))
+}
+
 //export KD_SessionStateJSON
 func KD_SessionStateJSON() *C.char {
 	if kd == nil {
@@ -1410,6 +1493,635 @@ func KD_SessionStateJSON() *C.char {
 		return C.CString(`{"state":"idle","state_text":""}`)
 	}
 	return C.CString(string(b))
+}
+
+// ========== 0.6.0: NAMES, INVITES, TRUST, SEND, NEARBY ==========
+// Every export below is additive. JSON answers are the engine's own structs;
+// NULL with KD_GetLastError set means failure. Events come by KD_PollEvent.
+
+var (
+	inviteWaiter    *common.InviteWaiter // set with kd
+	listenLANMu     sync.Mutex
+	listenLANCancel context.CancelFunc
+)
+
+func cJSON(v any) *C.char {
+	b, err := json.Marshal(v)
+	if err != nil {
+		setLastError(err)
+		return nil
+	}
+	return C.CString(string(b))
+}
+
+//export KD_SetName
+func KD_SetName(name *C.char) C.int {
+	if kd == nil {
+		setLastError(fmt.Errorf("not initialized"))
+		return -1
+	}
+	if err := kd.SetName(C.GoString(name)); err != nil {
+		setLastError(err)
+		return -1
+	}
+	discMu.Lock()
+	if disc != nil {
+		disc.SetIdentity(kd.Name(), kd.Kind())
+	}
+	discMu.Unlock()
+	return 0
+}
+
+//export KD_GetName
+func KD_GetName() *C.char {
+	if kd == nil {
+		return C.CString("")
+	}
+	return C.CString(kd.Name())
+}
+
+// KD_DefaultDeviceName is what the wizard prefills: the machine's host name.
+//
+//export KD_DefaultDeviceName
+func KD_DefaultDeviceName() *C.char {
+	return C.CString(common.DefaultDeviceName())
+}
+
+//export KD_SafetyWords
+func KD_SafetyWords(fp *C.char) *C.char {
+	return C.CString(common.SafetyWordsString(C.GoString(fp)))
+}
+
+// KD_SetUsage stores the wizard's answer (mine, friends, work) in the config
+// and sets the trust a new contact gets.
+//
+//export KD_SetUsage
+func KD_SetUsage(usage *C.char) C.int {
+	if kd == nil {
+		setLastError(fmt.Errorf("not initialized"))
+		return -1
+	}
+	if err := kd.SetUsage(C.GoString(usage)); err != nil {
+		setLastError(err)
+		return -1
+	}
+	cfg, err := config.Load()
+	if err == nil {
+		cfg.Usage = kd.Usage
+		err = config.Save(cfg)
+	}
+	if err != nil {
+		setLastError(err)
+		return -1
+	}
+	return 0
+}
+
+//export KD_GetUsage
+func KD_GetUsage() *C.char {
+	if kd == nil {
+		return C.CString("")
+	}
+	return C.CString(kd.Usage)
+}
+
+// KD_SetInbox stores the inbox folder in the config and the engine.
+//
+//export KD_SetInbox
+func KD_SetInbox(path *C.char) C.int {
+	p := strings.TrimSpace(C.GoString(path))
+	if p == "" {
+		p = config.DefaultInboxPath()
+	}
+	cfg, err := config.Load()
+	if err == nil {
+		cfg.InboxPath = p
+		err = config.Save(cfg)
+	}
+	if err != nil {
+		setLastError(err)
+		return -1
+	}
+	if kd != nil {
+		kd.Inbox = p
+	}
+	return 0
+}
+
+//export KD_GetInbox
+func KD_GetInbox() *C.char {
+	if kd == nil {
+		return C.CString(config.DefaultInboxPath())
+	}
+	return C.CString(kd.Inbox)
+}
+
+// KD_InviteCreate makes an invite (form "link" or "code"; trust "mine",
+// "friend", or "" for the default) and returns it as JSON. Answers arrive as
+// invite_answered, then connect_request or connect_status.
+//
+//export KD_InviteCreate
+func KD_InviteCreate(form, trust *C.char) *C.char {
+	if kd == nil {
+		setLastError(fmt.Errorf("not initialized"))
+		return nil
+	}
+	inv, err := kd.InviteCreate(C.GoString(form), C.GoString(trust))
+	if err != nil {
+		setLastError(err)
+		return nil
+	}
+	startInviteAwait()
+	return cJSON(inv)
+}
+
+// startInviteAwait keeps one InviteAwait running while invites are open.
+func startInviteAwait() {
+	if inviteWaiter != nil {
+		inviteWaiter.Start()
+	}
+}
+
+// KD_InviteCancel forgets the invite with that id, or every open one when
+// id is empty, and ends the wait when none is left.
+//
+//export KD_InviteCancel
+func KD_InviteCancel(id *C.char) {
+	if kd == nil {
+		return
+	}
+	want := C.GoString(id)
+	for _, open := range kd.OpenInvites() {
+		if want == "" || want == open {
+			kd.InviteCancel(open)
+		}
+	}
+	if inviteWaiter != nil {
+		inviteWaiter.StopIfIdle()
+	}
+}
+
+// KD_OpenInvites returns the open invites this app created as JSON, the first
+// to expire in front. The bridge resumes their wait at start, so the app can
+// show them again.
+//
+//export KD_OpenInvites
+func KD_OpenInvites() *C.char {
+	if kd == nil {
+		return C.CString("[]")
+	}
+	return cJSON(kd.OpenInviteList())
+}
+
+// KD_InviteJoin opens what the other person sent and returns the card as JSON
+// (common.InviteOffer). Connect is KD_AcceptRequest(fingerprint).
+//
+//export KD_InviteJoin
+func KD_InviteJoin(secret *C.char) *C.char {
+	if kd == nil {
+		setLastError(fmt.Errorf("not initialized"))
+		return nil
+	}
+	offer, err := kd.InviteJoin(C.GoString(secret))
+	if err != nil {
+		setLastError(err)
+		return nil
+	}
+	return cJSON(offer)
+}
+
+// KD_Requests lists the requests waiting for an answer, oldest first, as
+// JSON ([]common.Request).
+//
+//export KD_Requests
+func KD_Requests() *C.char {
+	if kd == nil {
+		return C.CString("[]")
+	}
+	return cJSON(kd.Requests())
+}
+
+// KD_AcceptRequest answers yes to the request from fp (the oldest when fp is
+// empty). The connect it starts runs in the background; a failure arrives
+// as connect_status:<why>.
+//
+//export KD_AcceptRequest
+func KD_AcceptRequest(fp *C.char) C.int {
+	if kd == nil {
+		setLastError(fmt.Errorf("not initialized"))
+		return -1
+	}
+	want := C.GoString(fp)
+	if want == "" {
+		reqs := kd.Requests()
+		if len(reqs) == 0 {
+			setLastError(common.ErrNoSuchRequest)
+			return -1
+		}
+		want = reqs[0].Fingerprint
+	}
+	if err := kd.AcceptBlocked(want); err != nil {
+		setLastError(err)
+		return -1
+	}
+	go func() {
+		if err := kd.AcceptRequest(want); err != nil {
+			pushEvent("connect_status:" + err.Error())
+		}
+	}()
+	return 0
+}
+
+// KD_AcceptInvite is KD_AcceptRequest for an invite this device opened, with
+// the person's answer to "this is my own device" (ownDevice 1). Without it
+// the inviter is saved as a friend, whatever the invite asked for.
+//
+//export KD_AcceptInvite
+func KD_AcceptInvite(fp *C.char, ownDevice C.int) C.int {
+	if kd == nil {
+		setLastError(fmt.Errorf("not initialized"))
+		return -1
+	}
+	want := C.GoString(fp)
+	if err := kd.AcceptBlocked(want); err != nil {
+		setLastError(err)
+		return -1
+	}
+	go func() {
+		if err := kd.AcceptInvite(want, ownDevice == 1); err != nil {
+			pushEvent("connect_status:" + err.Error())
+		}
+	}()
+	return 0
+}
+
+//export KD_DeclineRequest
+func KD_DeclineRequest(fp *C.char) C.int {
+	if kd == nil {
+		setLastError(fmt.Errorf("not initialized"))
+		return -1
+	}
+	if err := kd.DeclineRequest(C.GoString(fp)); err != nil {
+		setLastError(err)
+		return -1
+	}
+	return 0
+}
+
+// Results of KD_AnswerRequest and KD_AnswerOffer: done; what the answer names
+// no longer waits, so nothing was done; failed, and the last error says why.
+const (
+	answerDone       = 0
+	answerNotWaiting = 1
+	answerFailed     = -1
+)
+
+// answerRequest accepts or declines the request from fp and no other; an
+// empty fp names nothing. An accept connects in the background.
+func answerRequest(k *common.KeibiDrop, fp string, accept bool) (int, error) {
+	waiting := false
+	for _, r := range k.Requests() {
+		waiting = waiting || (fp != "" && r.Fingerprint == fp)
+	}
+	if !waiting {
+		return answerNotWaiting, common.ErrNoSuchRequest
+	}
+	if !accept {
+		if err := k.DeclineRequest(fp); err != nil {
+			return answerNotWaiting, err
+		}
+		return answerDone, nil
+	}
+	if err := k.AcceptBlocked(fp); err != nil {
+		return answerFailed, err
+	}
+	go func() {
+		// Answered elsewhere in the same moment: nothing to report.
+		if err := k.AcceptRequest(fp); err != nil && !errors.Is(err, common.ErrNoSuchRequest) {
+			pushEvent("connect_status:" + err.Error())
+		}
+	}()
+	return answerDone, nil
+}
+
+// answerOffer accepts or declines the offer id and no other.
+func answerOffer(k *common.KeibiDrop, id string, accept bool) (int, error) {
+	var err error
+	if accept {
+		err = k.AcceptOfferID(id)
+	} else {
+		err = k.DeclineOfferID(id)
+	}
+	switch {
+	case errors.Is(err, common.ErrOfferGone):
+		return answerNotWaiting, err
+	case err != nil:
+		return answerFailed, err
+	}
+	return answerDone, nil
+}
+
+// KD_AnswerRequest accepts (accept 1) or declines the request from fp, never
+// another: 0 done, 1 nothing waits from fp, -1 failed.
+//
+//export KD_AnswerRequest
+func KD_AnswerRequest(fp *C.char, accept C.int) C.int {
+	if kd == nil {
+		setLastError(fmt.Errorf("not initialized"))
+		return answerFailed
+	}
+	res, err := answerRequest(kd, C.GoString(fp), accept == 1)
+	setLastError(err)
+	return C.int(res)
+}
+
+// KD_AnswerOffer accepts (accept 1) or declines the offer id, never another:
+// 0 done, 1 that offer no longer waits, -1 failed.
+//
+//export KD_AnswerOffer
+func KD_AnswerOffer(id *C.char, accept C.int) C.int {
+	if kd == nil {
+		setLastError(fmt.Errorf("not initialized"))
+		return answerFailed
+	}
+	res, err := answerOffer(kd, C.GoString(id), accept == 1)
+	setLastError(err)
+	return C.int(res)
+}
+
+// KD_SetContactTrust sets "mine" or "friend" on a saved contact. "mine" arms
+// the auto-connect watchdog when nothing else is armed and stores the contact
+// as auto_connect_peer.
+//
+//export KD_SetContactTrust
+func KD_SetContactTrust(fp, level *C.char) C.int {
+	if kd == nil {
+		setLastError(fmt.Errorf("not initialized"))
+		return -1
+	}
+	if err := kd.SetContactTrust(C.GoString(fp), C.GoString(level)); err != nil {
+		setLastError(err)
+		return -1
+	}
+	if kd.AutoConnectPeer == C.GoString(fp) {
+		cfg, err := config.Load()
+		if err == nil && cfg.AutoConnectPeer == "" {
+			cfg.AutoConnectPeer = kd.AutoConnectPeer
+			_ = config.Save(cfg)
+		}
+	}
+	return 0
+}
+
+//export KD_SetContactAlwaysAccept
+func KD_SetContactAlwaysAccept(fp *C.char, on C.int) C.int {
+	if kd == nil {
+		setLastError(fmt.Errorf("not initialized"))
+		return -1
+	}
+	if err := kd.SetContactAlwaysAccept(C.GoString(fp), on != 0); err != nil {
+		setLastError(err)
+		return -1
+	}
+	return 0
+}
+
+//export KD_SetContactBlocked
+func KD_SetContactBlocked(fp *C.char, on C.int) C.int {
+	if kd == nil {
+		setLastError(fmt.Errorf("not initialized"))
+		return -1
+	}
+	if err := kd.SetContactBlocked(C.GoString(fp), on != 0); err != nil {
+		setLastError(err)
+		return -1
+	}
+	return 0
+}
+
+// contactInfo is the JSON KD_GetContactInfo answers, beside the index-based
+// name and fingerprint getters.
+type contactInfo struct {
+	Name         string `json:"name"`
+	Fingerprint  string `json:"fingerprint"`
+	Trust        string `json:"trust"`
+	Kind         string `json:"kind,omitempty"`
+	TheirName    string `json:"their_name,omitempty"`
+	AlwaysAccept bool   `json:"always_accept"`
+	Blocked      bool   `json:"blocked"`
+	SafetyWords  string `json:"safety_words"`
+	Online       bool   `json:"online"`
+	LastSeen     string `json:"last_seen,omitempty"`
+}
+
+// KD_GetContactInfo returns the contact at index as JSON, or NULL past the end.
+//
+//export KD_GetContactInfo
+func KD_GetContactInfo(index C.int) *C.char {
+	if kd == nil || kd.AddressBook == nil {
+		return nil
+	}
+	contacts := kd.AddressBook.List()
+	i := int(index)
+	if i < 0 || i >= len(contacts) {
+		return nil
+	}
+	c := contacts[i]
+	info := contactInfo{
+		Name: c.Label(), Fingerprint: c.Fingerprint, Trust: c.Trust, Kind: c.Kind, TheirName: c.TheirName,
+		AlwaysAccept: c.AlwaysAccept, Blocked: c.Blocked(), SafetyWords: common.SafetyWordsString(c.Fingerprint),
+		Online: kd.CheckContactPresence(c.Fingerprint),
+	}
+	if !c.LastSeen.IsZero() {
+		info.LastSeen = c.LastSeen.Format(time.RFC3339)
+	}
+	return cJSON(info)
+}
+
+// KD_Send sends files to a saved contact (name or code) as one offer. paths
+// is a JSON array of strings. It returns at once; send_offered:<count> or
+// send_failed:<why> follows.
+//
+//export KD_Send
+func KD_Send(contact, pathsJSON, note *C.char) C.int {
+	if kd == nil {
+		setLastError(fmt.Errorf("not initialized"))
+		return -1
+	}
+	var paths []string
+	if err := json.Unmarshal([]byte(C.GoString(pathsJSON)), &paths); err != nil || len(paths) == 0 {
+		setLastError(fmt.Errorf("paths must be a JSON array of file paths"))
+		return -1
+	}
+	who, n := C.GoString(contact), C.GoString(note)
+	go func() {
+		if err := kd.Send(who, paths, n); err != nil {
+			pushEvent("send_failed:" + err.Error())
+			return
+		}
+		pushEvent(fmt.Sprintf("send_offered:%d", len(paths)))
+	}()
+	return 0
+}
+
+// KD_Offer returns the offer waiting or in progress as JSON
+// (common.TransferOffer), or NULL when there is none.
+//
+//export KD_Offer
+func KD_Offer() *C.char {
+	if kd == nil {
+		return nil
+	}
+	offer := kd.Offer()
+	if offer == nil {
+		return nil
+	}
+	return cJSON(offer)
+}
+
+// KD_InboxEntries lists the files in the inbox, newest first, as JSON.
+//
+//export KD_InboxEntries
+func KD_InboxEntries() *C.char {
+	if kd == nil {
+		return C.CString("[]")
+	}
+	entries := kd.InboxEntries()
+	if entries == nil {
+		entries = []string{}
+	}
+	return cJSON(entries)
+}
+
+// nearbyPeer is one row of KD_Nearby.
+type nearbyPeer struct {
+	Name        string `json:"name"`
+	Addr        string `json:"addr"`
+	DisplayName string `json:"display_name,omitempty"`
+	Kind        string `json:"kind,omitempty"`
+	Label       string `json:"label"`
+}
+
+// KD_StartNearby starts discovery for the nearby list WITHOUT switching the
+// engine to local mode (KD_StartDiscovery does both; 0.6.0 shows nearby
+// devices beside the internet path). Our name and kind ride the beacon.
+//
+//export KD_StartNearby
+func KD_StartNearby() {
+	discMu.Lock()
+	defer discMu.Unlock()
+	if disc != nil {
+		return
+	}
+	port := 26001
+	if kd != nil {
+		port = kd.InboundPort()
+	}
+	disc = discovery.New(port, slog.Default())
+	if kd != nil {
+		disc.SetIdentity(kd.Name(), kd.Kind())
+	}
+	_ = disc.Start()
+}
+
+// KD_Nearby lists the devices discovery sees as JSON ([]nearbyPeer).
+//
+//export KD_Nearby
+func KD_Nearby() *C.char {
+	discMu.Lock()
+	d := disc
+	discMu.Unlock()
+	out := []nearbyPeer{}
+	if d != nil {
+		for _, p := range d.Peers() {
+			out = append(out, nearbyPeer{Name: p.Name, Addr: p.Addr, DisplayName: p.DisplayName, Kind: p.Kind, Label: p.Label()})
+		}
+	}
+	return cJSON(out)
+}
+
+// KD_SetPeerHint tells the engine what the app knows about the device it is
+// about to connect to (its nearby name and kind), so a connect_request
+// names it.
+//
+//export KD_SetPeerHint
+func KD_SetPeerHint(name, kind *C.char) {
+	if kd != nil {
+		kd.SetPeerHint(C.GoString(name), C.GoString(kind))
+	}
+}
+
+// KD_ListenLAN waits in the background for a nearby device to tap this one. It
+// ends with KD_StopListenLAN, a session, or another connect.
+//
+//export KD_ListenLAN
+func KD_ListenLAN() C.int {
+	if kd == nil {
+		setLastError(fmt.Errorf("not initialized"))
+		return -1
+	}
+	listenLANMu.Lock()
+	defer listenLANMu.Unlock()
+	if listenLANCancel != nil {
+		return 0
+	}
+	ctx, cancel := context.WithCancel(kdCtx)
+	listenLANCancel = cancel
+	go func() {
+		err := kd.ListenLAN(ctx)
+		listenLANMu.Lock()
+		listenLANCancel = nil
+		listenLANMu.Unlock()
+		if err != nil && ctx.Err() == nil && !errors.Is(err, common.ErrConnectCancelled) && !errors.Is(err, common.ErrConnectInProgress) {
+			pushEvent("connect_status:" + err.Error())
+		}
+	}()
+	return 0
+}
+
+//export KD_StopListenLAN
+func KD_StopListenLAN() {
+	listenLANMu.Lock()
+	cancel := listenLANCancel
+	listenLANMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// peerInfo is the JSON KD_PeerInfo answers: what the connected (or the
+// registered) peer said about itself.
+type peerInfo struct {
+	Fingerprint string   `json:"fingerprint"`
+	Name        string   `json:"name"`
+	Kind        string   `json:"kind,omitempty"`
+	Version     int      `json:"version"`
+	Caps        []string `json:"caps,omitempty"`
+	SafetyWords string   `json:"safety_words"`
+	IsContact   bool     `json:"is_contact"`
+	Persistent  bool     `json:"persistent"`
+}
+
+//export KD_PeerInfo
+func KD_PeerInfo() *C.char {
+	if kd == nil {
+		return nil
+	}
+	fp, _ := kd.GetPeerFingerprint()
+	ver, caps, name, kind := kd.PeerProtocol()
+	info := peerInfo{
+		Fingerprint: fp, Name: name, Kind: kind, Version: ver, Caps: caps,
+		SafetyWords: common.SafetyWordsString(fp), Persistent: kd.IsPeerPersistent(),
+	}
+	if kd.AddressBook != nil && fp != "" && fp != "TOFU" {
+		if c := kd.AddressBook.Lookup(fp); c != nil {
+			info.IsContact = true
+			if info.Name == "" {
+				info.Name = c.Label()
+			}
+		}
+	}
+	return cJSON(info)
 }
 
 func main() {}

@@ -13,7 +13,7 @@ import (
 	"strings"
 	"syscall"
 
-	winfuse "github.com/winfsp/cgofuse/fuse"
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 )
 
 func convertOsErrToSyscallErrno(name string, err error) syscall.Errno {

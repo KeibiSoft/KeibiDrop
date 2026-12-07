@@ -2,7 +2,14 @@ name: keibidrop
 arch: "${GOARCH}"
 version: "${VERSION}"
 maintainer: "KeibiSoft SRL <contact@keibisoft.com>"
-description: "End-to-end encrypted peer-to-peer file sharing"
+# The first line is the short description. The lines after it say what the
+# install changes on the machine: packaging/linux/postinstall.sh.
+description: |
+  End-to-end encrypted peer-to-peer file sharing
+  The install adds the line user_allow_other to /etc/fuse.conf when it is
+  not there. Teleport mounts with allow_other, so that programs that run as
+  another user can read its folder, and a normal user may do that only with
+  this line. The line stays when the package is removed.
 homepage: "https://github.com/KeibiSoft/KeibiDrop"
 license: AGPL-3.0-only
 section: net
@@ -24,6 +31,8 @@ recommends:
   - libwayland-egl1
   - libegl1
   - libgl1
+  # The Nautilus entry is a nautilus-python extension (keibidrop.py below).
+  - python3-nautilus
 
 overrides:
   deb:
@@ -43,6 +52,10 @@ overrides:
       - wayland-libs-egl
       - libglvnd-egl
       - libglvnd-glx
+      - nautilus-python
+
+scripts:
+  postinstall: packaging/linux/postinstall.sh
 
 contents:
   - src: rust/target/release/keibidrop-rust
@@ -65,6 +78,11 @@ contents:
     file_info:
       mode: 0755
 
+  - src: kdlink
+    dst: /usr/local/bin/kdlink
+    file_info:
+      mode: 0755
+
   - src: assets/icons/icon-256.png
     dst: /usr/share/icons/hicolor/256x256/apps/keibidrop.png
 
@@ -76,3 +94,21 @@ contents:
 
   - src: assets/keibidrop.desktop
     dst: /usr/share/applications/keibidrop.desktop
+
+  # "Send with KeibiDrop" in the right-click menu of the file managers, for
+  # every user (integrations/linux/README.md): Dolphin (KDE Frameworks 5.85 and
+  # later), Nemo (Cinnamon), Nautilus (GNOME, with python3-nautilus).
+  - src: integrations/linux/dolphin/keibidrop-send.desktop
+    dst: /usr/share/kio/servicemenus/keibidrop-send.desktop
+    file_info:
+      mode: 0755
+
+  - src: integrations/linux/nemo/keibidrop-send.nemo_action
+    dst: /usr/share/nemo/actions/keibidrop-send.nemo_action
+    file_info:
+      mode: 0644
+
+  - src: integrations/linux/nautilus/keibidrop.py
+    dst: /usr/share/nautilus-python/extensions/keibidrop.py
+    file_info:
+      mode: 0644

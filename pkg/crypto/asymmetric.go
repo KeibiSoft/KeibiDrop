@@ -140,11 +140,6 @@ func DeriveFoldSalt(ikm []byte) ([]byte, error) {
 	return deriveKeyInternal(sha512.New, "KeibiDrop-fold-salt-v1", KeySize, ikm)
 }
 
-func Fingerprint(pub []byte) string {
-	sum := sha512.Sum512(pub)
-	return base64.RawURLEncoding.EncodeToString(sum[:])
-}
-
 // ProtocolFingerprintV0 computes a stable fingerprint hash of ordered public keys.
 func ProtocolFingerprintV0(pubkeys map[string][]byte) (string, error) {
 	// Deterministic key order
@@ -359,3 +354,44 @@ func DeriveRelayKeys(roomPassword []byte) (lookupKey []byte, encryptionKey []byt
 
 	return lookupKey, encryptionKey, nil
 }
+
+// ========== INVITES AND KNOCKS (0.6.0) ==========
+
+// DeriveInviteKeys derives an invite's relay id and blob key from its secret
+// (16 bytes for a link, 5 for a code); the relay sees only the id. Both hash a
+// domain string and the secret first: the HKDF helper refuses short seeds.
+func DeriveInviteKeys(secret []byte) (id, key []byte, err error) {
+	if len(secret) == 0 {
+		return nil, nil, errors.New("invite secret empty")
+	}
+	ikm := sha512.Sum512(append([]byte("keibidrop-invite-secret-v1:"), secret...))
+	id, err = deriveKeyInternal(sha512.New, "keibidrop-invite-id-v1", KeySize, ikm[:])
+	if err != nil {
+		return nil, nil, fmt.Errorf("derive invite id: %w", err)
+	}
+	key, err = deriveKeyInternal(sha512.New, "keibidrop-invite-key-v1", KeySize, ikm[:])
+	if err != nil {
+		return nil, nil, fmt.Errorf("derive invite key: %w", err)
+	}
+	return id, key, nil
+}
+
+// DeriveKnockToken derives the relay token of a knock, sender first: the sender
+// posts under (own, peer), the receiver polls under (peer, own). Its label
+// differs from presence, so the relay cannot pair the two tokens.
+func DeriveKnockToken(senderFingerprint, receiverFingerprint string) ([]byte, error) {
+	ikm := sha512.Sum512([]byte(senderFingerprint + ":" + receiverFingerprint))
+	return deriveKeyInternal(sha512.New, "keibidrop-knock-v1", KeySize, ikm[:])
+}
+
+// DeriveKnockKey derives the key a knock blob is encrypted with, over the same
+// sender-first input as DeriveKnockToken. A key per direction means a blob the
+// relay copied into the other direction does not open.
+func DeriveKnockKey(senderFingerprint, receiverFingerprint string) ([]byte, error) {
+	ikm := sha512.Sum512([]byte(senderFingerprint + ":" + receiverFingerprint))
+	return deriveKeyInternal(sha512.New, "keibidrop-knock-key-v1", KeySize, ikm[:])
+}
+
+// The rtc labels use the same construction over the same sender-first input in
+// pkg/transport/rtc, which the browser peer imports. A new label must differ
+// from every label in both places.

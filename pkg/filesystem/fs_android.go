@@ -9,10 +9,11 @@ import (
 	"log/slog"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 // File is a minimal Android stand-in so Dir.RemoteFiles below can satisfy
@@ -34,14 +35,17 @@ type FS struct {
 	OpenStreamProvider func() types.FileStreamProvider
 	OnSlowFetch        func(waited time.Duration)  // Unused on Android (no FUSE). Present so shared setup code compiles.
 	OnLowDisk          func(low bool, free uint64) // Unused on Android, as above.
+	OnCaseClash        func(path, existing string) // Unused on Android, as above.
 	PrefetchOnOpen     bool
 	PrefetchAutoMB     int
 	ReadAheadWindowMB  int // Unused on Android (no FUSE). Present so shared setup code compiles.
 	PushOnWrite        bool
-	AutoCache          bool   // Unused on Android (no FUSE). Present so shared setup code compiles.
-	MountReadOnly      bool   // Unused on Android (no FUSE mount to enforce EROFS). Present so shared setup code compiles.
-	PreserveMetadata   bool   // Unused on Android (no FUSE writer path). Present so shared setup code compiles.
-	OnRootReady        func() // Unused on Android (no mount, so no root). Present so shared setup code compiles.
+	AutoCache          bool                 // Unused on Android (no FUSE). Present so shared setup code compiles.
+	MountReadOnly      bool                 // Unused on Android (no FUSE mount to enforce EROFS). Present so shared setup code compiles.
+	PreserveMetadata   bool                 // Unused on Android (no FUSE writer path). Present so shared setup code compiles.
+	OnRootReady        func()               // Unused on Android (no mount, so no root). Present so shared setup code compiles.
+	LinkRTT            func() time.Duration // Unused on Android (no FUSE warm-up). Present so shared setup code compiles.
+	LaneGen            *atomic.Uint64       // Unused on Android (no stream pools). Present so shared setup code compiles.
 }
 
 func NewFS(_ *slog.Logger) *FS { return &FS{} }

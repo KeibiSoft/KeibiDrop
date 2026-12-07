@@ -5,6 +5,7 @@
 package common
 
 import (
+	"bytes"
 	"encoding/base64"
 	"net"
 	"strings"
@@ -212,6 +213,78 @@ func TestNormalizePeerCode(t *testing.T) {
 			require.Equal(t, c.want, NormalizePeerCode(c.in))
 		})
 	}
+}
+
+// The web peer's link tolerance, ported so a link that a chat app escaped opens
+// on the desktop too. A string nothing recognizes comes back whole.
+func TestNormalizePeerCode_TolerantOfPastedJunk(t *testing.T) {
+	code := testPeerCode()
+	// mixed carries both "-" and "_", so the percent-encoded row exercises %2D
+	// and %5F.
+	mixed := strings.Replace(code, "A", "_", 1)
+	require.Contains(t, mixed, "_")
+	require.Contains(t, mixed, "-")
+	require.Len(t, mixed, 86)
+	// A zero-width space is neither whitespace nor a code byte: the leading run
+	// stops at 43 characters, short of a code, so the text comes back
+	// unchanged.
+	zwspSplit := code[:43] + string(rune(0x200B)) + code[43:]
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"http instead of https", "http://keibidrop.com/join.html#" + code, code},
+		{"uppercase host", "https://KEIBIDROP.COM/join.html#" + code, code},
+		{"query before the fragment", "https://keibidrop.com/join.html?utm_source=whatsapp#" + code, code},
+		{"short query then hash", "?utm=wa#" + code, code},
+		{"double hash", "#x#" + code, code},
+		{"wrapped in angle brackets", "<https://keibidrop.com/join.html#" + code + ">", code},
+		{"trailing dot from a sentence", "https://keibidrop.com/join.html#" + code + ".", code},
+		{"trailing comma from a sentence", "https://keibidrop.com/join.html#" + code + ",", code},
+		{"wrapped in parens", "(https://keibidrop.com/join.html#" + code + ")", code},
+		{"chat text after the link", "hey check this out https://keibidrop.com/join.html#" + code + " see you", code},
+		{"markdown link", "[join](https://keibidrop.com/join.html#" + code + ")", code},
+		{"leading slash after the hash", "https://keibidrop.com/join.html#/" + code, code},
+		{
+			"percent-encoded fragment",
+			"https://keibidrop.com/join.html#" + strings.NewReplacer("-", "%2D", "_", "%5F").Replace(mixed),
+			mixed,
+		},
+		{"stray percent that is no escape", "100% sure: " + code, "100% sure: " + code},
+		{"zero-width space split returns the text unchanged", zwspSplit, zwspSplit},
+		{"free text with no code at all is returned unchanged", "not a code", "not a code"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			require.Equal(t, c.want, NormalizePeerCode(c.in))
+		})
+	}
+}
+
+// ParsePeerInput reads the same fragment: an invite link a chat app escaped
+// or a fragment router prefixed is still the invite, and a full-code link
+// with the same damage is still the code.
+func TestParsePeerInput_ReadsAnEscapedLink(t *testing.T) {
+	code := testPeerCode()
+	// 16 bytes as base64url: a secret's shape, with both "-" and "_" in it.
+	secret := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0xfb}, 16))
+	require.Contains(t, secret, "-")
+	require.Contains(t, secret, "_")
+	for _, in := range []string{
+		"https://keibidrop.com/join.html#i=" + secret,
+		"https://keibidrop.com/join.html#i%3D" + strings.NewReplacer("-", "%2D", "_", "%5F").Replace(secret),
+		"https://keibidrop.com/join.html#/i=" + secret,
+	} {
+		got := ParsePeerInput(in)
+		require.Equal(t, PeerInputLink, got.Kind, in)
+		require.Equal(t, secret, got.Value, in)
+	}
+	got := ParsePeerInput("https://keibidrop.com/join.html#/" + strings.NewReplacer("-", "%2D", "_", "%5F").Replace(code))
+	require.Equal(t, PeerInputFullCode, got.Kind)
+	require.Equal(t, code, got.Value)
 }
 
 // Every surface (app, kd, kdmcp, CLI, mobile) reaches the validator through

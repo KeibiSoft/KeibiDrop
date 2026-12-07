@@ -10,6 +10,8 @@ import (
 	"time"
 
 	bindings "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
+	"github.com/KeibiSoft/KeibiDrop/internal/wallclock"
 )
 
 // ConnectionHealth represents the health state of the P2P connection.
@@ -43,6 +45,14 @@ type HealthMonitor struct {
 	activeTransfers  atomic.Int32
 	rekeyBytesMark   uint64 // session byte total at the previous tick; detects serving activity for the rekey idle gate
 
+	// clockWin holds the last clockWindow answered heartbeats as clock
+	// samples. Only the monitor goroutine writes it. The estimate (this clock
+	// minus the peer's) can be read from any goroutine.
+	clockWin   [clockWindow]clockSample
+	clockN     int
+	clockSkew  atomic.Int64 // nanoseconds
+	clockKnown atomic.Bool
+
 	// Configuration
 	Interval    time.Duration // heartbeat interval (default 3s)
 	Timeout     time.Duration // per-heartbeat timeout (default 5s)
@@ -52,6 +62,10 @@ type HealthMonitor struct {
 	// Callbacks
 	OnHealthChange func(old, new ConnectionHealth)
 	OnDisconnect   func()
+	// OnClockSkew receives the clock estimate (this clock minus the peer's)
+	// after each answered heartbeat, from the third one on. It runs on the
+	// monitor goroutine.
+	OnClockSkew func(skew time.Duration)
 	// OnRekeyNeeded fires on an idle heartbeat tick when the session has passed its rekey
 	// threshold, so the resilience layer can rotate keys via a re-handshake. Returns true only
 	// when it actually initiated a rotation; on false the tick falls through to a normal
@@ -65,6 +79,29 @@ type HealthMonitor struct {
 	// the trigger observes them. Without this a hot QUIC lane would hold at the wrap guard with
 	// no rescue. Called only on the monitor goroutine.
 	ExtraEpoch func() uint16
+	// OnInboundGone fires once when the friend closed or reset the inbound
+	// leg, with that leg. Heartbeats ride the outbound leg and can still pass,
+	// so without it a session whose inbound leg died alone stays up and deaf.
+	OnInboundGone func(leg *SecureConn)
+	inboundGone   atomic.Bool
+	// OtherLaneAlive reports that another lane to the friend answered lately
+	// (the QUIC lane). Then a heartbeat that failed while its TCP leg received
+	// nothing is a dead path, not a busy one: OnTCPSilent.
+	OtherLaneAlive func() bool
+	OnTCPSilent    func()
+	tcpSilent      atomic.Bool
+	// OnSilentLost runs in place of OnDisconnect when the count is reached
+	// and the outbound leg received nothing at all since the failures began:
+	// a friend that froze, or lost its network, with every socket still open.
+	// No transfer rides a leg that carries nothing, so nothing defers this
+	// verdict, and the calls waiting on the leg can end.
+	OnSilentLost func()
+	failRecv     atomic.Uint64 // what the outbound leg had received when the failures began
+	// pullRecv is what the outbound leg had received at the last tick of a
+	// pull, and pullWatched that such a tick has run for this pull. Both
+	// belong to the monitor goroutine.
+	pullRecv    uint64
+	pullWatched bool
 
 	// Control
 	ctx    context.Context
@@ -103,6 +140,16 @@ func (m *HealthMonitor) Start() {
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.done = make(chan struct{})
 	m.health.Store(int32(HealthHealthy))
+	if m.inbound != nil && m.OnInboundGone != nil {
+		// The verdict at the friend's close, not at the next tick (up to
+		// Interval later). The tick check stays as the fallback.
+		ctx := m.ctx
+		m.inbound.SetOnPeerGone(func() {
+			if ctx.Err() == nil {
+				m.inboundLost()
+			}
+		})
+	}
 	go m.runLoop()
 	m.logger.Info("Health monitor started", "interval", m.Interval)
 }
@@ -142,6 +189,47 @@ func (m *HealthMonitor) LastRTT() time.Duration {
 // AvgRTT returns the exponential moving average of RTT.
 func (m *HealthMonitor) AvgRTT() time.Duration {
 	return time.Duration(m.avgRTT.Load())
+}
+
+// clockWindow is how many answered heartbeats the clock estimate uses. The
+// sample with the lowest RTT wins, because its error is at most RTT/2.
+const clockWindow = 3
+
+// clockSample is one answered heartbeat: this clock minus the peer's, and the
+// RTT that limits its error.
+type clockSample struct {
+	skew time.Duration
+	rtt  time.Duration
+}
+
+// ClockSkew returns this clock minus the peer's: the sample with the lowest
+// RTT among the last clockWindow answered heartbeats. It returns false until
+// clockWindow heartbeats have answered.
+func (m *HealthMonitor) ClockSkew() (time.Duration, bool) {
+	return time.Duration(m.clockSkew.Load()), m.clockKnown.Load()
+}
+
+// noteClockSample records one answered heartbeat: sent and recv bracket the
+// call on this clock, peerNs is the peer's clock at the answer. The skew is the
+// midpoint minus peerNs, within RTT/2.
+func (m *HealthMonitor) noteClockSample(sent, recv time.Time, peerNs int64, rtt time.Duration) {
+	mid := sent.UnixNano() + (recv.UnixNano()-sent.UnixNano())/2
+	m.clockWin[m.clockN%clockWindow] = clockSample{skew: time.Duration(mid - peerNs), rtt: rtt}
+	m.clockN++
+	if m.clockN < clockWindow {
+		return
+	}
+	best := m.clockWin[0]
+	for _, s := range m.clockWin[1:] {
+		if s.rtt < best.rtt {
+			best = s
+		}
+	}
+	m.clockSkew.Store(int64(best.skew))
+	m.clockKnown.Store(true)
+	if m.OnClockSkew != nil {
+		m.OnClockSkew(best.skew)
+	}
 }
 
 // MaxWriterEpoch returns the higher key epoch across both captured conns, or 0 if none. It
@@ -235,27 +323,141 @@ func (m *HealthMonitor) maybeRekey() bool {
 	return false
 }
 
-// tick runs one monitor cycle: skip while a pull is active; otherwise, when the session
-// is genuinely idle and past the rekey threshold, trigger a proactive rekey instead of a
-// heartbeat this tick; otherwise send a heartbeat.
+// tick runs one monitor cycle. A pull that received bytes since the last tick
+// skips it. With no pull, a session that is genuinely idle and past the rekey
+// threshold triggers a proactive rekey instead of a heartbeat this tick.
+// Otherwise it sends a heartbeat, also under a pull that received nothing.
 func (m *HealthMonitor) tick() {
+	if m.inboundLost() {
+		return
+	}
 	if m.activeTransfers.Load() > 0 {
-		m.consecutiveFails.Store(0)
+		// No rotation while a pull is active: it would drop the sockets under it.
 		if m.RekeyEnabled {
 			m.rekeyBytesMark = m.sessionBytes()
 		}
+		// A pull that moves stands in for the heartbeat: its bytes show the
+		// friend is there, and a heartbeat behind bulk data would time out.
+		// A pull that received nothing since the last tick shows nothing, so
+		// the heartbeat goes out, and its verdict can end a pull that waits
+		// on a friend that froze.
+		if m.pullMoved() {
+			m.consecutiveFails.Store(0)
+			return
+		}
+	} else {
+		m.pullWatched = false
+		// A rotation skips the heartbeat this tick; anything else (disabled, not the initiator, on
+		// cooldown, already reconnecting, or not yet idle) falls through so liveness detection is
+		// never starved. Byte-work runs only when enabled, so a default peer never touches
+		// session.Session on the tick path.
+		if m.RekeyEnabled && m.maybeRekey() {
+			return
+		}
+	}
+	// The bytes the leg received by the last part of the heartbeat: a timer
+	// samples them there, and a heartbeat that answers stops it.
+	start := m.outboundRecv()
+	var late atomic.Uint64
+	late.Store(start)
+	sample := time.AfterFunc(m.Timeout-min(tcpQuietWindow, m.Timeout/2), func() { late.Store(m.outboundRecv()) })
+	// A heartbeat that heard nothing at all by the early mark is a silent leg
+	// now, not at its timeout.
+	var early *time.Timer
+	if wait := max(tcpEarlyQuiet.Load(), 4*m.AvgRTT()); wait < m.Timeout {
+		early = time.AfterFunc(wait, func() {
+			if m.outboundRecv() == start {
+				m.tcpSilentLost()
+			}
+		})
+	}
+	err := m.sendHeartbeat()
+	sample.Stop()
+	if early != nil {
+		early.Stop()
+	}
+	if err == nil {
 		return
 	}
-	// A rotation skips the heartbeat this tick; anything else (disabled, not the initiator, on
-	// cooldown, already reconnecting, or not yet idle) falls through so liveness detection is
-	// never starved. Byte-work runs only when enabled, so a default peer never touches
-	// session.Session on the tick path.
-	if m.RekeyEnabled && m.maybeRekey() {
+	// Nothing arrived on the leg in that last part, not even bulk bytes.
+	if m.outboundRecv() == late.Load() && m.tcpSilentLost() {
 		return
 	}
-	if err := m.sendHeartbeat(); err != nil {
-		m.handleFailure(err)
+	m.handleFailure(err)
+}
+
+// pullMoved reports that the outbound leg received bytes since the last tick
+// of this pull. Its first tick counts as moving: there is nothing to compare
+// with yet. So does a monitor with no leg to read, as before.
+func (m *HealthMonitor) pullMoved() bool {
+	if m.outbound == nil {
+		return true
 	}
+	recv := m.outboundRecv()
+	moved := !m.pullWatched || recv != m.pullRecv
+	m.pullWatched, m.pullRecv = true, recv
+	return moved
+}
+
+// tcpQuietWindow is the last part of a failed heartbeat in which its TCP leg
+// must receive nothing to count as silent. A heartbeat in flight at the loss
+// saw the last bytes before it in its first part.
+const tcpQuietWindow = 2 * time.Second
+
+// tcpEarlyQuiet is how long a heartbeat may hear nothing at all before its leg
+// counts as silent, at least four round trips: a live leg answers in one.
+var tcpEarlyQuiet = seam.New(1500 * time.Millisecond)
+
+// outboundRecv is the bytes the outbound leg received: replies to this side's
+// calls, heartbeats included.
+func (m *HealthMonitor) outboundRecv() uint64 {
+	if m.outbound == nil {
+		return 0
+	}
+	_, recv, _, _ := m.outbound.GetStats()
+	return recv
+}
+
+// tcpSilentLost gives, once, a certain verdict for a TCP leg that received
+// nothing while its heartbeat failed and another lane to the friend answers:
+// the friend is there and the TCP path is not. No transfer defers it.
+func (m *HealthMonitor) tcpSilentLost() bool {
+	if m.OnTCPSilent == nil || m.OtherLaneAlive == nil || m.outbound == nil || !m.OtherLaneAlive() {
+		return false
+	}
+	if m.session != nil && m.session.OutboundConn() != m.outbound {
+		return false // A reconnect replaced the leg.
+	}
+	if !m.tcpSilent.CompareAndSwap(false, true) {
+		return false // Given once; the failure count goes on, so it refires.
+	}
+	old := ConnectionHealth(m.health.Swap(int32(HealthDisconnected)))
+	m.logger.Warn("The TCP leg went silent while the other lane answers")
+	if old != HealthDisconnected && m.OnHealthChange != nil {
+		m.OnHealthChange(old, HealthDisconnected)
+	}
+	m.OnTCPSilent()
+	return true
+}
+
+// inboundLost reports a dead inbound leg and, the first time, marks the link
+// down and fires OnInboundGone. The loss is certain, so no transfer defers it.
+func (m *HealthMonitor) inboundLost() bool {
+	if m.OnInboundGone == nil || m.inbound == nil || !m.inbound.PeerGone() {
+		return false
+	}
+	if m.session != nil && m.session.InboundConn() != m.inbound {
+		return false // A reconnect replaced this leg: the friend closing it is no loss.
+	}
+	if m.inboundGone.CompareAndSwap(false, true) {
+		old := ConnectionHealth(m.health.Swap(int32(HealthDisconnected)))
+		m.logger.Warn("Friend closed the inbound leg")
+		if old != HealthDisconnected && m.OnHealthChange != nil {
+			m.OnHealthChange(old, HealthDisconnected)
+		}
+		m.OnInboundGone(m.inbound)
+	}
+	return true
 }
 
 func (m *HealthMonitor) sendHeartbeat() error {
@@ -264,9 +466,12 @@ func (m *HealthMonitor) sendHeartbeat() error {
 
 	seqNum := m.seq.Add(1)
 	start := time.Now()
+	// The stamps are wall clock (a debug build can run it ahead); the RTT
+	// uses the system clock.
+	off := wallclock.Offset()
 
 	req := &bindings.HeartbeatRequest{
-		Timestamp: uint64(start.UnixNano()), //nolint:gosec // G115: UnixNano is positive after 1970
+		Timestamp: uint64(start.Add(off).UnixNano()), //nolint:gosec // G115: UnixNano is positive after 1970
 		Seq:       seqNum,
 	}
 
@@ -275,7 +480,8 @@ func (m *HealthMonitor) sendHeartbeat() error {
 		return err
 	}
 
-	rtt := time.Since(start)
+	recv := time.Now()
+	rtt := recv.Sub(start)
 	m.lastRTT.Store(int64(rtt))
 	m.updateAvgRTT(rtt)
 	m.consecutiveFails.Store(0)
@@ -302,13 +508,10 @@ func (m *HealthMonitor) sendHeartbeat() error {
 		m.logger.Debug("Health changed", "from", oldHealth, "to", newHealth, "rtt", rtt)
 	}
 
-	// Log clock skew if significant (>5 seconds; mobile clocks drift more)
+	// The answer carries the peer's clock: one clock sample. The owner
+	// reports the estimate and logs when it moves, not on every heartbeat.
 	if resp.Timestamp > 0 {
-		peerTime := time.Unix(0, int64(resp.Timestamp)) //nolint:gosec // G115: timestamp fits int64 until year 2262
-		skew := time.Since(peerTime) - rtt/2
-		if skew.Abs() > 5*time.Second {
-			m.logger.Warn("Clock skew detected", "skew", skew)
-		}
+		m.noteClockSample(start.Add(off), recv.Add(off), int64(resp.Timestamp), rtt) //nolint:gosec // G115: timestamp fits int64 until year 2262
 	}
 
 	return nil
@@ -316,6 +519,9 @@ func (m *HealthMonitor) sendHeartbeat() error {
 
 func (m *HealthMonitor) handleFailure(err error) {
 	fails := m.consecutiveFails.Add(1)
+	if fails == 1 {
+		m.failRecv.Store(m.outboundRecv())
+	}
 	m.logger.Warn("Heartbeat failed", "consecutive", fails, "max", m.MaxFailures, "error", err)
 
 	if int(fails) >= m.MaxFailures {
@@ -335,7 +541,11 @@ func (m *HealthMonitor) handleFailure(err error) {
 			}
 		}
 		if transition || refire {
-			if m.OnDisconnect != nil {
+			switch {
+			case m.silentThroughTheCount():
+				m.logger.Warn("The friend answered nothing and its leg received nothing since the failures began")
+				m.OnSilentLost()
+			case m.OnDisconnect != nil:
 				m.OnDisconnect()
 			}
 		}
@@ -349,6 +559,19 @@ func (m *HealthMonitor) handleFailure(err error) {
 			}
 		}
 	}
+}
+
+// silentThroughTheCount reports that the outbound leg received nothing since
+// the failures began. A busy leg, where bulk data starves the heartbeats,
+// receives all the time, and keeps the verdict that waits on its transfers.
+func (m *HealthMonitor) silentThroughTheCount() bool {
+	if m.OnSilentLost == nil || m.outbound == nil {
+		return false
+	}
+	if m.session != nil && m.session.OutboundConn() != m.outbound {
+		return false // A reconnect replaced the leg.
+	}
+	return m.outboundRecv() == m.failRecv.Load()
 }
 
 func (m *HealthMonitor) updateAvgRTT(rtt time.Duration) {

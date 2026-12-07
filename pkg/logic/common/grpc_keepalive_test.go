@@ -118,9 +118,6 @@ func serverPingsWhileIdle(t *testing.T, idle time.Duration) (int, error) {
 // With the keepalive on, an idle client is pinged. With grpc's default (two
 // hours, what a 0.4.8 server has) it is not.
 func TestServerKeepalive_PingsAnIdleClient(t *testing.T) {
-	old := kdServerKeepalive
-	t.Cleanup(func() { kdServerKeepalive = old })
-
 	type tc struct {
 		name string
 		time time.Duration
@@ -135,7 +132,9 @@ func TestServerKeepalive_PingsAnIdleClient(t *testing.T) {
 		}},
 	}
 	testkit.RunTable(t, cases, func(c tc) string { return c.name }, func(t *testing.T, c tc) error {
-		kdServerKeepalive.Time = c.time
+		ka := kdServerKeepalive.Load()
+		ka.Time = c.time
+		testkit.Swap(t, kdServerKeepalive, ka)
 		n, err := serverPingsWhileIdle(t, 1500*time.Millisecond)
 		if err != nil {
 			return err
@@ -147,13 +146,14 @@ func TestServerKeepalive_PingsAnIdleClient(t *testing.T) {
 // Two intervals fit the bridge's 120 s idle reap (kdwsbridge), and a client
 // that pings on its own is accepted.
 func TestServerKeepalive_FitsTheBridgeWindow(t *testing.T) {
+	ka := kdServerKeepalive.Load()
 	testkit.Run(t, func() error {
 		return fp.All(
-			fp.True("keepalive is on", kdServerKeepalive.Time > 0),
-			fp.True("two intervals fit the 120 s bridge reap", kdServerKeepalive.Time*2 <= 120*time.Second),
-			fp.True("timeout leaves room for a slow ack", kdServerKeepalive.Timeout > kdServerKeepalive.Time/2),
+			fp.True("keepalive is on", ka.Time > 0),
+			fp.True("two intervals fit the 120 s bridge reap", ka.Time*2 <= 120*time.Second),
+			fp.True("timeout leaves room for a slow ack", ka.Timeout > ka.Time/2),
 			fp.True("a client may ping with no stream open", kdServerKeepalivePolicy.PermitWithoutStream),
-			fp.True("a client pinging at our own interval is admitted", kdServerKeepalivePolicy.MinTime <= kdServerKeepalive.Time),
+			fp.True("a client pinging at our own interval is admitted", kdServerKeepalivePolicy.MinTime <= ka.Time),
 		)
 	})
 }

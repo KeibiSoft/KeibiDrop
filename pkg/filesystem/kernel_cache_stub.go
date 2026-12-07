@@ -11,3 +11,12 @@ package filesystem
 func (d *Dir) captureKernelCache()            {}
 func (d *Dir) releaseKernelCache()            {}
 func (d *Dir) invalidateKernelCache(_ string) {}
+func pushKernelChange(_ string, _ uint32)     {} // Windows: the refresher's Notify is the only one
+func setKernelNotify(kernelNotifier)          {}
+func setKernelTop(string)                     {}
+
+// kernelNotifier is the host's kernel cache control (kernel_cache.go).
+type kernelNotifier interface {
+	NotifyItem(path string, action uint32) bool
+	PurgeDirs(dirs []string)
+}

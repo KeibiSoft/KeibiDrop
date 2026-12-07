@@ -6,6 +6,27 @@ include!("build_platform_windows.rs");
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 include!("build_platform_other.rs");
 
+/// The version `make ... VERSION=x.y.z` exports, without a leading "v", with
+/// its numeric part packed for the version resource (a.b.c.d, 16 bits each).
+/// None without a version that starts with digits.
+#[cfg(target_os = "windows")]
+fn release_version() -> Option<(String, u64)> {
+    let raw = std::env::var("VERSION").ok()?;
+    let text = raw.trim().trim_start_matches('v').to_string();
+    let numeric: Vec<u64> = text
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()?
+        .split('.')
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    if numeric.is_empty() {
+        return None;
+    }
+    let part = |i: usize| numeric.get(i).copied().unwrap_or(0) & 0xffff;
+    let packed = (part(0) << 48) | (part(1) << 32) | (part(2) << 16) | part(3);
+    Some((text, packed))
+}
+
 fn main() {
     // Debug builds emit slint element info so the headless UI tests
     // (tests/ui.rs) can query elements. Release output is unchanged.
@@ -17,11 +38,26 @@ fn main() {
         .with_style("fluent-dark".into());
     slint_build::compile_with_config("src/ui.slint", config).unwrap();
 
-    // Embed app icon in Windows executable
+    // The Windows version resource: the icon, FileDescription and the version,
+    // which the installer, the Restart Manager and Properties show. The version
+    // is the release's (make VERSION=...), else the crate's.
     #[cfg(target_os = "windows")]
     {
+        println!("cargo:rerun-if-env-changed=VERSION");
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/keibidrop.ico");
+        res.set("FileDescription", "KeibiDrop");
+        res.set("ProductName", "KeibiDrop");
+        res.set("CompanyName", "KeibiSoft SRL");
+        res.set("LegalCopyright", "Copyright (C) 2024-2026 KeibiSoft SRL");
+        res.set("OriginalFilename", "keibidrop.exe");
+        res.set("InternalName", "keibidrop");
+        if let Some((text, packed)) = release_version() {
+            res.set("FileVersion", &text);
+            res.set("ProductVersion", &text);
+            res.set_version_info(winresource::VersionInfo::FILEVERSION, packed);
+            res.set_version_info(winresource::VersionInfo::PRODUCTVERSION, packed);
+        }
         res.compile().expect("Failed to compile Windows resources");
     }
 
@@ -32,6 +68,8 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
         println!("cargo:rustc-link-lib=framework=Security");
+        // The engine's QUIC lane on macOS uses Network.framework.
+        println!("cargo:rustc-link-lib=framework=Network");
         println!("cargo:rustc-link-lib=resolv");
     }
     // Re-run if the header changes

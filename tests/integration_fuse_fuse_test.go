@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/stretchr/testify/require"
 )
 
@@ -156,9 +157,19 @@ func (p *testPeer) sendAsync(t *testing.T, command string) chan string {
 // buildTestPeer compiles the testpeer binary once per test run.
 var (
 	testPeerBinary     string
+	testPeerDir        string
 	testPeerBuildOnce  sync.Once
 	testPeerBuildError error
 )
+
+// removeTestPeerBuild deletes the folder of the testpeer binary (about 43 MB).
+// TestMain calls it when the run ends, so that runs do not fill the temp
+// folder.
+func removeTestPeerBuild() {
+	if testPeerDir != "" {
+		_ = os.RemoveAll(testPeerDir)
+	}
+}
 
 func getTestPeerBinary(t *testing.T) string {
 	t.Helper()
@@ -176,6 +187,7 @@ func getTestPeerBinary(t *testing.T) string {
 			testPeerBuildError = mkErr
 			return
 		}
+		testPeerDir = tmpDir
 		binPath := filepath.Join(tmpDir, binName)
 		// -buildvcs=false: fleet boxes run from rsynced trees whose git state
 		// (ownership, staleness) fails VCS stamping and killed every suite.
@@ -319,6 +331,8 @@ func TestFUSEtoFUSE(t *testing.T) {
 		"USE_FUSE":      "1",
 		"LOG_FILE":      bobLog,
 	})
+	// The peers' files show in the share folder of each volume.
+	aliceMount, bobMount = filesystem.SharePath(aliceMount), filesystem.SharePath(bobMount)
 
 	// Cleanup: quit both peers, force unmount, kill processes.
 	t.Cleanup(func() {
@@ -502,6 +516,8 @@ func TestFUSEtoFUSE_ReaddirNoPhantoms(t *testing.T) {
 		"USE_FUSE":      "1",
 		"LOG_FILE":      bobLog,
 	})
+	// The peers' files show in the share folder of each volume.
+	aliceMount, bobMount = filesystem.SharePath(aliceMount), filesystem.SharePath(bobMount)
 
 	t.Cleanup(func() {
 		for _, p := range []*testPeer{alice, bob} {
