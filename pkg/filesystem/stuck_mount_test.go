@@ -54,6 +54,11 @@ func TestStuckCallReleasesTheMount(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("WinFsp frees a stuck caller only when the handler returns: needs the host to answer by the deadline (not built yet)")
 	}
+	// cgofuse mounts with macFUSE here and panics without it ("cannot find
+	// FUSE"), and a Mac on macOS 27 has FSKit only unless someone installs it.
+	if runtime.GOOS == "darwin" && !MacFUSEInstalled(func(p string) bool { _, err := os.Stat(p); return err == nil }) {
+		t.Skip("needs macFUSE: daemon_timeout is the macFUSE release this test proves")
+	}
 	release := make(chan struct{})
 	mnt := filepath.Join(t.TempDir(), "m")
 	if runtime.GOOS != "windows" { // WinFsp creates its mount point
