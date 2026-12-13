@@ -180,11 +180,36 @@ test-bench:
 fleet:
 	@KD_RUN='$(RUN)' bash fleet/run.sh '$(or $(WHERE),all)' '$(or $(SCOPE),unit)'
 
-lint:
+# Lint every kind of code the repo runs: Go, the shell scripts (errors only, so
+# style notes do not block; about 6 s for 41 files) and the CI workflows.
+lint: lint-go lint-shell lint-actions
+
+lint-go:
 	golangci-lint run ./...
 
-sec:
+lint-shell:
+	git ls-files '*.sh' | xargs shellcheck -S error
+
+lint-actions:
+	actionlint
+
+# Security for every ecosystem the release ships, each read from its lockfile,
+# so nothing is built: gosec and govulncheck for the Go modules, cargo audit for
+# the two Rust lockfiles (a vulnerability fails, "unmaintained" is printed), npm
+# audit for the Raycast extension (high and critical fail).
+sec: sec-go sec-rust sec-js
+
+sec-go:
 	gosec -exclude-generated -exclude-dir=research_artefacts -conf .gosec.json ./...
+	govulncheck ./...
+	cd keibifs && govulncheck ./...
+
+sec-rust:
+	cd rust && cargo audit
+	cd rust/explorer-command && cargo audit
+
+sec-js:
+	cd integrations/raycast && npm audit --package-lock-only --audit-level=high
 
 # ── Protobuf ──────────────────────────────────────────────
 
@@ -628,4 +653,5 @@ android-deploy: build-android
         run-bridge-alice run-bridge-bob run-bridge-alice-fuse run-bridge-bob-fuse \
         mobile-tools build-ios build-android run-ios-sim run-android-emu sync-mobile \
         wan-deploy wan-clean wan-start wan-benchmark wan-test help \
-        android-push-clip android-pull-clip android-deploy
+        android-push-clip android-pull-clip android-deploy \
+        lint-go lint-shell lint-actions sec-go sec-rust sec-js

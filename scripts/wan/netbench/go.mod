@@ -1,6 +1,6 @@
 module github.com/KeibiSoft/KeibiDrop/scripts/wan/netbench
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/KeibiSoft/KeibiDrop v0.0.0
