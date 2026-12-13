@@ -159,14 +159,17 @@ func TestTCPSilent_StartsTheReconnectThroughAFetch(t *testing.T) {
 	require.Equal(t, connectivity.Shutdown, cc.GetState(), "the calls on the silent leg end now")
 }
 
-// The QUIC lane counts as answering for two heartbeat intervals after a Ping.
-func TestQUICLaneAnswered(t *testing.T) {
+// The QUIC lane counts as answering only for a Ping answered after the
+// heartbeat that judges the TCP leg went out: a friend that froze answered
+// on every lane until it froze.
+func TestQUICLaneAnsweredSince(t *testing.T) {
 	kd := &KeibiDrop{}
-	require.False(t, kd.quicLaneAnswered(), "never answered")
-	kd.quicPingOK.Store(time.Now().UnixNano())
-	require.True(t, kd.quicLaneAnswered())
-	kd.quicPingOK.Store(time.Now().Add(-2*quicHeartbeatInterval - time.Second).UnixNano())
-	require.False(t, kd.quicLaneAnswered(), "answered too long ago")
+	heartbeat := time.Now()
+	require.False(t, kd.quicLaneAnsweredSince(heartbeat), "never answered")
+	kd.quicPingOK.Store(heartbeat.Add(-time.Millisecond).UnixNano())
+	require.False(t, kd.quicLaneAnsweredSince(heartbeat), "answered before the heartbeat went out")
+	kd.quicPingOK.Store(heartbeat.Add(time.Millisecond).UnixNano())
+	require.True(t, kd.quicLaneAnsweredSince(heartbeat), "answered while the heartbeat waited")
 }
 
 // Every monitor the engine builds carries the silent-leg verdict.

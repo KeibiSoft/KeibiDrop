@@ -56,15 +56,16 @@ func mountTypes(picked FSKitModule) []string {
 }
 
 // mountFirst runs mount with each type in turn and returns the type that
-// mounted. When none does, the error names every attempt.
-func mountFirst(types []string, mount func(fsType string) ([]byte, error)) (string, error) {
+// mounted and the tries that failed before it. When none mounts, the error
+// names every try.
+func mountFirst(types []string, mount func(fsType string) ([]byte, error)) (string, []string, error) {
 	var tries []string
 	for _, t := range types {
 		out, err := mount(t)
 		if err == nil {
-			return t, nil
+			return t, tries, nil
 		}
 		tries = append(tries, fmt.Sprintf("-t %s: %v: %s", t, err, strings.TrimSpace(string(out))))
 	}
-	return "", errors.New(strings.Join(tries, "; "))
+	return "", tries, errors.New(strings.Join(tries, "; "))
 }

@@ -29,7 +29,7 @@ func (kd *KeibiDrop) newConfiguredHealthMonitor(sess *session.Session, client bi
 	hm.OnRekeyNeeded = kd.onRekeyNeeded
 	hm.OnClockSkew = kd.noteClockSkew
 	hm.OnInboundGone = kd.onInboundGone
-	hm.OtherLaneAlive = kd.quicLaneAnswered
+	hm.OtherLaneAlive = kd.quicLaneAnsweredSince
 	hm.OnTCPSilent = kd.onTCPSilent
 	hm.OnSilentLost = kd.onSilentFriend
 	// Near-wrap rescue watches the QUIC lane too. The lane ratchets independently of the

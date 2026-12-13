@@ -1083,11 +1083,12 @@ func (kd *KeibiDrop) MigrateQUICControl(ctx context.Context) error {
 	return nil
 }
 
-// quicLaneAnswered reports that the QUIC lane answered a control Ping within two
-// heartbeat intervals.
-func (kd *KeibiDrop) quicLaneAnswered() bool {
+// quicLaneAnsweredSince reports that the QUIC lane answered a control Ping
+// after since. An answer from before proves nothing about now: a friend that
+// froze answered on every lane until it froze.
+func (kd *KeibiDrop) quicLaneAnsweredSince(since time.Time) bool {
 	t := kd.quicPingOK.Load()
-	return t != 0 && time.Since(time.Unix(0, t)) < 2*quicHeartbeatInterval
+	return t != 0 && t > since.UnixNano()
 }
 
 // QUICKeibiClient returns a KeibiService client over the QUIC control channel, or nil

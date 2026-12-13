@@ -68,16 +68,16 @@ func TestMountFirst_FallsBackToTheOtherModule(t *testing.T) {
 		}
 		return []byte("mount: exec /Library/Filesystems/keibidrop.fs/Contents/Resources/mount_keibidrop"), errors.New("exit status 72")
 	}
-	got, err := mountFirst(mountTypes(ProductModule), onlyDev)
-	if err != nil || got != "kfsnull" || len(tried) != 2 {
-		t.Fatalf("got %q, %v after %v; want the development module after one failed try", got, err, tried)
+	got, failed, err := mountFirst(mountTypes(ProductModule), onlyDev)
+	if err != nil || got != "kfsnull" || len(tried) != 2 || len(failed) != 1 || !strings.Contains(failed[0], "-t keibidrop") {
+		t.Fatalf("got %q, %v after %v (failed %v); want the development module after one failed try", got, err, tried, failed)
 	}
 	tried = nil
-	if got, err := mountFirst(mountTypes(DevModule), onlyDev); err != nil || got != "kfsnull" || len(tried) != 1 {
+	if got, _, err := mountFirst(mountTypes(DevModule), onlyDev); err != nil || got != "kfsnull" || len(tried) != 1 {
 		t.Fatalf("a module that mounts is not tried again: got %q %v after %v", got, err, tried)
 	}
 	none := func(fsType string) ([]byte, error) { return []byte("no " + fsType), errors.New("exit status 72") }
-	if _, err := mountFirst(mountTypes(ProductModule), none); err == nil ||
+	if _, _, err := mountFirst(mountTypes(ProductModule), none); err == nil ||
 		!strings.Contains(err.Error(), "-t keibidrop") || !strings.Contains(err.Error(), "-t kfsnull") {
 		t.Fatalf("with neither module the error names both tries: %v", err)
 	}

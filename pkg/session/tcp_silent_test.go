@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,7 +50,7 @@ func silentMonitor(t *testing.T, otherAlive bool) (m *HealthMonitor, hb *waiting
 	m.ctx = context.Background()
 	m.health.Store(int32(HealthHealthy)) // as Start sets it
 	fired = new(int)
-	m.OtherLaneAlive = func() bool { return otherAlive }
+	m.OtherLaneAlive = func(time.Time) bool { return otherAlive }
 	m.OnTCPSilent = func() { *fired++ }
 	return m, hb, out, far, fired
 }
@@ -155,4 +156,41 @@ func TestHealthMonitor_LegThatHeardBytesIsNotCalledEarly(t *testing.T) {
 	m, hb, out, far, fired := silentMonitor(t, true)
 	m.Timeout = 400 * time.Millisecond
 	require.False(t, earlyRun(t, m, hb, fired, func() { receive(t, out, far) }), "an early verdict on a leg that heard bytes")
+}
+
+// A friend that froze answered on every lane until it froze. An answer on the
+// other lane from before this heartbeat began says nothing about now: the fast
+// verdict took such a friend for a dead TCP path, tore the session down, and a
+// freeze of 10 s ended a big read in an I/O error a minute after the friend was
+// back (2026-12-13). The count decides instead.
+func TestHealthMonitor_AnAnswerFromBeforeTheHeartbeatIsNoProof(t *testing.T) {
+	m, _, _, _, fired := silentMonitor(t, true)
+	var lastAnswer atomic.Int64
+	lastAnswer.Store(time.Now().UnixNano()) // the other lane answered, then the friend froze
+	m.OtherLaneAlive = func(since time.Time) bool { return lastAnswer.Load() > since.UnixNano() }
+	m.tick()
+	require.Zero(t, *fired, "no answer on the other lane since the heartbeat began")
+	require.Equal(t, HealthDegraded, m.Health(), "the normal count goes on")
+}
+
+// An answer on the other lane while this heartbeat waited proves the friend is
+// there: the TCP path alone is dead, and the verdict comes at once.
+func TestHealthMonitor_AnAnswerDuringTheHeartbeatIsProof(t *testing.T) {
+	m, hb, _, _, fired := silentMonitor(t, true)
+	var lastAnswer atomic.Int64
+	m.OtherLaneAlive = func(since time.Time) bool { return lastAnswer.Load() > since.UnixNano() }
+	hb.during = func(context.Context) { lastAnswer.Store(time.Now().UnixNano()) }
+	m.tick()
+	require.Equal(t, 1, *fired)
+}
+
+// The early mark asks the same question: a frozen friend's last answer on the
+// other lane, from before the heartbeat began, gives no early verdict either.
+func TestHealthMonitor_NoEarlyVerdictOnAnAnswerFromBefore(t *testing.T) {
+	m, hb, _, _, fired := silentMonitor(t, true)
+	m.Timeout = 400 * time.Millisecond
+	var lastAnswer atomic.Int64
+	lastAnswer.Store(time.Now().UnixNano())
+	m.OtherLaneAlive = func(since time.Time) bool { return lastAnswer.Load() > since.UnixNano() }
+	require.False(t, earlyRun(t, m, hb, fired, nil), "an early verdict on an answer from before the heartbeat")
 }

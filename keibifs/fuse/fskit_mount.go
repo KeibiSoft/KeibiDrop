@@ -234,9 +234,13 @@ func (host *FileSystemHost) mountBackend(mountpoint string, o mountOptions) bool
 	go b.beat()
 	go b.serve()
 	module, _ := PickFSKitModule()
-	if _, err := mountFirst(mountTypes(module), func(fsType string) ([]byte, error) {
+	mounted, failed, err := mountFirst(mountTypes(module), func(fsType string) ([]byte, error) {
 		return exec.Command("/sbin/mount", "-t", fsType, b.source, mountpoint).CombinedOutput()
-	}); err != nil {
+	})
+	if err == nil && len(failed) > 0 {
+		fmt.Fprintf(os.Stderr, "cgofuse: mounted through %s; %s\n", mounted, strings.Join(failed, "; "))
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "cgofuse: mount: %v\n", err)
 		region.Stop()
 		<-b.done
