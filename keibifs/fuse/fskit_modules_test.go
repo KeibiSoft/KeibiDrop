@@ -82,3 +82,30 @@ func TestMountFirst_FallsBackToTheOtherModule(t *testing.T) {
 		t.Fatalf("with neither module the error names both tries: %v", err)
 	}
 }
+
+// A stop must not leave the volume mounted. A plain umount fails while another
+// program holds a file on the volume; then the unmount is forced, as the
+// macFUSE path always does. Before, the failure was ignored: kd logged the
+// unmount as completed and the volume stayed until a person unmounted it.
+func TestUnmountForced_ForcesWhenThePlainUnmountFails(t *testing.T) {
+	var calls []string
+	failingFirst := func(fails int) func(args ...string) error {
+		calls = nil
+		return func(args ...string) error {
+			calls = append(calls, strings.Join(args, " "))
+			if len(calls) <= fails {
+				return errors.New("exit status 1") // umount: Resource busy
+			}
+			return nil
+		}
+	}
+	if !unmountForced("/v", failingFirst(0)) || strings.Join(calls, "|") != "/v" {
+		t.Fatalf("a volume nobody holds unmounts plainly, once: %v", calls)
+	}
+	if !unmountForced("/v", failingFirst(1)) || strings.Join(calls, "|") != "/v|-f /v" {
+		t.Fatalf("a held volume is unmounted with -f: %v", calls)
+	}
+	if unmountForced("/v", failingFirst(2)) {
+		t.Fatalf("a volume that stays mounted is reported: %v", calls)
+	}
+}

@@ -69,3 +69,14 @@ func mountFirst(types []string, mount func(fsType string) ([]byte, error)) (stri
 	}
 	return "", tries, errors.New(strings.Join(tries, "; "))
 }
+
+// unmountForced unmounts mountpoint with umount and, when that fails, with
+// umount -f. A plain unmount fails while another program holds a file on the
+// volume, and a stop must still not leave the volume mounted. The macFUSE
+// path forces the unmount from the start.
+func unmountForced(mountpoint string, umount func(args ...string) error) bool {
+	if umount(mountpoint) == nil {
+		return true
+	}
+	return umount("-f", mountpoint) == nil
+}

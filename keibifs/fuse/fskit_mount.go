@@ -268,5 +268,7 @@ func (host *FileSystemHost) unmountFSKit() bool {
 	if b == nil {
 		return false
 	}
-	return exec.Command("/sbin/umount", b.mountpoint).Run() == nil
+	return unmountForced(b.mountpoint, func(args ...string) error {
+		return exec.Command("/sbin/umount", args...).Run()
+	})
 }
