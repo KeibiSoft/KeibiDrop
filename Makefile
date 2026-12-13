@@ -520,9 +520,11 @@ endif
 run-alice:
 	KEIBIDROP_CONFIG_DIR=$(HOME)/.config/keibidrop-alice TO_MOUNT_PATH=$(ALICE_MOUNT) KEIBIDROP_RELAY=$(RELAY) BRIDGE_ADDR=$(BRIDGE) INBOUND_PORT=26001 OUTBOUND_PORT=26002 bash $(SCRIPTS)/example_run_rust_ui_nofuse.sh
 # Alice as an app bundle (~/Applications/KeibiDrop-dev.app), so the Finder's
-# "Send with KeibiDrop" and kd:// links reach her. Use it in place of run-alice.
-run-alice-app:
-	KEIBIDROP_RELAY=$(RELAY) BRIDGE_ADDR=$(BRIDGE) bash $(SCRIPTS)/alice_app.sh
+# "Send with KeibiDrop" and kd:// links reach her. Use it in place of run-alice:
+# it builds, signs (Developer ID when that key is in the keychain), registers
+# and starts her.
+run-alice-app: build-rust
+	KEIBIDROP_RELAY=$(RELAY) BRIDGE_ADDR=$(BRIDGE) CODESIGN_IDENTITY="$(CODESIGN_IDENTITY)" bash $(SCRIPTS)/alice_app.sh
 	open $(HOME)/Applications/KeibiDrop-dev.app
 run-bob:
 	KEIBIDROP_CONFIG_DIR=$(HOME)/.config/keibidrop-bob TO_MOUNT_PATH=$(BOB_MOUNT) KEIBIDROP_RELAY=$(RELAY) BRIDGE_ADDR=$(BRIDGE) INBOUND_PORT=26003 OUTBOUND_PORT=26004 bash $(SCRIPTS)/example_run_rust_ui.sh
