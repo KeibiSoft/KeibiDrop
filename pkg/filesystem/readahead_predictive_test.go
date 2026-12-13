@@ -23,6 +23,12 @@ import (
 
 // waitFor polls cond until it is true or the timeout elapses; it fails the test
 // on timeout. Used to await asynchronous prefetch goroutines deterministically.
+// raSettle bounds a wait for the read-ahead to stop. It only ends a run that
+// fails: a passing one returns as soon as the window stops. Under the race
+// detector on a small CI runner a window of five 16 MiB blocks took longer
+// than 3 s.
+const raSettle = 30 * time.Second
+
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -74,13 +80,13 @@ func TestReadAhead_PrefetchesNextBlockAhead(t *testing.T) {
 	}
 
 	// Predictive read-ahead must bring block 1 into cache without it being read.
-	waitFor(t, 3*time.Second, func() bool {
+	waitFor(t, raSettle, func() bool {
 		return f.Bitmap.HasRange(int64(ReadAheadBlock), ChunkSize)
 	})
 
 	// Wait for every in-flight fetch to settle, then confirm block 1 is present
 	// and that reading it now is served locally and byte-correct.
-	waitFor(t, 3*time.Second, func() bool { return inflightEmpty(f) })
+	waitFor(t, raSettle, func() bool { return inflightEmpty(f) })
 	got := make([]byte, 128*1024)
 	n := root.Read("/f.bin", got, int64(ReadAheadBlock), fh)
 	if n != len(got) {
@@ -112,7 +118,7 @@ func TestReadAhead_SparseTrigger(t *testing.T) {
 	if len(got) != fileSize {
 		t.Fatalf("short read: %d of %d", len(got), fileSize)
 	}
-	waitFor(t, 3*time.Second, func() bool { return inflightEmpty(f) })
+	waitFor(t, raSettle, func() bool { return inflightEmpty(f) })
 
 	numReads := int64(fileSize / (stepKiB * 1024)) // = blocks*256, the per-read count
 	calls := root.raPrefetchCalls.Load()
@@ -154,7 +160,7 @@ func TestReadAhead_NoDoubleFetchWithPrefetch(t *testing.T) {
 			t.Fatalf("content mismatch at %d", i)
 		}
 	}
-	waitFor(t, 3*time.Second, func() bool { return inflightEmpty(f) })
+	waitFor(t, raSettle, func() bool { return inflightEmpty(f) })
 
 	// Block 0 arrives as a probe unit and one tail fetch, the rest through the
 	// window: the invariant is that no byte is fetched twice.
@@ -242,7 +248,7 @@ func TestReadAhead_PrimesFullWindowOnSequential(t *testing.T) {
 	if w, fr := raState(f); w != capW || fr != 1+int64(capW) {
 		t.Fatalf("after half a block consumed: window=%d frontier=%d, want %d,%d", w, fr, capW, 1+capW)
 	}
-	waitFor(t, 3*time.Second, func() bool { return inflightEmpty(f) }) // let the sequential prefetch finish
+	waitFor(t, raSettle, func() bool { return inflightEmpty(f) }) // let the sequential prefetch finish
 
 	// Reads still inside the buffered region (> half the window ahead) are sparse:
 	// the frontier does not advance, so no new prefetch is issued.
@@ -256,7 +262,7 @@ func TestReadAhead_PrimesFullWindowOnSequential(t *testing.T) {
 	if w, fr := raState(f); w != capW || fr != 2+1+int64(capW) {
 		t.Fatalf("after drain refill: window=%d frontier=%d, want %d,%d", w, fr, capW, 2+1+capW)
 	}
-	waitFor(t, 3*time.Second, func() bool { return inflightEmpty(f) })
+	waitFor(t, raSettle, func() bool { return inflightEmpty(f) })
 }
 
 // A non-sequential jump resets the window to 1 and restarts the frontier just
@@ -281,7 +287,7 @@ func TestReadAhead_JumpResetsAndPrefetchesNothing(t *testing.T) {
 	if w, _ := raState(f); w < 2 {
 		t.Fatalf("window did not ramp on a sequential run: %d", w)
 	}
-	waitFor(t, 3*time.Second, func() bool { return inflightEmpty(f) })
+	waitFor(t, raSettle, func() bool { return inflightEmpty(f) })
 
 	// A big jump far past the frontier: reset, and no prefetch on the jump read.
 	before := root.raPrefetchCalls.Load()
@@ -353,7 +359,7 @@ func TestReadAhead_StandsAsideWhileFillLeads(t *testing.T) {
 	if w, fr := raState(f); w != capW || fr != 1+int64(capW) {
 		t.Fatalf("after the fill stopped: window=%d frontier=%d, want %d,%d", w, fr, capW, 1+capW)
 	}
-	waitFor(t, 3*time.Second, func() bool { return !raRunning(f) })
+	waitFor(t, raSettle, func() bool { return !raRunning(f) })
 	if c := root.raPrefetchCalls.Load(); c == 0 {
 		t.Fatalf("the window fetched nothing after the fill stopped")
 	}
@@ -381,7 +387,7 @@ func TestReadAhead_FirstWindowTakesTheHeadBlocksRest(t *testing.T) {
 
 	seek := 8 * ra
 	stream(seek, seek+ra/2+chunk)
-	waitFor(t, 3*time.Second, func() bool { return !raRunning(f) })
+	waitFor(t, raSettle, func() bool { return !raRunning(f) })
 	if !f.Bitmap.HasRange(seek+ra-chunk, int(chunk)) {
 		t.Fatalf("the first window left the rest of the head's block unfetched")
 	}
@@ -395,7 +401,7 @@ func TestReadAhead_FirstWindowTakesTheHeadBlocksRest(t *testing.T) {
 	// Draining past half the window refills from the frontier, not the head's
 	// block.
 	stream(seek+ra/2+chunk, seek+2*ra+chunk)
-	waitFor(t, 3*time.Second, func() bool { return !raRunning(f) })
+	waitFor(t, raSettle, func() bool { return !raRunning(f) })
 	if c := root.raPrefetchCalls.Load(); c != 1+capW+2 {
 		t.Fatalf("the refill fetched %d spans in all, want %d", c, 1+capW+2)
 	}
@@ -425,7 +431,7 @@ func TestReadAhead_KeepsWindowWhenReaderLeadsFill(t *testing.T) {
 	if w, fr := raState(f); w != capW || fr != 8+1+int64(capW) {
 		t.Fatalf("after a seek ahead of the fill: window=%d frontier=%d, want %d,%d", w, fr, capW, 8+1+capW)
 	}
-	waitFor(t, 3*time.Second, func() bool { return !raRunning(f) })
+	waitFor(t, raSettle, func() bool { return !raRunning(f) })
 	if c := root.raPrefetchCalls.Load(); c == 0 {
 		t.Fatalf("no window after a seek ahead of the fill")
 	}

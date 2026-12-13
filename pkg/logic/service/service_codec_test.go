@@ -83,6 +83,11 @@ func (r *recording[Req, Resp]) Send(resp Resp) error {
 
 func codecSvc(t *testing.T, name string, content []byte, p codec.Policy) *KeibidropServiceImpl {
 	t.Helper()
+	// These tests check packing, not the CPU guard: a pinned governor packs
+	// whatever else the test process is doing.
+	prev := packerGovernor.Load()
+	packerGovernor.Store(codec.NewPinnedGovernor())
+	t.Cleanup(func() { packerGovernor.Store(prev) })
 	path := filepath.Join(t.TempDir(), name)
 	require.NoError(t, os.WriteFile(path, content, 0o644))
 	svc := newTestSvc(t, path, name)
