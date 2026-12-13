@@ -27,6 +27,11 @@ type Beacon struct {
 	Port int    `json:"p"`           // TCP listening port for KeibiDrop
 	Ver  int    `json:"v,omitempty"` // protocol version (1)
 	ID   string `json:"i,omitempty"` // random per-session id; self-filter uses this, not Name
+	// DisplayName and Kind (0.6.0) are what the device calls itself and what it
+	// is (desktop, phone, nas, headless), so a nearby device shows by its name.
+	// Older peers omit them. No fingerprint rides a beacon.
+	DisplayName string `json:"dn,omitempty"`
+	Kind        string `json:"k,omitempty"`
 }
 
 // Peer represents a discovered peer on the LAN.
@@ -34,6 +39,23 @@ type Peer struct {
 	Name     string
 	Addr     string // "192.168.1.42:26431"
 	LastSeen time.Time
+	// DisplayName and Kind are what the peer said about itself (0.6.0), empty
+	// for an older peer. Label returns the name to show.
+	DisplayName string
+	Kind        string
+	// BeaconAt is when a live beacon last named this address. A cached mDNS
+	// record cannot rename the address within peerTimeout of it: the name
+	// decides who listens on a local connect.
+	BeaconAt time.Time
+}
+
+// Label is the name a surface shows for the peer: its display name, else the
+// random two-word name every beacon carries.
+func (p Peer) Label() string {
+	if p.DisplayName != "" {
+		return p.DisplayName
+	}
+	return p.Name
 }
 
 // Service handles both advertising and browsing for KeibiDrop peers.
@@ -47,6 +69,26 @@ type Service struct {
 	peers   map[string]*Peer // keyed by addr
 	cancel  context.CancelFunc
 	running bool
+	// displayName and kind ride the beacon and the mDNS TXT record (0.6.0).
+	displayName string
+	kind        string
+}
+
+// SetIdentity sets the display name and the kind this device advertises
+// (0.6.0). Either may be empty. The next beacon and the next mDNS answer
+// carry them; a service that is not running carries them from Start.
+func (s *Service) SetIdentity(displayName, kind string) {
+	s.mu.Lock()
+	s.displayName = cleanTXTValue(displayName)
+	s.kind = cleanTXTValue(kind)
+	s.mu.Unlock()
+}
+
+// Identity returns what SetIdentity set.
+func (s *Service) Identity() (displayName, kind string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.displayName, s.kind
 }
 
 // New creates a discovery service with a random two-word name.
@@ -104,16 +146,48 @@ func (s *Service) ClearPeers() {
 // upsertPeer inserts or updates a peer, removing any stale entry with the
 // same name at a different address. Caller must hold s.mu.
 func (s *Service) upsertPeer(name, addr string) {
+	s.upsertPeerInfo(name, addr, "", "")
+}
+
+// upsertPeerInfo is upsertPeer with what the peer said about itself, from an
+// mDNS answer. Empty values keep what an earlier beacon or answer said. Caller
+// must hold s.mu.
+func (s *Service) upsertPeerInfo(name, addr, displayName, kind string) {
+	s.upsertLocked(name, addr, displayName, kind, false)
+}
+
+// upsertBeacon records a live beacon: it names its address at once, even
+// when the friend restarted under a new name. Caller must hold s.mu.
+func (s *Service) upsertBeacon(name, addr, displayName, kind string) {
+	s.upsertLocked(name, addr, displayName, kind, true)
+}
+
+func (s *Service) upsertLocked(name, addr, displayName, kind string, live bool) {
+	if p := s.peers[addr]; p != nil && !live && p.Name != name && time.Since(p.BeaconAt) < peerTimeout {
+		p.LastSeen = time.Now() // the address is live; its beacon's name stands
+		return
+	}
 	for a, p := range s.peers {
 		if p.Name == name && a != addr {
 			delete(s.peers, a)
 			break
 		}
 	}
-	s.peers[addr] = &Peer{
-		Name:     name,
-		Addr:     addr,
-		LastSeen: time.Now(),
+	p := s.peers[addr]
+	if p == nil {
+		p = &Peer{Name: name, Addr: addr}
+		s.peers[addr] = p
+	}
+	p.Name = name
+	p.LastSeen = time.Now()
+	if live {
+		p.BeaconAt = p.LastSeen
+	}
+	if displayName != "" {
+		p.DisplayName = displayName
+	}
+	if kind != "" {
+		p.Kind = kind
 	}
 }
 
@@ -135,7 +209,8 @@ func (s *Service) Peers() []Peer {
 
 // beacon returns the advertisement this service broadcasts on the LAN.
 func (s *Service) beacon() Beacon {
-	return Beacon{Name: s.name, Port: s.port, Ver: 1, ID: s.instanceID}
+	dn, kind := s.Identity()
+	return Beacon{Name: s.name, Port: s.port, Ver: 1, ID: s.instanceID, DisplayName: dn, Kind: kind}
 }
 
 func (s *Service) advertise(ctx context.Context) {
@@ -152,20 +227,23 @@ func (s *Service) advertise(ctx context.Context) {
 	}
 	defer conn.Close()
 
-	data, _ := json.Marshal(s.beacon())
-
 	ticker := time.NewTicker(beaconInterval)
 	defer ticker.Stop()
 
-	// Send immediately, then on tick.
-	_, _ = conn.Write(data)
+	// Send immediately, then on tick. Marshalled per send, so a name set
+	// after Start rides the next beacon.
+	send := func() {
+		data, _ := json.Marshal(s.beacon())
+		_, _ = conn.Write(data)
+	}
+	send()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_, _ = conn.Write(data)
+			send()
 		}
 	}
 }
@@ -222,7 +300,7 @@ func (s *Service) listen(ctx context.Context) {
 		peerAddr := fmt.Sprintf("%s:%d", src.IP.String(), beacon.Port)
 
 		s.mu.Lock()
-		s.upsertPeer(beacon.Name, peerAddr)
+		s.upsertBeacon(beacon.Name, peerAddr, cleanTXTValue(beacon.DisplayName), cleanTXTValue(beacon.Kind))
 		s.mu.Unlock()
 	}
 }
@@ -245,4 +323,23 @@ func (s *Service) cleanup(ctx context.Context) {
 			s.mu.Unlock()
 		}
 	}
+}
+
+// isOwnAddr reports whether ip:port is this service: one of this machine's
+// addresses with this service's port. mDNS answers from a cache can carry a
+// stopped daemon's record for our own address under its old name.
+func (s *Service) isOwnAddr(ip string, port int) bool {
+	if port != s.port {
+		return false
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.String() == ip {
+			return true
+		}
+	}
+	return false
 }

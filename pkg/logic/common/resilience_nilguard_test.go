@@ -5,8 +5,7 @@ package common
 import (
 	"context"
 	"fmt"
-	"log/slog"
-	"os"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"testing"
 
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
@@ -14,10 +13,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newNilGuardTestKD() *KeibiDrop {
+func newNilGuardTestKD(t *testing.T) *KeibiDrop {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	kd := &KeibiDrop{
-		logger:      slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		logger:      testkit.TestLogger(t),
 		SyncTracker: synctracker.NewSyncTracker(),
 		ctx:         ctx,
 		Cancel:      cancel,
@@ -26,7 +26,7 @@ func newNilGuardTestKD() *KeibiDrop {
 }
 
 func TestNotifyRestoredFiles_NilClient_NoPanic(t *testing.T) {
-	kd := newNilGuardTestKD()
+	kd := newNilGuardTestKD(t)
 	defer kd.Cancel()
 
 	kd.SyncTracker.LocalFiles["file.txt"] = &synctracker.File{
@@ -40,7 +40,7 @@ func TestNotifyRestoredFiles_NilClient_NoPanic(t *testing.T) {
 }
 
 func TestNotifyRestoredFiles_CancelledContext_NoPanic(t *testing.T) {
-	kd := newNilGuardTestKD()
+	kd := newNilGuardTestKD(t)
 	kd.Cancel()
 
 	kd.SyncTracker.LocalFiles["file.txt"] = &synctracker.File{
@@ -54,7 +54,7 @@ func TestNotifyRestoredFiles_CancelledContext_NoPanic(t *testing.T) {
 }
 
 func TestResumePartialDownloads_NilSession_NoPanic(t *testing.T) {
-	kd := newNilGuardTestKD()
+	kd := newNilGuardTestKD(t)
 	defer kd.Cancel()
 
 	kd.dlRegistry = newDownloadRegistry("", nil)
@@ -63,7 +63,7 @@ func TestResumePartialDownloads_NilSession_NoPanic(t *testing.T) {
 }
 
 func TestResumePartialDownloads_NilRegistry_NoPanic(t *testing.T) {
-	kd := newNilGuardTestKD()
+	kd := newNilGuardTestKD(t)
 	defer kd.Cancel()
 
 	kd.resumePartialDownloads(kd.logger)
@@ -72,7 +72,7 @@ func TestResumePartialDownloads_NilRegistry_NoPanic(t *testing.T) {
 // TestOpenStreamProvider_NilSession_NoPanic: the FUSE OpenStreamProvider callback must be
 // nil-safe when a shutdown race nils kd.session, returning a nil provider instead of crashing.
 func TestOpenStreamProvider_NilSession_NoPanic(t *testing.T) {
-	kd := newNilGuardTestKD()
+	kd := newNilGuardTestKD(t)
 	defer kd.Cancel()
 
 	// session is nil on a freshly-built test KeibiDrop.
@@ -83,7 +83,7 @@ func TestOpenStreamProvider_NilSession_NoPanic(t *testing.T) {
 // TestOpenStreamProvider_NilGRPCClient_NoPanic: a session present but with no gRPC client
 // (a connect/teardown window) also yields a nil provider.
 func TestOpenStreamProvider_NilGRPCClient_NoPanic(t *testing.T) {
-	kd := newNilGuardTestKD()
+	kd := newNilGuardTestKD(t)
 	defer kd.Cancel()
 
 	kd.session = &session.Session{} // GRPCClient is nil
@@ -94,7 +94,7 @@ func TestOpenStreamProvider_NilGRPCClient_NoPanic(t *testing.T) {
 // TestNilSessionGuard_SkipsCachedPeerUpdate verifies onReconnected's nil-session guard
 // pattern inline, since calling onReconnected directly needs full gRPC infrastructure.
 func TestNilSessionGuard_SkipsCachedPeerUpdate(t *testing.T) {
-	kd := newNilGuardTestKD()
+	kd := newNilGuardTestKD(t)
 	defer kd.Cancel()
 
 	kd.ReconnectManager = session.NewReconnectManager(nil, kd.logger)
@@ -110,7 +110,7 @@ func TestNilSessionGuard_SkipsCachedPeerUpdate(t *testing.T) {
 // TestNilSessionGuard_RelayLookupReturnsError verifies the RelayLookup closure's nil-session
 // guard directly, since the closure lives inside InitConnectionResilience which needs a live session.
 func TestNilSessionGuard_RelayLookupReturnsError(t *testing.T) {
-	kd := newNilGuardTestKD()
+	kd := newNilGuardTestKD(t)
 	defer kd.Cancel()
 
 	lookup := func(fingerprint string) (string, int, error) {
@@ -129,7 +129,7 @@ func TestNilSessionGuard_RelayLookupReturnsError(t *testing.T) {
 // TestWriterEpoch_NilMonitor_ReturnsZero: before the health monitor exists, the writer-epoch
 // accessor must return 0 rather than deref a nil monitor and crash the status command.
 func TestWriterEpoch_NilMonitor_ReturnsZero(t *testing.T) {
-	kd := newNilGuardTestKD()
+	kd := newNilGuardTestKD(t)
 	defer kd.Cancel()
 
 	require.Zero(t, kd.WriterEpoch(), "WriterEpoch with no health monitor")
@@ -138,7 +138,7 @@ func TestWriterEpoch_NilMonitor_ReturnsZero(t *testing.T) {
 // TestNewConfiguredHealthMonitor_RekeyEnabledAndWired locks the property whose divergence once
 // caused a bug: the single wiring path must always ship the monitor rekey-enabled with callbacks wired.
 func TestNewConfiguredHealthMonitor_RekeyEnabledAndWired(t *testing.T) {
-	kd := newNilGuardTestKD()
+	kd := newNilGuardTestKD(t)
 	defer kd.Cancel()
 
 	hm := kd.newConfiguredHealthMonitor(&session.Session{}, nil, kd.logger)

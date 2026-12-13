@@ -67,7 +67,7 @@ func TestDirectAcceptor_StopLeavesAPlainListener(t *testing.T) {
 	defer c.Close()
 	a := <-arrivals
 	require.NoError(t, a.err)
-	require.Equal(t, "direct", a.via)
+	require.Equal(t, viaDirect, a.via)
 	_ = a.conn.Close()
 
 	acc.stop()

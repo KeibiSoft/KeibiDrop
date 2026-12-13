@@ -3,24 +3,24 @@
 package common
 
 import (
-	"log/slog"
-	"os"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"testing"
 
 	synctracker "github.com/KeibiSoft/KeibiDrop/pkg/sync-tracker"
 	"github.com/stretchr/testify/require"
 )
 
-func newUnshareTestKD() *KeibiDrop {
+func newUnshareTestKD(t *testing.T) *KeibiDrop {
+	t.Helper()
 	kd := &KeibiDrop{
-		logger:      slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		logger:      testkit.TestLogger(t),
 		SyncTracker: synctracker.NewSyncTracker(),
 	}
 	return kd
 }
 
 func TestUnshareFile_RemovesFromTracker(t *testing.T) {
-	kd := newUnshareTestKD()
+	kd := newUnshareTestKD(t)
 	kd.SyncTracker.LocalFiles["photo.jpg"] = &synctracker.File{
 		Name:           "photo.jpg",
 		RealPathOfFile: "/tmp/photo.jpg",
@@ -37,14 +37,14 @@ func TestUnshareFile_RemovesFromTracker(t *testing.T) {
 }
 
 func TestUnshareFile_ErrorOnMissing(t *testing.T) {
-	kd := newUnshareTestKD()
+	kd := newUnshareTestKD(t)
 
 	err := kd.UnshareFile("nonexistent.txt")
 	require.Error(t, err, "expected error for unsharing missing file")
 }
 
 func TestUnshareFile_DoesNotAffectOtherFiles(t *testing.T) {
-	kd := newUnshareTestKD()
+	kd := newUnshareTestKD(t)
 	kd.SyncTracker.LocalFiles["keep.txt"] = &synctracker.File{
 		Name: "keep.txt",
 	}
@@ -64,7 +64,7 @@ func TestUnshareFile_DoesNotAffectOtherFiles(t *testing.T) {
 }
 
 func TestUnshareFile_NoSessionNoPanic(t *testing.T) {
-	kd := newUnshareTestKD()
+	kd := newUnshareTestKD(t)
 	kd.SyncTracker.LocalFiles["file.txt"] = &synctracker.File{
 		Name: "file.txt",
 	}

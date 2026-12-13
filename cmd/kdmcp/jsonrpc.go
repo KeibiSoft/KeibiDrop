@@ -14,10 +14,11 @@ import (
 	"sync"
 )
 
-// The MCP surface kdmcp needs is four methods wide: initialize, tools/list,
-// tools/call, ping. That is small enough that an SDK would cost more in
-// supply-chain surface than it saves in code, so this file is the whole
-// transport. KeibiDrop ships zero third-party code in this binary's own layer.
+// The MCP surface kdmcp needs is five methods wide: server/discover,
+// initialize, tools/list, tools/call, ping. That is small enough that an SDK
+// would cost more in supply-chain surface than it saves in code, so this file
+// is the whole transport. KeibiDrop ships zero third-party code in this
+// binary's own layer.
 
 // protocolVersion is what we advertise when a client asks for something we do
 // not recognize. MCP clients accept a server pinning a version they know.
@@ -33,6 +34,9 @@ type rpcRequest struct {
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+	// Data carries the revisions the server speaks, on a request for one it
+	// does not.
+	Data any `json:"data,omitempty"`
 }
 
 type rpcResponse struct {
@@ -104,7 +108,7 @@ func serve(in io.Reader, out io.Writer, h *handler) error {
 			continue
 		}
 		if rerr != nil {
-			c.replyError(req.ID, rerr.Code, rerr.Message)
+			c.send(rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: rerr})
 			continue
 		}
 		c.reply(req.ID, result)

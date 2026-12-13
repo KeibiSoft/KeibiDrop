@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/identity"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 )
 
@@ -90,6 +91,42 @@ func (kd *KeibiDrop) StartAutoConnect(ctx context.Context) error {
 	return nil
 }
 
+// ArmAutoConnectAtStart arms the connect watchdog when an app starts. The
+// configured peer (auto_connect_peer: a name or a code) wins. With none
+// configured, the one own device saved (trust mine, not blocked) is the
+// target, so own devices paired on a build that never armed them come back
+// after a restart. With two or more own devices nothing is guessed. The
+// error is StartAutoConnect's, for a configured peer that is not saved.
+func (kd *KeibiDrop) ArmAutoConnectAtStart(ctx context.Context, configured string) error {
+	if configured == "" {
+		configured = kd.soleOwnDevice()
+	}
+	if configured == "" {
+		return nil
+	}
+	kd.AutoConnectPeer = configured
+	return kd.StartAutoConnect(ctx)
+}
+
+// soleOwnDevice returns the code of the one own device in the address book
+// (trust mine, not blocked), or "" when there is none or more than one.
+func (kd *KeibiDrop) soleOwnDevice() string {
+	if kd.AddressBook == nil {
+		return ""
+	}
+	fp := ""
+	for _, c := range kd.AddressBook.List() {
+		if c.Trust != identity.TrustMine || c.Blocked() {
+			continue
+		}
+		if fp != "" {
+			return ""
+		}
+		fp = c.Fingerprint
+	}
+	return fp
+}
+
 // watchdogDial is the loop's connect. It never displaces a connect a person
 // or an agent started, and it joins one already running to its own peer.
 func (kd *KeibiDrop) watchdogDial(fp string) error {
@@ -99,7 +136,23 @@ func (kd *KeibiDrop) watchdogDial(fp string) error {
 	if err := kd.setPeerFingerprint(fp, originWatchdog); err != nil {
 		return err
 	}
+	kd.watchdogKnock(fp)
 	return kd.connect(originWatchdog)
+}
+
+// watchdogKnock knocks an own device before the loop's dial, as quick-connect
+// does: an own device takes the knock and comes by itself. Without it a device
+// that had not armed the loop on its side never came, and each dial waited out
+// its relay room alone (2026-12-13: four dials of 63 s after a restart). A
+// friend gets no knock from the loop: every knock to a friend is a prompt.
+func (kd *KeibiDrop) watchdogKnock(fp string) {
+	c := kd.AddressBook.Lookup(fp)
+	if c == nil || c.Trust != identity.TrustMine || kd.linkUpWithOther(fp) {
+		return
+	}
+	if err := kd.Knock(fp, IntentConnect, nil); err != nil && !errors.Is(err, ErrNotFound) {
+		kd.logger.Info("Knock before the auto-connect dial failed; dialing anyway", "method", "auto-connect", "error", err)
+	}
 }
 
 // PauseAutoConnect parks the watchdog after a person cancelled its dial from

@@ -12,12 +12,30 @@
 package filesystem
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
+	"strconv"
 	"syscall"
 
-	winfuse "github.com/winfsp/cgofuse/fuse"
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"golang.org/x/sys/unix"
 )
+
+// FUSEBackendEnv names the mount backend: "fskit" mounts through FSKit and
+// the KeibiFS file system module (macOS 27 and later, module switched on);
+// anything else mounts through macFUSE.
+const FUSEBackendEnv = "KD_FUSE_BACKEND"
+
+// backendMountOptions returns the keibifs host options for backend. FSKit
+// checks access against each item's owner and a friend's file has none, so uid
+// and gid make the mounting user the owner. macFUSE uses defer_permissions.
+func backendMountOptions(backend string, uid, gid int) []string {
+	if backend == "fskit" {
+		return []string{"-o", fmt.Sprintf("backend=fskit,uid=%d,gid=%d", uid, gid)}
+	}
+	return nil
+}
 
 // Larger values (10-16 MiB) can be faster but can also cap and regress.
 // The best value depends on the hardware; measured copy speed varies widely.
@@ -105,8 +123,16 @@ func syscallStatfs(path string, stat *syscall.Statfs_t) error {
 // returns ENOENT before the file exists. With negative_vncache, the kernel
 // keeps returning ENOENT after the file appears. Git status then shows
 // "deleted" files and ls misses files.
+// macDaemonTimeoutSeconds bounds one call in the kernel. Reads end in data or
+// EIO well inside it; the op watchdog (stuck_mount.go) reports a call long
+// before it.
+const macDaemonTimeoutSeconds = 60
+
 func getMountOptions(autoCache bool) []string {
-	opts := []string{
+	// The FSKit backend takes only its own options; it ignores the macFUSE
+	// ones below.
+	backend, _ := MacMountBackend()
+	opts := append(backendMountOptions(string(backend), os.Getuid(), os.Getgid()),
 		"-o", "volname=KeibiDrop",
 		"-o", "local",
 		"-o", "slow_statfs",
@@ -115,7 +141,12 @@ func getMountOptions(autoCache bool) []string {
 		// noappledouble removed: Finder needs .DS_Store writes to succeed
 		// for drag-and-drop. Peer sync filters .DS_Store out instead.
 		"-o", "iosize=524288", // 512KB: matches ChunkSize, best throughput in benchmarks.
-	}
+		// No call may freeze a program on this volume: past this many seconds
+		// macFUSE fails the call (ENOTCONN) and every later one, whatever this
+		// process does. A forced unmount from here does not free a stuck caller
+		// (measured on macFUSE 5.3.3, 2026-12-05); this does (stuck_mount_test.go).
+		"-o", "daemon_timeout="+strconv.Itoa(macDaemonTimeoutSeconds),
+	)
 	// auto_cache (opt-in via live_collab) flushes the page cache on open when
 	// mtime/size changed, so a peer's same-size in-place edit shows live.
 	// Without it, macFUSE drops its data cache only on a size change. The cost:

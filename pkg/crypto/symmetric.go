@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"sync/atomic"
 
@@ -17,7 +16,6 @@ import (
 const KeySize = chacha20poly1305.KeySize
 const NonceSize = chacha20poly1305.NonceSize
 const EncOverhead = uint64(chacha20poly1305.NonceSize + chacha20poly1305.Overhead)
-const BlockSize = uint64(2 << 16) // Double the block size that linux cp uses.
 
 // nonceCounterBits is the width of the per-epoch message counter within the nonce. The
 // packed state holds the 16-bit epoch in the high bits, the 48-bit counter in the low bits.
@@ -81,27 +79,6 @@ func (ng *NonceGenerator) Count() uint64 {
 // Epoch returns the current key epoch, the high 16 bits of the state (for monitoring).
 func (ng *NonceGenerator) Epoch() uint16 {
 	return uint16(ng.state.Load() >> nonceCounterBits)
-}
-
-// EncryptWithNonce encrypts with a caller-provided nonce, for counter-based encryption.
-// It returns [nonce | ciphertext+MAC].
-func EncryptWithNonce(kek, plainText []byte, nonce [NonceSize]byte) ([]byte, error) {
-	if len(kek) != KeySize {
-		return nil, errors.New("invalid key size")
-	}
-
-	aead, err := chacha20poly1305.New(kek)
-	if err != nil {
-		return nil, err
-	}
-
-	cipherText := aead.Seal(nil, nonce[:], plainText, nil)
-
-	result := make([]byte, NonceSize+len(cipherText))
-	copy(result, nonce[:])
-	copy(result[NonceSize:], cipherText)
-
-	return result, nil
 }
 
 // EncryptWithAAD encrypts plainText with KEK using ChaCha20-Poly1305.
@@ -170,107 +147,4 @@ func Encrypt(kek, plainText []byte) ([]byte, error) {
 // Returns plainText or error if authentication fails.
 func Decrypt(kek, input []byte) ([]byte, error) {
 	return DecryptWithAAD(kek, input, nil)
-}
-
-func EncryptedSize(plainSize uint64) uint64 {
-	fullChunks := plainSize / BlockSize
-	lastChunkSize := plainSize % BlockSize
-	cipherSize := fullChunks * (BlockSize + EncOverhead)
-
-	if lastChunkSize > 0 {
-		cipherSize += lastChunkSize + EncOverhead
-	}
-
-	return cipherSize
-}
-
-func DecryptedSize(cipherSize uint64) (uint64, error) {
-	if cipherSize < EncOverhead {
-		return 0, errors.New("ciphertext too small")
-	}
-
-	chunkWithOverhead := BlockSize + EncOverhead
-	fullChunks := cipherSize / uint64(chunkWithOverhead)
-	remaining := cipherSize % uint64(chunkWithOverhead)
-
-	if remaining > 0 {
-		if remaining < EncOverhead {
-			return 0, errors.New("incomplete final chunk")
-		}
-		lastChunkSize := remaining - EncOverhead
-		return fullChunks*BlockSize + lastChunkSize, nil
-	}
-
-	return fullChunks * BlockSize, nil
-}
-
-func EncryptChunked(kek []byte, r io.Reader, w io.Writer, plainSize uint64) error {
-	buf := make([]byte, BlockSize)
-	var totalRead uint64
-
-	for totalRead < plainSize {
-		toRead := BlockSize
-		remaining := plainSize - totalRead
-		if remaining < uint64(toRead) {
-			toRead = remaining
-		}
-
-		n, err := io.ReadFull(r, buf[:toRead])
-		if err != nil && err != io.EOF {
-			return err
-		}
-
-		if n == 0 {
-			break
-		}
-
-		//#nosec:G115 // n comes from io.ReadFull and will never be negative.
-		totalRead += uint64(n)
-
-		encryptedChunk, err := Encrypt(kek, buf[:n])
-		if err != nil {
-			return err
-		}
-
-		if _, err := w.Write(encryptedChunk); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func DecryptChunked(kek []byte, r io.Reader, w io.Writer, cipherSize uint64) error {
-	var totalRead uint64
-	chunkBuf := make([]byte, BlockSize+EncOverhead)
-
-	for totalRead < cipherSize {
-		toRead := BlockSize + EncOverhead
-		remaining := cipherSize - totalRead
-		if remaining < uint64(toRead) {
-			toRead = remaining
-		}
-
-		n, err := io.ReadFull(r, chunkBuf[:toRead])
-		if errors.Is(err, io.EOF) && n == 0 {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("failed to read chunk: %w", err)
-		}
-
-		//#nosec:G115 // n comes from io.ReadFull and will never be negative.
-		totalRead += uint64(n)
-
-		plainText, err := Decrypt(kek, chunkBuf[:n])
-		if err != nil {
-			return fmt.Errorf("failed to decrypt chunk: %w", err)
-		}
-
-		if _, err := w.Write(plainText); err != nil {
-			return fmt.Errorf("failed to write decrypted data: %w", err)
-		}
-	}
-
-	return nil
 }

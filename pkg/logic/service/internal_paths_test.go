@@ -18,3 +18,19 @@ func TestIsInternalPath_OSTrash(t *testing.T) {
 		}
 	}
 }
+
+// SQLite's WAL index means something only on the host that wrote it and never
+// syncs. The database and its -wal do.
+func TestIsInternalPath_SQLiteWALIndexIsHostLocal(t *testing.T) {
+	for p, want := range map[string]bool{
+		"/books/ledger.db-shm":    true,
+		"books/ledger.db-shm":     true,
+		"/books/ledger.db-wal":    false,
+		"/books/ledger.db":        false,
+		"/notes/my-shm-notes.txt": false,
+	} {
+		if got := IsInternalPath(p); got != want {
+			t.Errorf("IsInternalPath(%q) = %v, want %v", p, got, want)
+		}
+	}
+}

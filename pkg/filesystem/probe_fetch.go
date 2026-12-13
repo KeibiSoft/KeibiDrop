@@ -42,12 +42,26 @@ func (d *Dir) fetchUnit() int64 {
 // caller joins that fetch instead (leader false). When every unit landed the
 // caller joins a fetch that has already finished, and reads the cache.
 func (f *File) beginFetchSpan(start, end, unit int64, bm *ChunkBitmap) (bf *blockFetch, leader bool, from, owned int64) {
+	return f.beginSpan(start, end, unit, bm, false)
+}
+
+// beginWindowSpan is beginFetchSpan for the read-ahead window: it also passes
+// leading units another fetch owns, so a window in a reader's block takes the
+// units after the reader's. With nothing left to own, leader is false.
+func (f *File) beginWindowSpan(start, end, unit int64, bm *ChunkBitmap) (bf *blockFetch, leader bool, from, owned int64) {
+	return f.beginSpan(start, end, unit, bm, true)
+}
+
+// beginSpan is beginFetchSpan and beginWindowSpan; passOwned selects the
+// window's rule for leading units that another fetch owns.
+func (f *File) beginSpan(start, end, unit int64, bm *ChunkBitmap, passOwned bool) (bf *blockFetch, leader bool, from, owned int64) {
 	f.fetchMu.Lock()
 	defer f.fetchMu.Unlock()
 	if f.inflight == nil {
 		f.inflight = make(map[int64]*blockFetch)
 	}
-	for bm != nil && start < end && bm.HasRange(start, int(min(unit, end-start))) {
+	landed := func(u int64) bool { return bm != nil && bm.HasRange(u, int(min(unit, end-u))) }
+	for start < end && (landed(start) || passOwned && f.inflight[start] != nil) {
 		start += unit
 	}
 	if start >= end {
@@ -64,7 +78,7 @@ func (f *File) beginFetchSpan(start, end, unit int64, bm *ChunkBitmap) (bf *bloc
 		if f.inflight[u] != nil {
 			break
 		}
-		if u > start && bm != nil && bm.HasRange(u, int(min(unit, end-u))) {
+		if u > start && landed(u) {
 			break
 		}
 		f.inflight[u] = bf

@@ -11,6 +11,7 @@ package identity
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 
 	keyring "github.com/zalando/go-keyring"
@@ -38,6 +39,10 @@ func KeychainGet(account string) ([]byte, error) {
 	}
 	return decoded, nil
 }
+
+// keychainMissing reports whether err from KeychainGet means the entry is not
+// there, as opposed to a keychain that cannot be read right now.
+func keychainMissing(err error) bool { return errors.Is(err, keyring.ErrNotFound) }
 
 // KeychainSet stores value under account in the OS keychain.
 // The value is base64-encoded first because go-keyring accepts strings only.

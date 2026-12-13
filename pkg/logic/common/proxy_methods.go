@@ -11,6 +11,7 @@ import (
 
 	bindings "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/codec"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -31,6 +32,8 @@ func mapReadErr(err error) error {
 type ImplFileStreamProvider struct {
 	cli  bindings.KeibiServiceClient // Bulk channel (TCP): StreamFile prefetch.
 	fast bindings.KeibiServiceClient // Interactive channel (QUIC): on-demand reads and chunk hashes. Nil = use cli.
+	// tcpFirst puts the interactive calls on cli too: fast is only the fallback.
+	tcpFirst bool
 	// onFetch reports an on-demand block fetch in flight (true) and done (false).
 	// Nil when nobody listens. The health monitor uses it to defer a disconnect
 	// verdict while a block is streaming.
@@ -48,6 +51,13 @@ func NewImplStreamProviderDual(bulk, fast bindings.KeibiServiceClient) *ImplFile
 	return &ImplFileStreamProvider{cli: bulk, fast: fast}
 }
 
+// NewImplStreamProviderSpare keeps every call on TCP, with the direct QUIC lane
+// as the fallback when TCP is dead: a near link, where QUIC costs more per
+// packet than it saves.
+func NewImplStreamProviderSpare(tcp, quic bindings.KeibiServiceClient) *ImplFileStreamProvider {
+	return &ImplFileStreamProvider{cli: tcp, fast: quic, tcpFirst: true}
+}
+
 // WithFetchHook installs the fetch-in-flight callback and returns the provider.
 func (sp *ImplFileStreamProvider) WithFetchHook(h func(active bool)) *ImplFileStreamProvider {
 	sp.onFetch = h
@@ -59,6 +69,7 @@ type ImplRemoteFileStream struct {
 	handle  uint64
 	path    string
 	mu      sync.Mutex // Serializes Send+Recv pairs. gRPC streams are not concurrency-safe.
+	sendMu  sync.Mutex // Serializes Send and CloseSend, which gRPC forbids at the same time.
 	onFetch func(active bool)
 }
 
@@ -79,7 +90,9 @@ func (rfs *ImplRemoteFileStream) ReadAt(ctx context.Context, offset int64, size 
 		defer rfs.onFetch(false)
 	}
 
+	rfs.sendMu.Lock()
 	err := rfs.stream.Send(&bindings.ReadRequest{Handle: rfs.handle, Path: rfs.path, Offset: uint64(offset), Size: uint32(size)})
+	rfs.sendMu.Unlock()
 	if err != nil {
 		// A Send error, commonly io.EOF, means the server closed the stream after a status.
 		// Recv surfaces the real status, for example NotFound after a peer delete.
@@ -94,10 +107,14 @@ func (rfs *ImplRemoteFileStream) ReadAt(ctx context.Context, offset int64, size 
 		return nil, mapReadErr(err)
 	}
 
-	return resp.Data, nil
+	return codec.Unpack(resp.Data, resp.Frames)
 }
 
+// Close half-closes the stream. It is safe while a fetch is in flight on it:
+// a fetch that already sent gets its reply, a later one fails.
 func (rfs *ImplRemoteFileStream) Close() error {
+	rfs.sendMu.Lock()
+	defer rfs.sendMu.Unlock()
 	return rfs.stream.CloseSend()
 }
 
@@ -125,6 +142,9 @@ func tryThen[T any](primary, secondary bindings.KeibiServiceClient, open func(bi
 // preferFast routes latency-sensitive opens: the QUIC client first, then the bulk
 // client. A dead QUIC channel degrades to bulk.
 func preferFast[T any](sp *ImplFileStreamProvider, open func(bindings.KeibiServiceClient) (T, error)) (T, error) {
+	if sp.tcpFirst {
+		return tryThen(sp.cli, sp.fast, open)
+	}
 	return tryThen(sp.fast, sp.cli, open)
 }
 
@@ -189,7 +209,11 @@ func (r *implStreamFileReceiver) Recv() (data []byte, offset uint64, totalSize u
 		}
 		return nil, 0, 0, err
 	}
-	return resp.Data, resp.Offset, resp.TotalSize, nil
+	data, err = codec.Unpack(resp.Data, resp.Frames)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return data, resp.Offset, resp.TotalSize, nil
 }
 
 // mapBatchErr maps Unimplemented to the typed sentinel, so the filesystem layer
@@ -206,8 +230,14 @@ func mapBatchErr(err error) error {
 // latency-sensitive on-demand reads. An older peer surfaces
 // ErrBatchUnsupported at the first Recv, not at open.
 func (sp *ImplFileStreamProvider) ReadBatch(ctx context.Context, paths []string, maxBytes uint64) (types.BatchFrameReceiver, error) {
+	return sp.ReadBatchHeads(ctx, paths, maxBytes, 0)
+}
+
+// ReadBatchHeads is ReadBatch with each file capped at its first maxFileBytes
+// (0: whole files).
+func (sp *ImplFileStreamProvider) ReadBatchHeads(ctx context.Context, paths []string, maxBytes, maxFileBytes uint64) (types.BatchFrameReceiver, error) {
 	stream, err := preferBulk(sp, func(c bindings.KeibiServiceClient) (bindings.KeibiService_ReadBatchClient, error) {
-		return c.ReadBatch(ctx, &bindings.ReadBatchRequest{Paths: paths, MaxBytes: maxBytes})
+		return c.ReadBatch(ctx, &bindings.ReadBatchRequest{Paths: paths, MaxBytes: maxBytes, MaxFileBytes: maxFileBytes})
 	})
 	if err != nil {
 		return nil, mapBatchErr(err)
@@ -227,10 +257,14 @@ func (r *implBatchFrameReceiver) Recv() (types.BatchFrame, error) {
 		}
 		return types.BatchFrame{}, mapBatchErr(err)
 	}
+	data, err := codec.Unpack(resp.Data, resp.Frames)
+	if err != nil {
+		return types.BatchFrame{}, err
+	}
 	return types.BatchFrame{
 		Path:      resp.Path,
 		Offset:    resp.Offset,
-		Data:      resp.Data,
+		Data:      data,
 		TotalSize: resp.TotalSize,
 		FileDone:  resp.FileDone,
 		ErrCode:   resp.ErrCode,

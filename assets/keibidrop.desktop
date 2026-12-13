@@ -1,9 +1,16 @@
 [Desktop Entry]
 Name=KeibiDrop
 Comment=End-to-end encrypted peer-to-peer file sharing
-Exec=keibidrop
+# %u: an invite link (keibidrop://join/<code>, kd://join/<code>) arrives as
+# the one argument when a browser or xdg-open hands the app a link. A plain
+# launch passes nothing.
+Exec=keibidrop %u
 Icon=keibidrop
 Terminal=false
 Type=Application
 Categories=Network;FileTransfer;Security;
 Keywords=file;transfer;p2p;encrypted;share;
+# The scheme handler: update-desktop-database (run by the desktop-file-utils
+# package trigger on .deb and .rpm installs) lists it in mimeinfo.cache, and
+# xdg-open, gio and KDE resolve the scheme to this entry from there.
+MimeType=x-scheme-handler/keibidrop;x-scheme-handler/kd;

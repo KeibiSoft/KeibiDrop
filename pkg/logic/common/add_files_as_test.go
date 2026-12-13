@@ -4,13 +4,16 @@
 package common
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 	synctracker "github.com/KeibiSoft/KeibiDrop/pkg/sync-tracker"
 )
@@ -165,6 +168,34 @@ func TestNotifyRestoredFiles_Batches(t *testing.T) {
 	require.Equal(t, 2, cli.batchCount())
 	require.Zero(t, cli.singles, "a file went out on its own")
 	require.Len(t, cli.paths(), count)
+}
+
+// A restored share that is gone from the disk sends nothing and logs nothing.
+// One that goes out logs one line with the count.
+func TestNotifyRestoredFiles_LogsOnlyWhatWentOut(t *testing.T) {
+	dir := t.TempDir()
+	kd, cli := newScanTestKD(t, t.TempDir())
+	kd.KDClient = cli
+	kd.ctx = context.Background()
+	var logs bytes.Buffer
+	logger := testkit.Logger(&logs, slog.LevelInfo)
+	share := func(name string) string {
+		local := filepath.Join(dir, name)
+		kd.SyncTracker.LocalFilesMu.Lock()
+		kd.SyncTracker.LocalFiles["drop/"+name] = &synctracker.File{Name: name, RelativePath: "drop/" + name, RealPathOfFile: local}
+		kd.SyncTracker.LocalFilesMu.Unlock()
+		return local
+	}
+
+	share("gone.txt")
+	kd.notifyRestoredFiles(logger)
+	require.Zero(t, cli.batchCount())
+	require.NotContains(t, logs.String(), "Re-notified")
+
+	writeFile(t, share("here.txt"), []byte("x"))
+	kd.notifyRestoredFiles(logger)
+	require.Equal(t, 1, cli.batchCount())
+	require.Contains(t, logs.String(), `msg="Re-notified peer about restored files" count=1`)
 }
 
 func withSharedStore(t *testing.T, kd *KeibiDrop) {

@@ -10,6 +10,7 @@ package common
 
 import (
 	"context"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -50,7 +51,7 @@ func linklessKD(t *testing.T, relay *url.URL, peerFP string, state session.Recon
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	port := pickFreePortPair(t) // The engine refuses a listen port outside the peer range.
-	kd, err := NewKeibiDropWithIP(ctx, roundTestLogger(), false, relay, port, port+1, "", t.TempDir(), false, false, "::1")
+	kd, err := NewKeibiDropWithIP(ctx, testkit.TestLogger(t), false, relay, port, port+1, "", t.TempDir(), false, false, "::1")
 	require.NoError(t, err)
 	kd.BridgeAddr = "127.0.0.1:9"
 	go kd.Run()

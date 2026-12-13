@@ -213,6 +213,21 @@ export component Label inherits Text {
     vertical-alignment: center;
 }
 
+// A Label whose text a person can select and copy (Ctrl+C), with the same
+// look: for messages people paste into a report, such as an error.
+export component SelectableLabel inherits TextInput {
+    in property <TextStyle> style: Theme.small;
+    read-only: true;
+    single-line: false;
+    // As tall as its text: an input takes clicks, so no empty box below it.
+    height: self.preferred-height;
+    font-size: root.style.size;
+    font-weight: root.style.weight;
+    letter-spacing: root.style.spacing;
+    color: Theme.text;
+    vertical-alignment: center;
+}
+
 // pill: 24px controls, track: switches (lit from below), panel: menus and
 // lists, card: an overlay's frosted card.
 export enum GlassKind { pill, track, panel, card }

@@ -15,6 +15,9 @@ VERSION="${TAG#v}"
 # Every repo path below resolves from the script, not from the caller's
 # directory. Run from anywhere with SITE_DIR set and the README still moves.
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The Homebrew tap, choco/, installer/, dist/ and snap/ are named relative to
+# the repo root further down, so the script goes there first.
+cd "$REPO"
 
 sedi() { local expr="$1"; shift; sed -i '' "$expr" "$@" 2>/dev/null || sed -i "$expr" "$@"; }
 
@@ -38,11 +41,22 @@ SHA_DARWIN_ARM64=$(get_sha "darwin-arm64.tar.gz")
 SHA_DARWIN_AMD64=$(get_sha "darwin-amd64.tar.gz")
 SHA_LINUX_AMD64=$(get_sha "linux-amd64.tar.gz")
 SHA_WINDOWS_AMD64=$(get_sha "windows-amd64.zip")
+# The installer is the primary Windows download: Chocolatey and winget point at
+# it, and the zip stays for the bare files.
+SHA_WINDOWS_SETUP=$(get_sha "windows-amd64-setup.exe")
 
 echo "  darwin-arm64:  $SHA_DARWIN_ARM64"
 echo "  darwin-amd64:  $SHA_DARWIN_AMD64"
 echo "  linux-amd64:   $SHA_LINUX_AMD64"
-echo "  windows-amd64: $SHA_WINDOWS_AMD64"
+echo "  windows-amd64: $SHA_WINDOWS_AMD64 (zip)"
+echo "  windows-setup: $SHA_WINDOWS_SETUP (installer)"
+
+# Chocolatey and winget download the installer, so a release without it stops
+# here, before any file changes.
+if [ "$SHA_WINDOWS_SETUP" = "NOT_FOUND" ] || [ -z "$SHA_WINDOWS_SETUP" ]; then
+  echo "  ABORT: no windows-amd64-setup.exe in SHA256SUMS; Chocolatey and winget download the installer. Nothing was changed."
+  exit 1
+fi
 
 # ── Homebrew ──────────────────────────────────────────────
 BREW_FORMULA="../homebrew-keibidrop/Formula/keibidrop.rb"
@@ -75,10 +89,24 @@ fi
 echo "==> Updating Chocolatey package..."
 mkdir -p dist/choco/tools
 VERSION="$VERSION" envsubst '$VERSION' < choco/keibidrop.nuspec.tmpl > dist/choco/keibidrop.nuspec
-TAG="$TAG" SEMVER="$VERSION" SHA256="$SHA_WINDOWS_AMD64" envsubst '$TAG$SEMVER$SHA256' < choco/tools/chocolateyinstall.ps1.tmpl > dist/choco/tools/chocolateyinstall.ps1
+TAG="$TAG" SEMVER="$VERSION" SHA256="$SHA_WINDOWS_SETUP" envsubst '$TAG$SEMVER$SHA256' < choco/tools/chocolateyinstall.ps1.tmpl > dist/choco/tools/chocolateyinstall.ps1
 cp choco/tools/chocolateyuninstall.ps1 dist/choco/tools/
 echo "  Generated dist/choco/"
 echo "  To publish: gh workflow run chocolatey.yml -f tag=$TAG   (or: cd dist/choco && choco pack && choco push keibidrop.$VERSION.nupkg --source https://push.chocolatey.org/)"
+
+# ── winget ────────────────────────────────────────────────
+# The manifests for the installer form of the package. They go into a branch
+# of the winget-pkgs fork under manifests/k/KeibiSoft/KeibiDrop/$VERSION/.
+echo "==> Generating winget manifests..."
+mkdir -p "dist/winget/$VERSION"
+SHA256_UPPER=$(printf '%s' "$SHA_WINDOWS_SETUP" | tr 'a-f' 'A-F')
+RELEASE_DATE=$(gh release view "$TAG" --json publishedAt -q '.publishedAt' 2>/dev/null | cut -c1-10)
+RELEASE_DATE="${RELEASE_DATE:-$(date +%F)}"
+for t in installer/windows/winget/*.tmpl; do
+  VERSION="$VERSION" SHA256_UPPER="$SHA256_UPPER" RELEASE_DATE="$RELEASE_DATE" \
+    envsubst '$VERSION$SHA256_UPPER$RELEASE_DATE' < "$t" > "dist/winget/$VERSION/$(basename "$t" .tmpl)"
+done
+echo "  Generated dist/winget/$VERSION/ (copy into winget-pkgs, then: winget validate, wingetcreate submit or a PR)"
 
 # ── Snap ──────────────────────────────────────────────────
 echo "==> Updating Snap..."

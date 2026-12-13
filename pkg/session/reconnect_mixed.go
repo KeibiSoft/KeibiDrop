@@ -12,11 +12,16 @@ import (
 	"time"
 )
 
-// Transports a reconnect attempt can use; LastTransport reports the one that worked.
+// Transport is how a reconnect attempt reached the friend; LastTransport reports
+// the one that worked, and the engine maps it to its connection mode. The
+// strings show in logs, so they do not change.
+type Transport string
+
+// The transports a reconnect attempt can use.
 const (
-	transportDirect = "direct"
-	transportBridge = "bridge"
-	transportMixed  = "mixed"
+	TransportDirect Transport = "direct" // both legs dialed directly
+	TransportBridge Transport = "bridge" // both legs through the bridge
+	TransportMixed  Transport = "mixed"  // one leg direct, the other through the bridge
 )
 
 // reconnectMixed rebuilds the mixed shape. The responder (the higher fingerprint, the
@@ -62,7 +67,7 @@ func (r *ReconnectManager) reconnectMixed(logger *slog.Logger, initiator bool) e
 	if err != nil {
 		return fmt.Errorf("bridge dial (inbound): %w", err)
 	}
-	if err := PerformInboundHandshakeWait(r.session, inConn, inboundHandshakeTimeout); err != nil {
+	if err := PerformInboundHandshakeWait(r.session, inConn, inboundHandshakeTimeout.Load()); err != nil {
 		_ = inConn.Close()
 		return fmt.Errorf("bridge inbound handshake: %w", err)
 	}

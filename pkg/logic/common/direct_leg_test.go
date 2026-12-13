@@ -8,15 +8,17 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 )
 
 func TestSetModeAfterReconnect_FollowsTheTransportThatWorked(t *testing.T) {
 	cases := []struct {
 		name      string
-		before    string
-		transport string
+		before    ConnMode
+		transport session.Transport
 		local     bool
-		want      string
+		want      ConnMode
 		event     bool
 	}{
 		{"direct session fell back to the bridge", "direct", "bridge", false, "bridge", true},
@@ -31,12 +33,16 @@ func TestSetModeAfterReconnect_FollowsTheTransportThatWorked(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			kd := &KeibiDrop{logger: quietLogger(), IsLocalMode: tc.local}
 			kd.ConnectionMode = tc.before
+			kd.rtcLane.Store(true) // the session came up on the WebRTC lane
 			var events []string
 			kd.OnEvent = func(e string) { events = append(events, e) }
 			kd.setModeAfterReconnect(tc.transport)
 			require.Equal(t, tc.want, kd.ConnectionMode)
+			// A reconnect never comes up on the lane, so RTCLane says so after
+			// one; before any reconnect the flag is left alone.
+			require.Equal(t, tc.transport == "", kd.RTCLane(), "RTCLane after a reconnect")
 			if tc.event {
-				require.Equal(t, []string{"connection_mode:" + tc.want}, events)
+				require.Equal(t, []string{"connection_mode:" + string(tc.want)}, events)
 			} else {
 				require.Empty(t, events)
 			}
@@ -46,11 +52,11 @@ func TestSetModeAfterReconnect_FollowsTheTransportThatWorked(t *testing.T) {
 
 func TestMixedLegs_OnlyTheTwoMixedModes(t *testing.T) {
 	kd := &KeibiDrop{}
-	for _, m := range []string{"", "lan", "direct", "bridge"} {
+	for _, m := range []ConnMode{"", "lan", "direct", "bridge"} {
 		kd.ConnectionMode = m
 		require.False(t, kd.mixedLegs(), m)
 	}
-	for _, m := range []string{ModeDirectOut, ModeDirectIn} {
+	for _, m := range []ConnMode{ModeDirectOut, ModeDirectIn} {
 		kd.ConnectionMode = m
 		require.True(t, kd.mixedLegs(), m)
 	}

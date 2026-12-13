@@ -14,12 +14,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 type FS struct {
@@ -30,9 +31,19 @@ type FS struct {
 	// OnSlowFetch fires when one demand fetch held a reader for longer than
 	// SlowFetchNotice. The session decides what that means for its link.
 	OnSlowFetch func(waited time.Duration)
+	// LinkRTT is the session's round-trip time, 0 while unknown. The warm
+	// batch scales its heads by it (warm_siblings.go).
+	LinkRTT func() time.Duration
+	// LaneGen is the session's lane generation: it changes when a lane comes
+	// up or goes down, and an open pool moves to the current lanes on its next
+	// read.
+	LaneGen *atomic.Uint64
 	// OnLowDisk fires once per crossing when the save folder's disk drops under
 	// LowDiskFloor (low true) or has space again (low false).
 	OnLowDisk func(low bool, free uint64)
+	// OnCaseClash fires once per name that stays out of the mount because an
+	// entry differs from it only by case and the save folder ignores case.
+	OnCaseClash func(path, existing string)
 
 	// Collab sync options (set from env before Mount).
 	PrefetchOnOpen    bool   // If true, Open() fetches the whole file and writes it to local disk.
@@ -211,9 +222,13 @@ func (fs *FS) Mount(mountPoint string, isSecond bool, downloadPath string) error
 	root.Root = root
 	root.TieBreakPeerWins.Store(fs.TieBreakPeerWins.Load())
 	root.warmDisabled = os.Getenv("KEIBIDROP_WARM_SIBLINGS") == "0"
+	root.warmHeadsOn = os.Getenv("KEIBIDROP_WARM_HEADS") == "1"
 	root.SetCallbacks(fs.OnLocalChange, fs.OpenStreamProvider)
 	root.SetOnSlowFetch(fs.OnSlowFetch)
+	root.SetLinkRTT(fs.LinkRTT)
+	root.SetLaneGen(fs.LaneGen)
 	root.SetOnLowDisk(fs.OnLowDisk)
+	root.SetOnCaseClash(fs.OnCaseClash)
 	fs.ctxMu.Lock()
 	ctx := fs.ctx
 	fs.ctxMu.Unlock()
@@ -226,6 +241,7 @@ func (fs *FS) Mount(mountPoint string, isSecond bool, downloadPath string) error
 	}
 
 	host := winfuse.NewFileSystemHost(root)
+	host.SetOpWatchdog(fs.newOpWatchdog()) // no call keeps a program frozen (stuck_mount.go)
 	host.SetCapReaddirPlus(true)
 	host.SetUseIno(true)
 	hostDone := make(chan struct{})
@@ -235,7 +251,7 @@ func (fs *FS) Mount(mountPoint string, isSecond bool, downloadPath string) error
 
 	// Its own context: CancelInFlight replaces fs.ctx while the mount stays.
 	// A platform without a file manager refresh starts nothing.
-	if flush := fs.platformRefresh(cleanMountPoint); flush != nil {
+	if flush := fs.platformRefresh(SharePath(cleanMountPoint)); flush != nil {
 		refresh := newFileManagerRefresher(flush)
 		refresh.logger = fs.logger
 		refreshCtx, stopRefresh := context.WithCancel(context.Background())
@@ -257,7 +273,17 @@ func (fs *FS) Mount(mountPoint string, isSecond bool, downloadPath string) error
 		}
 	}
 
-	opts := getMountOptions(fs.AutoCache)
+	// The shared files show under the root's one folder on every platform
+	// (share.go), so the volume root never changes after the mount.
+	opts := append(getMountOptions(fs.AutoCache), "-o", "topfolder="+ShareFolder)
+
+	// The host's Notify drops the kernel's caches of a path a friend changed or
+	// removed, on a backend that implements it (FSKit); kernel_cache.go falls
+	// back to libfuse for changes when it reports false.
+	setKernelNotify(host)
+	defer setKernelNotify(nil)
+	setKernelTop("/" + ShareFolder)
+	defer setKernelTop("")
 
 	fs.logger.Warn("FUSE Mount calling host.Mount", "cleanMountPoint", cleanMountPoint, "opts", opts)
 	ok, err := hostMount(func() bool { return host.Mount(cleanMountPoint, opts) })
@@ -275,7 +301,7 @@ func (fs *FS) Mount(mountPoint string, isSecond bool, downloadPath string) error
 	}
 	if !ok {
 		fs.logger.Error("FUSE Mount failed", "mountPoint", cleanMountPoint)
-		return fmt.Errorf("FUSE mount failed for %s: %s", cleanMountPoint, fuseMountHint())
+		return fmt.Errorf("FUSE mount failed for %s: %s", cleanMountPoint, fuseMountHint(runtime.GOOS, mountsThroughFSKit(opts)))
 	}
 	// The host returned: the volume is gone, whether by Unmount or from outside
 	// (a Finder eject, diskutil). Drop the root like Unmount does, so IsMounted
@@ -302,17 +328,32 @@ func hostMount(mount func() bool) (ok bool, err error) {
 
 // fuseMountHint tells a person what to do when the driver refused the mount.
 // The desktop shows it in a notification, so the macOS line is for someone
-// who has never heard of FUSE: the usual cause there is the macFUSE system
-// extension still blocked after the install (seen 2026-10-20).
-func fuseMountHint() string {
-	switch runtime.GOOS {
+// who has never heard of FUSE: with macFUSE the usual cause is its system
+// extension still blocked after the install (seen 2026-10-20); with FSKit it
+// is our module switched off or missing.
+func fuseMountHint(goos string, fskit bool) string {
+	switch goos {
 	case "darwin":
+		if fskit {
+			return "Switch KeibiDrop on in System Settings, General, Login Items & Extensions, File System Extensions. If KeibiDrop is not in that list, install it again"
+		}
 		return "macOS blocked the macFUSE driver. Open System Settings, Privacy & Security, click Allow next to macFUSE, then restart your Mac"
 	case "windows":
 		return "ensure WinFSP is installed and the mount point does not already exist, or run with KD_NO_FUSE=1"
 	default:
 		return "ensure user_allow_other is set in /etc/fuse.conf, or run with KD_NO_FUSE=1"
 	}
+}
+
+// mountsThroughFSKit reports whether the mount options select the FSKit
+// backend (backendMountOptions on macOS).
+func mountsThroughFSKit(opts []string) bool {
+	for _, o := range opts {
+		if strings.HasPrefix(o, "backend=fskit") {
+			return true
+		}
+	}
+	return false
 }
 
 // fuseInstallHint tells a person what to do when the FUSE library itself
@@ -396,7 +437,10 @@ func (fs *FS) RefreshCallbacks() {
 	}
 	root.SetCallbacks(fs.OnLocalChange, fs.OpenStreamProvider)
 	root.SetOnSlowFetch(fs.OnSlowFetch)
+	root.SetLinkRTT(fs.LinkRTT)
+	root.SetLaneGen(fs.LaneGen)
 	root.SetOnLowDisk(fs.OnLowDisk)
+	root.SetOnCaseClash(fs.OnCaseClash)
 	fs.ctxMu.Lock()
 	ctx := fs.ctx
 	fs.ctxMu.Unlock()

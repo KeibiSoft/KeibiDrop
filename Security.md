@@ -22,6 +22,7 @@ The system establishes a **synchronous, peer-to-peer post-quantum resilient file
 * The relay server is **untrusted**.
 * Attackers may control the network, but not the local devices.
 * Key authenticity is verified **out-of-band via fingerprint exchange**.
+* In Local mode, the two people check a device that is not a saved contact. Each screen shows the other device's four safety words (the first 40 bits of its code) next to its own. The session starts only when both people accept. A saved contact connects without a prompt, and a blocked contact is refused.
 * The goal is to ensure **confidentiality, integrity, and authenticity** of all transferred files, even in the presence of **active attackers**.
 
 ---

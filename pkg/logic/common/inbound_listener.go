@@ -14,6 +14,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 )
 
 // The listener is open from daemon start, but Accept runs only inside connect windows. Before this
@@ -23,11 +25,11 @@ import (
 
 // sniffWait bounds the wait for a new connection's first bytes. A peer writes as soon as it connects; this
 // is the longest first-read wait any accept site had before (the local key exchange's 10 s), so no peer
-// gets less time than it did. Only silent sockets wait it out. A variable so tests can shrink it.
-var sniffWait = 10 * time.Second
+// gets less time than it did. Only silent sockets wait it out.
+const sniffWait = 10 * time.Second
 
-// maxParkAge drops a peer-shaped connection that no window took in time. A variable so tests can shrink it.
-var maxParkAge = 60 * time.Second
+// maxParkAge drops a peer-shaped connection that no window took in time.
+const maxParkAge = 60 * time.Second
 
 const (
 	// maxSniffing caps connections read at once. Past it the accept loop waits, and new connections
@@ -55,26 +57,34 @@ type inboundListener struct {
 	closing   chan struct{} // closed by Close: the accept loop stops waiting for a sniff slot
 	drained   chan struct{} // closed when the accept loop has returned
 
-	mu       sync.Mutex
-	parked   []parkedConn
-	deadline time.Time
-	changed  chan struct{} // closed and replaced when parked, deadline or closed changes
-	stopping bool          // Close has begun: new arrivals are closed, not parked
-	closed   bool          // the socket is closed: Accept returns net.ErrClosed
+	mu         sync.Mutex
+	parked     []parkedConn
+	deadline   time.Time
+	changed    chan struct{} // closed and replaced when parked, deadline or closed changes
+	stopping   bool          // Close has begun: new arrivals are closed, not parked
+	roleSwap   bool          // a joiner waits for a creator's role-swap dial (acceptRoleSwap)
+	reverseLeg bool          // a creator may take a joiner's reverse leg (acceptReverseLegs)
+	closed     bool          // the socket is closed: Accept returns net.ErrClosed
 }
 
 type parkedConn struct {
-	c  net.Conn
-	at time.Time
+	c     net.Conn
+	at    time.Time
+	hello [5]byte // its first five bytes
 }
 
 // listenInbound opens kd's inbound listener with the scanner filter in front of it.
 func listenInbound(network, addr string) (net.Listener, error) {
+	return listenInboundFor(network, addr, sniffWait, maxParkAge)
+}
+
+// listenInboundFor is listenInbound with the sniff and park bounds given.
+func listenInboundFor(network, addr string, sniff, parkAge time.Duration) (net.Listener, error) {
 	ln, err := net.Listen(network, addr)
 	if err != nil {
 		return nil, err
 	}
-	l := &inboundListener{ln: ln.(*net.TCPListener), sniffing: make(chan struct{}, maxSniffing), sniffWait: sniffWait, parkAge: maxParkAge,
+	l := &inboundListener{ln: ln.(*net.TCPListener), sniffing: make(chan struct{}, maxSniffing), sniffWait: sniff, parkAge: parkAge,
 		closing: make(chan struct{}), drained: make(chan struct{}), changed: make(chan struct{})}
 	go l.drain()
 	return l, nil
@@ -220,12 +230,16 @@ func (l *inboundListener) sniff(c net.Conn) {
 		return
 	}
 	_ = c.SetReadDeadline(time.Time{})
-	l.park(&sniffedConn{Conn: c, head: append([]byte(nil), head[:]...)})
+	l.park(&sniffedConn{Conn: c, head: append([]byte(nil), head[:]...)}, head)
 }
 
-func (l *inboundListener) park(c net.Conn) {
+func (l *inboundListener) park(c net.Conn, head [5]byte) {
 	l.mu.Lock()
-	if l.stopping {
+	// A role swap or a reverse leg that nobody waits for is closed at once: the
+	// side that dialed goes on as before, and no later Accept (a reconnect, the
+	// next pairing) takes a stale one.
+	gated := (head == session.RoleSwapHello && !l.roleSwap) || (head == session.ReverseLegHello && !l.reverseLeg)
+	if l.stopping || gated {
 		l.mu.Unlock()
 		_ = c.Close()
 		return
@@ -235,7 +249,7 @@ func (l *inboundListener) park(c net.Conn) {
 		evicted = l.parked[0].c
 		l.parked = l.parked[1:]
 	}
-	l.parked = append(l.parked, parkedConn{c: c, at: time.Now()})
+	l.parked = append(l.parked, parkedConn{c: c, at: time.Now(), hello: head})
 	l.notifyLocked()
 	l.mu.Unlock()
 	if evicted != nil {
@@ -243,9 +257,47 @@ func (l *inboundListener) park(c net.Conn) {
 	}
 }
 
-// peerShaped reports whether five bytes can start one of the two exchanges a peer opens with: the PQC
-// handshake (a 4-byte big-endian length of at most 64 KiB, then its JSON object) or the local-mode key
-// exchange (bare JSON, session.ExchangePublicKeysLocal). HTTP, TLS, SSH, RDP and SMB probes fail it.
+// acceptRoleSwap opens the listener to role-swap dials (session.RoleSwapHello)
+// or closes it to them again. Closing also drops the ones parked, so a later
+// Accept never takes one.
+func (l *inboundListener) acceptRoleSwap(on bool) { l.openTo(session.RoleSwapHello, on) }
+
+// acceptReverseLegs opens the listener to reverse legs
+// (session.ReverseLegHello) or closes it to them again, as acceptRoleSwap does
+// for role swaps.
+func (l *inboundListener) acceptReverseLegs(on bool) { l.openTo(session.ReverseLegHello, on) }
+
+// openTo lets the connections that open with hello park (on), or closes the
+// listener to them again and drops the parked ones (off).
+func (l *inboundListener) openTo(hello [5]byte, on bool) {
+	var dropped []net.Conn
+	l.mu.Lock()
+	switch hello {
+	case session.RoleSwapHello:
+		l.roleSwap = on
+	case session.ReverseLegHello:
+		l.reverseLeg = on
+	}
+	if !on {
+		kept := l.parked[:0]
+		for _, p := range l.parked {
+			if p.hello == hello {
+				dropped = append(dropped, p.c)
+				continue
+			}
+			kept = append(kept, p)
+		}
+		l.parked = kept
+	}
+	l.mu.Unlock()
+	for _, c := range dropped {
+		_ = c.Close()
+	}
+}
+
+// peerShaped reports whether five bytes can start a peer's exchange: the PQC
+// handshake (a 4-byte length up to 64 KiB, then JSON), the local key exchange,
+// ReverseLegHello or RoleSwapHello. HTTP, TLS, SSH, RDP and SMB probes fail.
 func peerShaped(b [5]byte) bool {
 	switch b[0] {
 	case 0:
@@ -253,6 +305,8 @@ func peerShaped(b [5]byte) bool {
 		return n > 0 && n <= maxHandshakeLen && b[4] == '{'
 	case '{':
 		return b[1] == '"'
+	case 'K':
+		return b == session.ReverseLegHello || b == session.RoleSwapHello
 	}
 	return false
 }

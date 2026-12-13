@@ -10,18 +10,25 @@
 # cgofuse is compiled in like every other KeibiDrop binary and loads libfuse
 # with dlopen at mount time only, so the runtime stage ships no fuse library.
 
-FROM golang:1.26.9-bookworm AS build
+# Base images by digest (the multi-arch index), so a rebuild of the same tag
+# starts from the same bytes. Dependabot moves the tag and the digest together.
+FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS build
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libfuse-dev \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
+# go.mod replaces keibifs with the local folder, so its go.mod is needed
+# before the download.
 COPY go.mod go.sum ./
+COPY keibifs/go.mod ./keibifs/
 RUN go mod download
 
 COPY cmd ./cmd
 COPY pkg ./pkg
+COPY internal ./internal
+COPY keibifs ./keibifs
 COPY grpc_bindings ./grpc_bindings
 
 ARG VERSION=dev
@@ -31,7 +38,7 @@ RUN go build -trimpath -buildvcs=false \
       -ldflags="-s -w -X github.com/KeibiSoft/KeibiDrop/pkg/logic/common.Version=${VERSION} -X github.com/KeibiSoft/KeibiDrop/pkg/logic/common.CommitHash=${COMMIT}" \
       -o /out/kd ./cmd/kd
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \

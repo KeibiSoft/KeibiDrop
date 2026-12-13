@@ -12,7 +12,10 @@ import (
 	"sync/atomic"
 
 	bindings "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
+	"github.com/KeibiSoft/KeibiDrop/pkg/codec"
 	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // pullStreamFile downloads via the server-streaming StreamFile RPC. The server pushes
@@ -67,11 +70,42 @@ func (kd *KeibiDrop) pullStreamFile(
 				return ErrDownloadPaused
 			}
 			_ = bitmap.Save(bitmapPath)
+			// The sender aborts a stream when the file shrinks under it and
+			// refuses a resume offset past a shrunk file. Both mean the
+			// announced bytes are gone, not a link fault.
+			if c := status.Code(err); c == codes.Aborted || c == codes.OutOfRange {
+				logger.Warn("Download incomplete, the source changed (partial state preserved)", "rpc", err, "progress", bitmap.Progress())
+				return ErrIncompleteTransfer
+			}
 			logger.Error("Download failed (partial state preserved)", "error", err, "progress", bitmap.Progress())
 			return err
 		}
 
-		if _, err := f.WriteAt(resp.Data, int64(resp.Offset)); err != nil {
+		// Packed frames become the bytes the checks below read.
+		data, err := codec.Unpack(resp.Data, resp.Frames)
+		if err != nil {
+			_ = bitmap.Save(bitmapPath)
+			logger.Error("Download failed, a frame did not unpack (partial state preserved)", "offset", resp.Offset, "error", err, "progress", bitmap.Progress())
+			return err
+		}
+
+		// A frame inside the announced size must fill its chunk or the file's
+		// tail: a short frame comes from a file that shrank under the sender.
+		// Frames at or past the announced size come from a source that grew.
+		if resp.Offset < fileSize {
+			want := uint64(blockSize)
+			if resp.Offset+want > fileSize {
+				want = fileSize - resp.Offset
+			}
+			if resp.Offset%uint64(blockSize) != 0 || uint64(len(data)) < want {
+				_ = bitmap.Save(bitmapPath)
+				logger.Warn("Download incomplete, a frame did not fill its chunk (partial state preserved)",
+					"offset", resp.Offset, "bytes", len(data), "want", want, "progress", bitmap.Progress())
+				return ErrIncompleteTransfer
+			}
+		}
+
+		if _, err := f.WriteAt(data, int64(resp.Offset)); err != nil {
 			return fmt.Errorf("write at %d: %w", resp.Offset, err)
 		}
 
@@ -156,20 +190,26 @@ func (kd *KeibiDrop) pullParallelRead(
 					return
 				}
 
-				data, err := stream.Recv()
+				resp, err := stream.Recv()
 				if err != nil {
 					errCh <- fmt.Errorf("worker %d: recv chunk %d: %w", workerID, i, err)
 					cancel()
 					return
 				}
-
-				if uint64(len(data.Data)) != size {
-					errCh <- fmt.Errorf("worker %d: chunk %d: got %d bytes, expected %d", workerID, i, len(data.Data), size)
+				data, err := codec.Unpack(resp.Data, resp.Frames)
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d: unpack chunk %d: %w", workerID, i, err)
 					cancel()
 					return
 				}
 
-				if _, err := f.WriteAt(data.Data, int64(offset)); err != nil {
+				if uint64(len(data)) != size {
+					errCh <- fmt.Errorf("worker %d: chunk %d: got %d bytes, expected %d", workerID, i, len(data), size)
+					cancel()
+					return
+				}
+
+				if _, err := f.WriteAt(data, int64(offset)); err != nil {
 					errCh <- fmt.Errorf("worker %d: write chunk %d: %w", workerID, i, err)
 					cancel()
 					return

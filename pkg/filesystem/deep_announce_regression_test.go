@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 // announceTime is the fixed mtime every announcement in this file carries.

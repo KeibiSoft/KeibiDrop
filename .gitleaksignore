@@ -1,0 +1,7 @@
+# gitleaks findings that are not secrets, one fingerprint per line.
+# The log sanitizer test feeds a made-up relay token (0a1b2c3d..4e5f6a7b) and
+# checks that it comes out redacted. The first line covers a scan of the tree
+# (--no-git), the other two the history, where the line was line 41.
+pkg/logic/common/sanitize_logs_test.go:generic-api-key:42
+40f0d00675107d816908696ec0e806319abd0141:pkg/logic/common/sanitize_logs_test.go:generic-api-key:41
+72d140dc1125bfba9ceaa89284cc30f9d6632e75:pkg/logic/common/sanitize_logs_test.go:generic-api-key:41

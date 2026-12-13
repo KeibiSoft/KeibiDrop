@@ -10,9 +10,14 @@ import (
 )
 
 func IsFUSEPresent() bool {
+	if !buildCanMount {
+		slog.Info("FUSE not used: this build has no cgo, so it runs without a mount", "os", runtime.GOOS)
+		return false
+	}
 	slog.Warn("FUSE detection starting", "os", runtime.GOOS, "arch", runtime.GOARCH)
 
 	var result bool
+	var macHint string
 	switch runtime.GOOS {
 	case "windows":
 		// The WinFSP installer registers its DLL in System32 only with admin rights.
@@ -32,11 +37,7 @@ func IsFUSEPresent() bool {
 			}
 		}
 	case "darwin":
-		path1 := `/usr/local/lib/libfuse.dylib`
-		path2 := `/Library/Filesystems/macfuse.fs`
-		exists1, exists2 := exists(path1), exists(path2)
-		slog.Warn("FUSE darwin check", "path1", path1, "exists1", exists1, "path2", path2, "exists2", exists2)
-		result = exists1 || exists2
+		result, macHint = macBackend() // mac_darwin.go
 	case "linux":
 		found := findLinuxFUSE()
 		slog.Warn("FUSE linux check", "found", found)
@@ -47,10 +48,13 @@ func IsFUSEPresent() bool {
 	}
 
 	slog.Warn("FUSE detection result", "present", result)
+	if macHint != "" {
+		// On macOS 27 and later the hint can stand next to a working macFUSE
+		// mount: switching our module on is the better path.
+		slog.Warn(macHint)
+	}
 	if !result {
 		switch runtime.GOOS {
-		case "darwin":
-			slog.Warn("macFUSE not found. Install it for virtual folder support: https://macfuse.github.io/ or: brew install macfuse")
 		case "linux":
 			slog.Warn("FUSE not found. Install it for virtual folder support: sudo apt install fuse3 libfuse3-3 (Debian/Ubuntu) or sudo dnf install fuse3 fuse3-libs (Fedora)")
 		case "windows":

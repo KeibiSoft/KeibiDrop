@@ -9,6 +9,7 @@ package tests
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -376,6 +377,16 @@ func TestVuln_SchemaVersionForwardCompat(t *testing.T) {
 	_ = id.Fingerprint
 }
 
+// fakeCode returns a peer code (86 base64url characters of 64 bytes) per seed:
+// the address book refuses anything else since 0.6.0.
+func fakeCode(seed byte) string {
+	raw := make([]byte, 64)
+	for i := range raw {
+		raw[i] = seed + byte(i)
+	}
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
 // TestContacts_RoundTrip verifies the address book can be saved and reloaded
 // with fingerprints and names intact.
 func TestContacts_RoundTrip(t *testing.T) {
@@ -385,8 +396,8 @@ func TestContacts_RoundTrip(t *testing.T) {
 	ab1, err := identity.LoadAddressBook(tmp, src1)
 	require.NoError(t, err)
 
-	require.NoError(t, ab1.Add("Alice", "fingerprint-aaa"))
-	require.NoError(t, ab1.Add("Bob", "fingerprint-bbb"))
+	require.NoError(t, ab1.Add("Alice", fakeCode(1)))
+	require.NoError(t, ab1.Add("Bob", fakeCode(2)))
 	require.NoError(t, ab1.Save())
 
 	// Fresh source, fresh load.
@@ -396,11 +407,11 @@ func TestContacts_RoundTrip(t *testing.T) {
 
 	require.Equal(t, 2, ab2.Count(), "address book must contain 2 contacts after reload")
 
-	alice := ab2.Lookup("fingerprint-aaa")
+	alice := ab2.Lookup(fakeCode(1))
 	require.NotNil(t, alice, "Alice must be in the reloaded address book")
 	require.Equal(t, "Alice", alice.Name)
 
-	bob := ab2.Lookup("fingerprint-bbb")
+	bob := ab2.Lookup(fakeCode(2))
 	require.NotNil(t, bob, "Bob must be in the reloaded address book")
 	require.Equal(t, "Bob", bob.Name)
 }

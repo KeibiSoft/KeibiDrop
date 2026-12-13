@@ -23,7 +23,8 @@ import (
 	"github.com/KeibiSoft/KeibiDrop/pkg/identity"
 )
 
-const gatePeerFP = "FP-PEER-0001"
+// gatePeerFP is a real-shaped code: the address book refuses anything else.
+var gatePeerFP = peerCodeN(11)
 
 // presenceRelay is a relay whose /presence answers whatever present says.
 type presenceRelay struct {
@@ -59,7 +60,7 @@ func newPresenceKD(t *testing.T) (*KeibiDrop, *presenceRelay) {
 	kd := newBareKD()
 	kd.logger = testkit.DiscardLogger()
 	kd.AddressBook = ab
-	kd.Identity = &identity.DeviceIdentity{Fingerprint: "FP-SELF-0001"}
+	kd.Identity = &identity.DeviceIdentity{Fingerprint: peerCodeN(10)}
 	kd.RelayEndoint = u
 	kd.relayClient = &http.Client{Timeout: 2 * time.Second}
 	// The contact runs 0.4.9 or newer: its last handshake declared a cipher.
@@ -125,7 +126,7 @@ func TestPresenceGate_UnchangedCases(t *testing.T) {
 	t.Run("not a saved contact", func(t *testing.T) {
 		kd, rel := newPresenceKD(t)
 		rel.present.Store(false)
-		park, _ := kd.shouldParkBridgeLeg("FP-STRANGER")
+		park, _ := kd.shouldParkBridgeLeg(peerCodeN(12))
 		require.True(t, park, "a first-time peer is unchanged")
 		require.Zero(t, rel.gets.Load(), "and costs the relay nothing")
 	})

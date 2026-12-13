@@ -1,0 +1,76 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "keibidrop",
+  "title": "KeibiDrop",
+  "description": "Send files to a friend, copy your invite link and see the session, through the kd command that comes with KeibiDrop.",
+  "icon": "icon.png",
+  "author": "keibisoft",
+  "categories": [
+    "Productivity"
+  ],
+  "license": "MIT",
+  "platforms": [
+    "macOS"
+  ],
+  "commands": [
+    {
+      "name": "send-file",
+      "title": "Send File to Contact",
+      "subtitle": "KeibiDrop",
+      "description": "Send the files selected in Finder to one of your contacts. The friend accepts before anything moves.",
+      "mode": "view"
+    },
+    {
+      "name": "copy-invite-link",
+      "title": "Copy My Invite Link",
+      "subtitle": "KeibiDrop",
+      "description": "Copy a link a friend opens to connect with you. It works for seven days.",
+      "mode": "no-view"
+    },
+    {
+      "name": "session-status",
+      "title": "Session Status",
+      "subtitle": "KeibiDrop",
+      "description": "Who you are connected to, over which path, and what is moving.",
+      "mode": "view"
+    }
+  ],
+  "preferences": [
+    {
+      "name": "kdPath",
+      "title": "kd command",
+      "description": "Where the kd command is. Leave it empty to look in the usual places: Homebrew, /usr/local/bin and the app bundle.",
+      "type": "textfield",
+      "required": false,
+      "placeholder": "/usr/local/bin/kd"
+    },
+    {
+      "name": "kdSocket",
+      "title": "kd socket",
+      "description": "The daemon's socket, when it is not the default.",
+      "type": "textfield",
+      "required": false,
+      "placeholder": "/tmp/kd-alice.sock"
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "^2.10.1",
+    "@raycast/utils": "^2.3.3"
+  },
+  "devDependencies": {
+    "@raycast/eslint-config": "^2.2.0",
+    "@types/node": "26.6.5",
+    "@types/react": "19.3.0",
+    "eslint": "^9.0.0",
+    "prettier": "^3.9.10",
+    "typescript": "^6.0.3"
+  },
+  "scripts": {
+    "build": "ray build -e dist",
+    "dev": "ray develop",
+    "fix-lint": "ray lint --fix",
+    "lint": "ray lint",
+    "prepublishOnly": "echo \"\\n\\nIt seems like you are trying to publish the Raycast extension to npm.\\n\\nIf you did intend to publish it to npm, remove the \\`prepublishOnly\\` script and rerun \\`npm publish\\` again.\\nIf you wanted to publish it to the Raycast Store instead, use \\`npm run publish\\` instead.\\n\\n\" && exit 1",
+    "publish": "npx @raycast/api@latest publish"
+  }
+}

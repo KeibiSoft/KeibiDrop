@@ -34,7 +34,7 @@ func TestNoteSlowFetch_FreeLaneSaysItOncePerSession(t *testing.T) {
 }
 
 func TestNoteSlowFetch_SilentOffTheBridge(t *testing.T) {
-	for _, mode := range []string{"direct", "lan", ""} {
+	for _, mode := range []ConnMode{"direct", "lan", ""} {
 		kd, events := newFreeLaneKD(t)
 		kd.ConnectionMode = mode
 		kd.noteSlowFetch(10 * time.Second)

@@ -19,9 +19,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
 	"github.com/stretchr/testify/require"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 // panicSpy counts the panics recoverPanic turns into EIO.

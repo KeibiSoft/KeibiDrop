@@ -180,9 +180,10 @@ func (kd *KeibiDrop) watchMount(ctx context.Context, logger *slog.Logger, d moun
 	}
 }
 
-// mountFailedReason is why the folder could not be remounted, or "" while it
-// is mounted or a remount is still due.
-func (kd *KeibiDrop) mountFailedReason() string {
+// MountError is why the folder could not be mounted, or "" while it is
+// mounted or a mount is still due. kd status, kd mount-info and kd wait-mount
+// pass it on, so the reason reaches the person and not only the log.
+func (kd *KeibiDrop) MountError() string {
 	v, _ := kd.mountFailed.Load().(string)
 	return v
 }

@@ -23,8 +23,10 @@ import (
 	"time"
 
 	"github.com/KeibiSoft/KeibiDrop/cmd/internal/checkfuse"
+	"github.com/KeibiSoft/KeibiDrop/pkg/codec"
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 	"github.com/KeibiSoft/KeibiDrop/pkg/feedback"
+	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/KeibiSoft/KeibiDrop/pkg/logic/common"
 )
 
@@ -68,6 +70,10 @@ type peer struct {
 	kd  *common.KeibiDrop
 	cfg config.Config
 
+	// logFile is the log file that newPeer opened, or nil when the log goes to
+	// stderr. shutdown closes it.
+	logFile io.Closer
+
 	// shareRoot is the only directory kd_send_file may read from. Empty means
 	// sending is disabled.
 	shareRoot string
@@ -107,9 +113,11 @@ func newPeer(ctx context.Context) (*peer, error) {
 	// to stderr when there is none; writing to stdout would corrupt the
 	// protocol stream.
 	var logWriter io.Writer = os.Stderr
+	var logFile io.Closer
 	if cfg.LogFile != "" {
 		if f, err := config.OpenLogFile(cfg.LogFile); err == nil {
 			logWriter = f
+			logFile = f
 		}
 	}
 	logger := slog.New(slog.NewTextHandler(logWriter,
@@ -121,6 +129,9 @@ func newPeer(ctx context.Context) (*peer, error) {
 		cfg.InboundPort, cfg.OutboundPort, cfg.MountPath, cfg.SavePath,
 		cfg.PrefetchOnOpen, cfg.PushOnWrite)
 	if err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
 		return nil, fmt.Errorf("engine init: %w", err)
 	}
 	kd.Surface = "mcp" // names this MCP server's purchases
@@ -133,6 +144,7 @@ func newPeer(ctx context.Context) (*peer, error) {
 	kd.ShareReadOnly = cfg.ShareReadOnly
 	kd.MountReadOnly = cfg.MountReadOnly
 	kd.PreserveMetadata = cfg.PreserveMetadata
+	codec.SetEnabled(cfg.Compression) // packs for friends that decode, advertises the codecs
 	kd.StartThroughputSampler(ctx)
 
 	if !cfg.Incognito {
@@ -147,6 +159,7 @@ func newPeer(ctx context.Context) (*peer, error) {
 	p := &peer{
 		kd:        kd,
 		cfg:       cfg,
+		logFile:   logFile,
 		transfers: map[string]*transfer{},
 		events:    make(chan string, 128),
 	}
@@ -374,15 +387,27 @@ func (p *peer) sendTree(dir, remoteName string) (any, *toolError) {
 }
 
 // safeName rejects a peer-supplied name that would escape the save directory.
-// The name comes off the wire, so it is never trusted as a path.
+// The name comes off the wire, often from another OS, so one rule holds on
+// every OS: no absolute path in either OS's form (slash, backslash, drive
+// letter, UNC prefix) and no "..".
 func safeName(name string) *toolError {
 	if name == "" {
 		return toolErr(codeInvalidArgument, "name is required")
 	}
-	if filepath.IsAbs(name) || strings.Contains(name, "..") {
+	if filepath.IsAbs(name) || strings.Contains(name, "..") || strings.HasPrefix(name, "/") ||
+		strings.HasPrefix(name, `\`) || hasDriveLetter(name) {
 		return toolErr(codeForbidden, "refusing a name that escapes the save directory: %s", name)
 	}
 	return nil
+}
+
+// hasDriveLetter reports a Windows drive prefix such as "C:" or "c:\".
+func hasDriveLetter(name string) bool {
+	if len(name) < 2 || name[1] != ':' {
+		return false
+	}
+	c := name[0] | 0x20
+	return c >= 'a' && c <= 'z'
 }
 
 // --- Tools ---
@@ -428,6 +453,8 @@ func (h *handler) invoke(name string, args json.RawMessage) (any, *toolError) {
 		return p.disconnect()
 	case "kd_feedback":
 		return p.sendFeedback(args)
+	case "kdlink_send", "kdlink_read", "kdlink_wait", "kdlink_check":
+		return h.invokeKdlink(name, args)
 	default:
 		return nil, toolErr(codeUnsupported, "unknown tool: %s", name)
 	}
@@ -469,7 +496,7 @@ func (p *peer) code() string {
 
 func (p *peer) setup() (any, *toolError) {
 	mode := "on_demand"
-	hint := "The peer's files will be readable at mount_path; only the bytes you read cross the wire."
+	hint := "The peer's files will be readable at share_path; only the bytes you read cross the wire."
 	if !p.kd.IsFUSE {
 		mode = "copy"
 		hint = "FUSE is not available, so use kd_pull_file to copy a file before reading it. " +
@@ -489,6 +516,7 @@ func (p *peer) setup() (any, *toolError) {
 		"mode":         mode,
 		"fuse":         p.kd.IsFUSE,
 		"mount_path":   p.cfg.MountPath,
+		"share_path":   shareOf(p.kd.IsFUSE, p.cfg.MountPath),
 		"save_path":    p.cfg.SavePath,
 		"share_root":   sending,
 		"config_dir":   config.ConfigDir(),
@@ -697,7 +725,7 @@ func (p *peer) status() any {
 	connected := p.kd.IsRunning()
 	readAt := p.cfg.SavePath
 	if p.kd.IsFUSE && connected {
-		readAt = p.kd.ToMount
+		readAt = p.kd.SharePath()
 	}
 
 	p.kd.SyncTracker.LocalFilesMu.RLock()
@@ -721,6 +749,7 @@ func (p *peer) status() any {
 		"remote_files":       remoteN,
 		"fuse":               p.kd.IsFUSE,
 		"mount_path":         p.kd.ToMount,
+		"share_path":         p.kd.SharePath(),
 		"save_path":          p.cfg.SavePath,
 		"read_peer_files_at": readAt,
 		// Non-zero means the peer refused local changes, so this mount is
@@ -732,10 +761,13 @@ func (p *peer) status() any {
 		"session_state": st.State,
 		"state_text":    st.Text,
 		"mount_ready":   st.MountReady,
+		"mount_error":   st.MountError,
 		"throttled":     st.Throttled,
 		"disk_low":      st.DiskLow,
 		"in_bps":        st.RecvBps,
 		"out_bps":       st.SentBps,
+		// This clock minus the friend's in ms; null until measured.
+		"clock_skew_ms": st.ClockSkewMs,
 	}
 }
 
@@ -832,7 +864,10 @@ func (p *peer) pullFile(args json.RawMessage) (any, *toolError) {
 	}
 	_ = json.Unmarshal(args, &a)
 	name := strings.TrimSpace(a.Name)
-	if terr := safeName(name); terr != nil {
+	// A Teleport share lists its files from the share root with one leading
+	// slash ("/a.bin"); that slash is not an absolute path. The engine
+	// finds the file under either spelling.
+	if terr := safeName(strings.TrimPrefix(name, "/")); terr != nil {
 		return nil, terr
 	}
 	if !p.kd.IsRunning() {
@@ -935,8 +970,8 @@ func (p *peer) transferStatus(args json.RawMessage) (any, *toolError) {
 
 // Credit buys priority on the bridge, which is the relay-assisted path used
 // when two peers cannot reach each other directly. A peer with no credit still
-// transfers: bridged traffic falls to the free tier, which is slower only when
-// the bridge is under load. A direct connection never touches this.
+// transfers: bridged traffic falls to the free tier, where speed is capped and
+// shared when the bridge is busy. A direct connection never touches this.
 
 func (p *peer) credit() (any, *toolError) {
 	st := p.kd.TokensCreditStatus()
@@ -946,7 +981,7 @@ func (p *peer) credit() (any, *toolError) {
 		"buy_url":   st.BuyURL,
 		"packs":     p.kd.TokensSummaries(),
 		"applies_to": "bridged transfers only; a direct connection never spends credit, " +
-			"and with no credit bridged transfers use the free tier",
+			"and with no credit bridged transfers use the free tier, where speed is capped",
 	}
 	if st.Notice != "" {
 		out["notice"] = st.Notice
@@ -958,6 +993,10 @@ func (p *peer) credit() (any, *toolError) {
 			"paid":       b.Paid,
 			"contention": b.Contention,
 			"session_gb": b.SessionGB,
+			"capped":     b.Capped,
+		}
+		if b.Hint != "" {
+			out["hint"] = b.Hint
 		}
 	}
 	return out, nil
@@ -1173,6 +1212,10 @@ func (p *peer) shutdown() {
 	p.kd.NotifyDisconnect()
 	_ = p.kd.UnmountFilesystem()
 	p.kd.Shutdown()
+	// Close the log last, as kd does. Windows cannot delete an open file.
+	if p.logFile != nil {
+		_ = p.logFile.Close()
+	}
 }
 
 // classify maps an engine error to a stable tool error.
@@ -1227,4 +1270,13 @@ func fuseInstallHint() string {
 		return "Install WinFsp 2.2 or newer to enable the on-demand mount: https://winfsp.dev"
 	}
 	return "Install a FUSE provider to enable the on-demand mount."
+}
+
+// shareOf is the share folder for a configured mount path: where the peer's
+// files will be readable once FUSE mounts. "" with FUSE off.
+func shareOf(isFuse bool, mountPath string) string {
+	if !isFuse {
+		return ""
+	}
+	return filesystem.SharePath(mountPath)
 }

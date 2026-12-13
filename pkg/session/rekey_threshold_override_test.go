@@ -6,12 +6,12 @@
 
 package session
 
-import "testing"
+import (
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
+	"testing"
+)
 
 func TestApplyRekeyThresholdOverride(t *testing.T) {
-	origB, origM := RekeyBytesThreshold, RekeyMsgsThreshold
-	t.Cleanup(func() { RekeyBytesThreshold, RekeyMsgsThreshold = origB, origM })
-
 	cases := []struct {
 		name         string
 		inB, inM     uint64
@@ -24,13 +24,14 @@ func TestApplyRekeyThresholdOverride(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			RekeyBytesThreshold, RekeyMsgsThreshold = defaultRekeyBytes, defaultRekeyMsgs
+			testkit.Swap(t, RekeyBytesThreshold, defaultRekeyBytes)
+			testkit.Swap(t, RekeyMsgsThreshold, defaultRekeyMsgs)
 			gotB, gotM := ApplyRekeyThresholdOverride(tc.inB, tc.inM)
-			if gotB != tc.wantB || RekeyBytesThreshold != tc.wantB {
-				t.Errorf("bytes: got %d (var %d), want %d", gotB, RekeyBytesThreshold, tc.wantB)
+			if gotB != tc.wantB || RekeyBytesThreshold.Load() != tc.wantB {
+				t.Errorf("bytes: got %d (var %d), want %d", gotB, RekeyBytesThreshold.Load(), tc.wantB)
 			}
-			if gotM != tc.wantM || RekeyMsgsThreshold != tc.wantM {
-				t.Errorf("msgs: got %d (var %d), want %d", gotM, RekeyMsgsThreshold, tc.wantM)
+			if gotM != tc.wantM || RekeyMsgsThreshold.Load() != tc.wantM {
+				t.Errorf("msgs: got %d (var %d), want %d", gotM, RekeyMsgsThreshold.Load(), tc.wantM)
 			}
 		})
 	}

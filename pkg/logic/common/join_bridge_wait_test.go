@@ -24,7 +24,7 @@ import (
 // it takes the bridge. The joiner's leg must outlive that, plus one direct accept
 // window the creator may still be inside, or the two never meet on the bridge.
 func TestJoinBridgeWait_CoversTheCreatorsDoomedDirectDial(t *testing.T) {
-	require.GreaterOrEqual(t, joinBridgeWait, session.DirectDialTimeout+bridgeRoundWait,
+	require.GreaterOrEqual(t, joinBridgeWait, session.DirectDialTimeout+bridgeRoundWait.Load(),
 		"the joiner gives up before a creator with an open inbound can reach the bridge")
 }
 

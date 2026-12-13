@@ -71,9 +71,7 @@ func joinOnce(run func() error) func() error {
 func TestCreateRoom_SecondConnectWhileInFlightOpensNoSecondBridgeLeg(t *testing.T) {
 	// Long rounds, so the create returns on the cancel below and not on the
 	// round's own clock.
-	origWait := bridgeRoundWait
-	bridgeRoundWait = 10 * time.Second
-	defer func() { bridgeRoundWait = origWait }()
+	testkit.Swap(t, bridgeRoundWait, 10*time.Second)
 
 	creator, _ := rendezvousPair(t)
 	bridge := newTokenBridge(t, creator)
@@ -272,9 +270,7 @@ func otherPeerFingerprint(t *testing.T) string {
 // new peer. Left alone, the old create's later rounds hashed the new peer
 // into their bridge token and the old peer never paired.
 func TestAddPeerFingerprint_AnotherPeerDisplacesTheConnectInFlight(t *testing.T) {
-	origWait := bridgeRoundWait
-	bridgeRoundWait = 10 * time.Second
-	defer func() { bridgeRoundWait = origWait }()
+	testkit.Swap(t, bridgeRoundWait, 10*time.Second)
 
 	creator, _ := rendezvousPair(t)
 	bridge := newTokenBridge(t, creator)
@@ -305,9 +301,7 @@ func TestAddPeerFingerprint_AnotherPeerDisplacesTheConnectInFlight(t *testing.T)
 // The watchdog never displaces a person: its dial for its own contact is
 // refused while a connect to someone else runs, and that connect is untouched.
 func TestWatchdogDial_NeverDisplacesAPersonsConnect(t *testing.T) {
-	origWait := bridgeRoundWait
-	bridgeRoundWait = 10 * time.Second
-	defer func() { bridgeRoundWait = origWait }()
+	testkit.Swap(t, bridgeRoundWait, 10*time.Second)
 
 	creator, _ := rendezvousPair(t)
 	bridge := newTokenBridge(t, creator)
@@ -316,6 +310,15 @@ func TestWatchdogDial_NeverDisplacesAPersonsConnect(t *testing.T) {
 	kd.relayClient = http.DefaultClient
 	kd.markInboundBlocked()
 	person := creator.ExpectedPeerFingerprint
+
+	// The book is set before the create starts, which reads it on its own
+	// goroutine. It holds only the other contact, so the create acts as with no
+	// book.
+	other := otherPeerFingerprint(t)
+	ab, err := identity.LoadAddressBook(t.TempDir(), nil)
+	require.NoError(t, err)
+	require.NoError(t, ab.Add("box", other))
+	kd.AddressBook = ab
 
 	waitFirst := joinOnce(kd.CreateRoom)
 	t.Cleanup(func() {
@@ -326,14 +329,20 @@ func TestWatchdogDial_NeverDisplacesAPersonsConnect(t *testing.T) {
 	require.NoError(t, err)
 	defer leg.Close()
 
-	other := otherPeerFingerprint(t)
-	ab, err := identity.LoadAddressBook(t.TempDir(), nil)
-	require.NoError(t, err)
-	require.NoError(t, ab.Add("box", other))
-	kd.AddressBook = ab
-
 	require.ErrorIs(t, kd.watchdogDial(other), ErrConnectInProgress)
 	require.True(t, kd.connectInFlight.Load(), "the person's connect keeps its slot")
 	require.False(t, kd.connectAbortRequested(), "and was not cancelled")
 	require.Equal(t, person, kd.session.ExpectedPeerFingerprint, "and keeps its peer")
+}
+
+// Leaving or entering incognito while a connect runs is refused: the toggle
+// would swap the session and the address book under the create's reads.
+func TestToggleIncognito_RefusedWhileAConnectRuns(t *testing.T) {
+	kd := newBareKD()
+	kd.connectInFlight.Store(true)
+	for _, incognito := range []bool{false, true} {
+		fp, err := kd.ToggleIncognito(incognito, t.TempDir())
+		require.ErrorIs(t, err, ErrConnectInProgress, "incognito=%v", incognito)
+		require.Empty(t, fp)
+	}
 }

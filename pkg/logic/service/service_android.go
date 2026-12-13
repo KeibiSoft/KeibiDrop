@@ -22,6 +22,8 @@ import (
 	"time"
 
 	bindings "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
+	"github.com/KeibiSoft/KeibiDrop/internal/wallclock"
+	"github.com/KeibiSoft/KeibiDrop/pkg/codec"
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
@@ -47,6 +49,14 @@ type KeibidropServiceImpl struct {
 	SyncTracker  *synctracker.SyncTracker
 	OnEvent      func(string)
 	OnDisconnect func()
+	// OnTransferOffer receives a friend's transfer offer (0.6.0, send.go).
+	OnTransferOffer func(*bindings.TransferOfferRequest)
+	// PeerCodec is what this side may pack for the connected peer, derived from
+	// the handshake. Nil means raw frames.
+	PeerCodec func() codec.Policy
+	// OnSharedFileRead mirrors the desktop struct so the shared engine setup
+	// compiles for Android. The Android read handlers do not call it.
+	OnSharedFileRead func(name string)
 
 	// ShareReadOnly rejects every inbound mutation before it touches the
 	// tracker. Mirrors the desktop struct; DISCONNECT still passes.
@@ -328,6 +338,7 @@ func (kd *KeibidropServiceImpl) Read(stream bindings.KeibiService_ReadServer) er
 	var openedPath string
 	// Allocated on the first request. A stream that never reads costs no buffer.
 	var buf []byte
+	var packer *codec.Packer
 
 	for {
 		rec, err := stream.Recv()
@@ -341,6 +352,10 @@ func (kd *KeibidropServiceImpl) Read(stream bindings.KeibiService_ReadServer) er
 			}
 			if fh != nil {
 				fh.Close()
+			}
+			if peerCancelled(err) {
+				logger.Debug("Stream cancelled by peer", "error", err)
+				return nil
 			}
 			logger.Error("Failed to receive from stream", "error", err)
 			return status.Error(codes.Internal, "failed to receive read request")
@@ -370,6 +385,7 @@ func (kd *KeibidropServiceImpl) Read(stream bindings.KeibiService_ReadServer) er
 				return status.Error(codes.Internal, "error accessing file")
 			}
 			openedPath = rec.Path
+			packer = kd.packerFor(fh, rec.Path)
 		} else if openedPath != rec.Path {
 			fh.Close()
 			logger.Error("Multiple paths in same stream not supported", "requested", rec.Path)
@@ -398,8 +414,10 @@ func (kd *KeibidropServiceImpl) Read(stream bindings.KeibiService_ReadServer) er
 			return status.Error(codes.Internal, "error reading file")
 		}
 
+		data, frames := packer.Pack(buf[:n], readKind(size))
 		err = stream.Send(&bindings.ReadResponse{
-			Data: buf[:n],
+			Data:   data,
+			Frames: frames,
 		})
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -467,7 +485,7 @@ func (kd *KeibidropServiceImpl) ReadBatch(req *bindings.ReadBatchRequest, stream
 			}
 			continue
 		}
-		if err := kd.streamBatchFile(stream, p, realPath, buf, &sent); err != nil {
+		if err := kd.streamBatchFile(stream, p, realPath, buf, req.MaxFileBytes, &sent); err != nil {
 			return err
 		}
 		served++
@@ -479,7 +497,7 @@ func (kd *KeibidropServiceImpl) ReadBatch(req *bindings.ReadBatchRequest, stream
 // streamBatchFile sends one file as frames. A read failure sends an err_code
 // frame and returns nil so the batch continues; a Send failure returns the
 // error and kills the batch.
-func (kd *KeibidropServiceImpl) streamBatchFile(stream bindings.KeibiService_ReadBatchServer, path, realPath string, buf []byte, sent *uint64) error {
+func (kd *KeibidropServiceImpl) streamBatchFile(stream bindings.KeibiService_ReadBatchServer, path, realPath string, buf []byte, head uint64, sent *uint64) error {
 	fh, err := kd.openServeRead(realPath)
 	if err != nil {
 		return stream.Send(&bindings.ReadBatchResponse{Path: path, ErrCode: 2, FileDone: true})
@@ -493,18 +511,26 @@ func (kd *KeibidropServiceImpl) streamBatchFile(stream bindings.KeibiService_Rea
 	if total == 0 {
 		return stream.Send(&bindings.ReadBatchResponse{Path: path, FileDone: true})
 	}
+	// A head (max_file_bytes) is the first head bytes, file_done on the last.
+	limit := total
+	if head > 0 && head < total {
+		limit = head
+	}
+	packer := kd.packerFor(fh, path)
 	var offset uint64
-	for offset < total {
-		want := min(total-offset, uint64(len(buf)))
+	for offset < limit {
+		want := min(limit-offset, uint64(len(buf)))
 		n, rerr := fh.ReadAt(buf[:want], int64(offset))
 		if n > 0 {
 			end := offset + uint64(n)
+			data, frames := packer.Pack(buf[:n], codec.KindBatch)
 			if serr := stream.Send(&bindings.ReadBatchResponse{
 				Path:      path,
 				Offset:    offset,
-				Data:      buf[:n],
+				Data:      data,
+				Frames:    frames,
 				TotalSize: total,
-				FileDone:  end >= total,
+				FileDone:  end >= limit,
 			}); serr != nil {
 				return serr
 			}
@@ -512,7 +538,7 @@ func (kd *KeibidropServiceImpl) streamBatchFile(stream bindings.KeibiService_Rea
 			*sent += uint64(n)
 		}
 		if rerr != nil {
-			if errors.Is(rerr, io.EOF) && offset >= total {
+			if errors.Is(rerr, io.EOF) && offset >= limit {
 				return nil
 			}
 			return stream.Send(&bindings.ReadBatchResponse{Path: path, ErrCode: 2, FileDone: true})
@@ -558,9 +584,10 @@ func (kd *KeibidropServiceImpl) StreamFile(req *bindings.StreamFileRequest, stre
 		return status.Error(codes.Internal, "error stat file")
 	}
 	fileSize := uint64(finfo.Size())
+	packer := kd.packerFor(fh, req.Path)
 
-	// StreamFile sends at most BlockSize per frame; a larger buffer is waste.
-	buf := make([]byte, config.BlockSize)
+	// StreamFile sends at most BlockSize per frame, and never more than the file holds.
+	buf := make([]byte, streamBufSize(fileSize, req.StartOffset))
 	chunkSize := uint64(config.BlockSize)
 	offset := req.StartOffset
 
@@ -577,12 +604,18 @@ func (kd *KeibidropServiceImpl) StreamFile(req *bindings.StreamFileRequest, stre
 			logger.Error("Failed to read file", "offset", offset, "error", readErr)
 			return status.Error(codes.Internal, "error reading file")
 		}
-		if n == 0 {
-			break
+		// A short read inside the stream's starting size means the file shrank:
+		// abort, as a short frame and a clean end read as a complete file. The
+		// text reaches 0.5.x receivers as it is.
+		if uint64(n) < size {
+			logger.Warn("File shrank while it was being sent", "offset", offset, "read", n, "want", size)
+			return status.Error(codes.Aborted, "file changed while it was being sent")
 		}
 
+		data, frames := packer.Pack(buf[:n], codec.KindStream)
 		if sendErr := stream.Send(&bindings.StreamFileResponse{
-			Data:      buf[:n],
+			Data:      data,
+			Frames:    frames,
 			Offset:    offset,
 			TotalSize: fileSize,
 		}); sendErr != nil {
@@ -610,7 +643,7 @@ func (kd *KeibidropServiceImpl) Rekey(_ context.Context, req *bindings.RekeyRequ
 // Heartbeat responds to connection health checks.
 func (kd *KeibidropServiceImpl) Heartbeat(_ context.Context, req *bindings.HeartbeatRequest) (*bindings.HeartbeatResponse, error) {
 	return &bindings.HeartbeatResponse{
-		Timestamp:    uint64(time.Now().UnixNano()),
+		Timestamp:    uint64(wallclock.Now().UnixNano()), //nolint:gosec // G115: UnixNano is positive after 1970
 		ReqTimestamp: req.Timestamp,
 		Seq:          req.Seq,
 	}, nil

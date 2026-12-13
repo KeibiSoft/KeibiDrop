@@ -25,7 +25,7 @@ func (kd *KeibiDrop) paidLane() bool {
 // free lane it is the shared lane doing what it does: mark the session
 // throttled for the state line, and tell the person once per session.
 func (kd *KeibiDrop) noteSlowFetch(waited time.Duration) {
-	if kd.ConnectionMode != "bridge" || kd.paidLane() {
+	if kd.ConnectionMode != ModeBridge || kd.paidLane() {
 		return
 	}
 	kd.relayThrottled.Store(true)

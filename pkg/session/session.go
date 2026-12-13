@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -93,9 +94,34 @@ type Session struct {
 	OwnMixedLegs       bool
 	PeerInboundBlocked bool
 	PeerMixedLegs      bool
-	// PeerDeclaredCipher is true when the peer's last inbound flight carried
-	// the cipher field (0.4.9 and newer). Not on the wire.
-	PeerDeclaredCipher bool
+	// OwnReverseLeg (a joiner in local mode) offers a second dial when the
+	// creator cannot dial back; PeerReverseLeg is the creator's copy of the
+	// offer.
+	OwnReverseLeg  bool
+	PeerReverseLeg bool
+
+	// OwnName and OwnKind are this device's name and kind, sent in the
+	// handshake and inside the encrypted relay registration, never in a header.
+	// Empty omits them.
+	OwnName string
+	OwnKind string
+	// OwnBoot is this running instance's id, random at its start (NewBootID),
+	// sent in every handshake as Boot. The engine sets it with the name and
+	// kind.
+	OwnBoot string
+
+	// What the peer said about itself, from its registration, then its flight,
+	// which wins. PeerVersion is 1 for 0.5.x. Guarded by peerInfoMu: write with
+	// SetPeerInfo, read with PeerInfo and PeerHas.
+	peerInfoMu  sync.RWMutex
+	PeerVersion int
+	PeerCaps    []string
+	PeerName    string
+	PeerKind    string
+	// peerBoot is the peer's per-start id from its last inbound flight,
+	// cleaned; "" from a peer that sends none. Guarded by peerInfoMu
+	// (SetPeerBoot, PeerBoot).
+	peerBoot string
 
 	// OwnNoQUIC suppresses this side's QUIC control-channel seeds. A browser
 	// peer cannot be the far end of a relayed UDP room, and a desktop that
@@ -105,6 +131,15 @@ type Session struct {
 	// sets this and the desktop needs no new case. Phase 4 (WebTransport)
 	// removes it.
 	OwnNoQUIC bool
+
+	// Handshake counters, for a friend saved as a contact (the engine sets them
+	// from identity.AddressBook; nil for a session without one). HSCounterOut
+	// returns the value this side's next version-2 handshake carries, already
+	// saved, or 0 for a friend that is not saved. HSCounterIn checks a received
+	// value, and records it when commit is set, after the key confirmation; a
+	// friend that is not saved has no rule.
+	HSCounterOut func() (uint64, error)
+	HSCounterIn  func(ctr uint64, commit bool) error
 
 	// Internal timeout deadline
 	Deadline time.Time
@@ -230,6 +265,64 @@ func (s *Session) PeerFingerprint() string {
 	s.peerFPMu.RLock()
 	defer s.peerFPMu.RUnlock()
 	return s.ExpectedPeerFingerprint
+}
+
+// SetPeerInfo records what the peer said about itself, cleaned (see
+// CleanPeerName, CleanPeerKind). The inbound handshake and the relay lookup
+// call it; nothing else writes these fields.
+func (s *Session) SetPeerInfo(version int, caps []string, name, kind string) {
+	cleanCaps := cleanPeerCaps(caps)
+	cleanName := CleanPeerName(name)
+	cleanKind := CleanPeerKind(kind)
+	s.peerInfoMu.Lock()
+	s.PeerVersion = version
+	s.PeerCaps = cleanCaps
+	s.PeerName = cleanName
+	s.PeerKind = cleanKind
+	s.peerInfoMu.Unlock()
+}
+
+// SetPeerBoot records the peer's per-start id from its inbound flight, cleaned
+// (CleanPeerBoot). A reconnect's re-handshake overwrites it.
+func (s *Session) SetPeerBoot(boot string) {
+	clean := CleanPeerBoot(boot)
+	s.peerInfoMu.Lock()
+	s.peerBoot = clean
+	s.peerInfoMu.Unlock()
+}
+
+// PeerBoot returns the peer's per-start id, or "" when it sent none.
+func (s *Session) PeerBoot() string {
+	s.peerInfoMu.RLock()
+	defer s.peerInfoMu.RUnlock()
+	return s.peerBoot
+}
+
+// PeerInfo returns the peer's protocol version, capabilities (a copy), display
+// name and kind. Zero and empty before the peer has said anything.
+func (s *Session) PeerInfo() (version int, caps []string, name, kind string) {
+	s.peerInfoMu.RLock()
+	defer s.peerInfoMu.RUnlock()
+	caps = append([]string(nil), s.PeerCaps...)
+	return s.PeerVersion, caps, s.PeerName, s.PeerKind
+}
+
+// PeerHas reports whether the peer advertised the capability. False for a
+// 0.5.0 or 0.5.1 peer, which advertises none, and before any flight was read.
+// SetPeerCaps records the friend's protocol version and caps without touching
+// its name or kind: the Local key exchange knows only these.
+func (s *Session) SetPeerCaps(version int, caps []string) {
+	clean := cleanPeerCaps(caps)
+	s.peerInfoMu.Lock()
+	s.PeerVersion = version
+	s.PeerCaps = clean
+	s.peerInfoMu.Unlock()
+}
+
+func (s *Session) PeerHas(capability string) bool {
+	s.peerInfoMu.RLock()
+	defer s.peerInfoMu.RUnlock()
+	return capability != "" && slices.Contains(s.PeerCaps, capability)
 }
 
 // ResetOutboundCrypto clears the outbound shared key and negotiated cipher suite so a fresh

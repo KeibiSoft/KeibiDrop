@@ -2,7 +2,9 @@
 // headless UI tests (tests/ui.rs) can instantiate them without the engine.
 slint::include_modules!();
 
+pub mod answer;
 pub mod backdrop;
+pub mod sendqueue;
 
 use slint::ComponentHandle;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +26,11 @@ pub fn install_screen_backdrop(app: &MainWindow) {
     capture_blurred(app, &SCREEN_GENERATION, |bd, image| bd.set_screen(image));
 }
 
-fn capture_blurred(app: &MainWindow, generations: &'static AtomicU64, put: fn(&Backdrop, slint::Image)) {
+fn capture_blurred(
+    app: &MainWindow,
+    generations: &'static AtomicU64,
+    put: fn(&Backdrop, slint::Image),
+) {
     app.set_capturing(true);
     let shot = app.window().take_snapshot();
     app.set_capturing(false);
@@ -89,4 +95,18 @@ pub fn mark_row_downloading(list: &slint::ModelRc<FileInfo>, name: &str) -> bool
         }
     }
     false
+}
+
+/// Shows `card` on the request card, or hides it for None. A new request
+/// clears the last one's note and its pending answer.
+pub fn show_request(app: &MainWindow, card: Option<&answer::Waiting>) {
+    let (kind, key) = card.map(|w| w.what.parts()).unwrap_or(("", ""));
+    if app.get_request_kind() != kind || app.get_request_key() != key {
+        app.set_request_note(slint::SharedString::default());
+        app.set_request_busy(false);
+    }
+    app.set_request_kind(kind.into());
+    app.set_request_key(key.into());
+    app.set_request_title(card.map(|w| w.title.as_str()).unwrap_or("").into());
+    app.set_request_body(card.map(|w| w.body.as_str()).unwrap_or("").into());
 }

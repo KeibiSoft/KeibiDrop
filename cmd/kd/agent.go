@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/identity"
 	"github.com/KeibiSoft/KeibiDrop/pkg/logic/common"
 )
 
@@ -84,11 +85,17 @@ func classifyError(err error) string {
 		errors.Is(err, common.ErrNilPointer),
 		errors.Is(err, common.ErrNilFilesystem):
 		return codeNotConnected
-	case errors.Is(err, common.ErrTimeoutReached):
+	case errors.Is(err, common.ErrTimeoutReached),
+		errors.Is(err, common.ErrNoAnswer): // a send's friend did not take it in time
 		return codeTimeout
-	case errors.Is(err, common.ErrNotFound):
+	case errors.Is(err, common.ErrRelayNoInvites):
+		return codeUnsupported
+	case errors.Is(err, common.ErrNotFound),
+		errors.Is(err, common.ErrNoLocalTiebreak):
 		return codeNotFound
 	case errors.Is(err, common.ErrAlreadyRunning),
+		errors.Is(err, common.ErrConnectedElsewhere),
+		errors.Is(err, common.ErrFriendBusy),
 		errors.Is(err, common.ErrFilesystemAlreadyMounted):
 		return codeBusy
 	case errors.Is(err, common.ErrFingerprintMismatch),
@@ -96,6 +103,7 @@ func classifyError(err error) string {
 		errors.Is(err, common.ErrListenerNotOpen):
 		return codeRefused
 	case errors.Is(err, common.ErrInvalidLength),
+		errors.Is(err, identity.ErrCodeShape), errors.Is(err, identity.ErrCodeEmpty),
 		errors.Is(err, common.ErrInvalidFingerprint),
 		errors.Is(err, common.ErrEmptyFingerprint),
 		errors.Is(err, common.ErrInvalidIP):
@@ -332,9 +340,16 @@ func runBoundedConnect(kd *common.KeibiDrop, d time.Duration, connect func() err
 		return errCoded(codeBusy, "a connect is already in progress")
 	}
 
+	deadline := time.Now().Add(d)
+	var expired atomic.Bool
 	errCh := make(chan error, 1)
 	go func() {
 		err := connect()
+		// One rendezvous round gives up after about 70 s while the peer is not
+		// on the relay. --timeout covers the whole wait, so try again.
+		for errors.Is(err, common.ErrPeerNotOnRelay) && !expired.Load() && time.Until(deadline) > connectAbortGrace {
+			err = connect()
+		}
 		// Release the slot before the answer is read, so the next verb never sees busy.
 		kd.OpInProgress.Add(-1)
 		errCh <- err
@@ -351,9 +366,10 @@ func runBoundedConnect(kd *common.KeibiDrop, d time.Duration, connect func() err
 		return okResponse(map[string]string{
 			"status":  "connected",
 			"peer_ip": kd.PeerIPv6IP,
-			"mode":    kd.ConnectionMode,
+			"mode":    string(kd.ConnectionMode),
 		})
 	case <-timer.C:
+		expired.Store(true)
 		kd.NotifyDisconnect()
 		// The aborted connect hands its slot back once it wakes; wait for that,
 		// bounded, so a retry right after the timeout is not answered with busy.
@@ -400,7 +416,7 @@ func timeoutOrDefault(req Request, def time.Duration) time.Duration {
 
 // cmdMountInfo reports where the peer's files are readable on this machine and
 // whether that path is live yet. With FUSE on, an agent reads the peer's files
-// straight off mount_path and only the bytes it touches cross the wire; with
+// straight off share_path and only the bytes it touches cross the wire; with
 // FUSE off it must pull whole files into save_path first.
 func cmdMountInfo(kd *common.KeibiDrop) Response {
 	ready := false
@@ -415,17 +431,31 @@ func cmdMountInfo(kd *common.KeibiDrop) Response {
 		"fuse":       kd.IsFUSE,
 		"mode":       mode,
 		"mount_path": kd.ToMount,
+		"share_path": kd.SharePath(),
 		"save_path":  kd.ToSave,
 		"ready":      ready,
-		"note":       mountNote(kd.IsFUSE),
+		// Why the folder could not be mounted; "" while it is mounted or a
+		// mount is still due.
+		"mount_error": kd.MountError(),
+		"note":        mountNote(kd.IsFUSE),
 	})
 }
 
 func mountNote(isFUSE bool) string {
 	if isFUSE {
-		return "read the peer's files directly under mount_path; blocks stream on demand"
+		return "read the peer's files directly under share_path; blocks stream on demand"
 	}
 	return "FUSE is off: use pull-async to copy a file into save_path before reading it"
+}
+
+// mountNotReadyText is what wait-mount answers when it gives up: how long it
+// waited, and why the folder could not be mounted when the engine knows.
+func mountNotReadyText(waited time.Duration, reason string) string {
+	text := "mount not ready after " + waited.String()
+	if reason != "" {
+		text += ": " + reason
+	}
+	return text
 }
 
 // cmdWaitMount blocks until the mount is live or the deadline passes.
@@ -439,10 +469,11 @@ func cmdWaitMount(kd *common.KeibiDrop, d time.Duration) Response {
 			return okResponse(map[string]any{
 				"ready":      true,
 				"mount_path": kd.ToMount,
+				"share_path": kd.SharePath(),
 			})
 		}
 		if time.Now().After(deadline) {
-			return errCoded(codeTimeout, "mount not ready after "+d.String())
+			return errCoded(codeTimeout, mountNotReadyText(d, kd.MountError()))
 		}
 		time.Sleep(250 * time.Millisecond)
 	}

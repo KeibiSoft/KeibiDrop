@@ -15,7 +15,7 @@ import (
 	"path/filepath"
 	"syscall"
 
-	winfuse "github.com/winfsp/cgofuse/fuse"
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"golang.org/x/sys/unix"
 )
 

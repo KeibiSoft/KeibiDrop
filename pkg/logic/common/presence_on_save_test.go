@@ -40,11 +40,11 @@ func TestSaveCurrentPeerAsContact_PostsPresenceAtOnce(t *testing.T) {
 	require.NoError(t, err)
 
 	kd := newBareKD()
-	kd.Identity = &identity.DeviceIdentity{Fingerprint: "FP-SELF-0001"}
+	kd.Identity = &identity.DeviceIdentity{Fingerprint: peerCodeN(10)}
 	kd.AddressBook = ab
 	kd.RelayEndoint = relay
 	kd.relayClient = srv.Client()
-	kd.session = &session.Session{ExpectedPeerFingerprint: "FP-PEER-0002", PeerIsPersistent: true}
+	kd.session = &session.Session{ExpectedPeerFingerprint: peerCodeN(11), PeerIsPersistent: true}
 
 	require.NoError(t, kd.SaveCurrentPeerAsContact("box"))
 	require.Eventually(t, func() bool { return posts.Load() >= 1 },

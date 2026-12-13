@@ -89,12 +89,12 @@ func TestLastTransport_RecordsOnlySuccess(t *testing.T) {
 	if r.LastTransport() != "" {
 		t.Fatal("nothing reconnected yet")
 	}
-	_ = r.finishTransport(transportMixed, fmt.Errorf("failed"))
+	_ = r.finishTransport(TransportMixed, fmt.Errorf("failed"))
 	if r.LastTransport() != "" {
 		t.Fatal("a failed attempt records nothing")
 	}
-	_ = r.finishTransport(transportBridge, nil)
-	if r.LastTransport() != transportBridge {
+	_ = r.finishTransport(TransportBridge, nil)
+	if r.LastTransport() != TransportBridge {
 		t.Fatalf("LastTransport = %q, want bridge", r.LastTransport())
 	}
 }

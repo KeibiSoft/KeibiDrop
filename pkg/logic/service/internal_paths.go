@@ -17,12 +17,21 @@ var internalPathMarkers = []string{
 	".fseventuuid",
 	".DS_Store",
 	".kdbitmap",
+	".kd-case-probe-", // the probe that asks a folder whether it ignores case; gone within microseconds
+}
+
+// IsHostLocal reports a file that means something only on the host that wrote
+// it, so it never syncs: SQLite's WAL index "<db>-shm" is shared memory of one
+// host's SQLite processes. A suffix match: "my-shm-notes.txt" is a user file.
+func IsHostLocal(path string) bool {
+	return strings.HasSuffix(path, "-shm")
 }
 
 // IsInternalPath reports whether the path must never sync: FUSE hidden renames,
-// OS metadata, download bitmap sidecars, a file manager's trash folder.
+// OS metadata, download bitmap sidecars, a file manager's trash folder, files
+// that mean something only on one host.
 func IsInternalPath(path string) bool {
-	if types.IsOSTrashPath(path) {
+	if types.IsOSTrashPath(path) || IsHostLocal(path) {
 		return true
 	}
 	for _, m := range internalPathMarkers {

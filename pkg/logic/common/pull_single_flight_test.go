@@ -94,6 +94,7 @@ func newPullTestKD(t *testing.T, cli bindings.KeibiServiceClient, name string, s
 	kd.activeDownloads = make(map[string]context.CancelFunc)
 	kd.activeBitmaps = make(map[string]*filesystem.ChunkBitmap)
 	kd.dlRegistry = newDownloadRegistry("", nil)
+	kd.completed = newCompletedStore("", nil)
 	kd.session = &session.Session{GRPCClient: cli, ExpectedPeerFingerprint: "test-peer"}
 	return kd, filepath.Join(kd.ToSave, name), cancel
 }

@@ -22,6 +22,10 @@ type mdnsCandidate struct {
 	name string
 	port uint16
 	ipv4 net.IP
+	// displayName and kind come from the TXT record (0.6.0); read by the
+	// multicast browser, which the macOS build does not compile.
+	displayName string //nolint:unused // the multicast browser's field
+	kind        string //nolint:unused // the multicast browser's field
 }
 
 func (s *Service) mdnsRun(ctx context.Context) {
@@ -52,7 +56,12 @@ func (s *Service) mdnsRespond(ctx context.Context) {
 
 	hostname := mdnsHostname()
 	ourIPs := mdnsOurIPs()
-	responsePacket, _ := buildServiceResponse(s.name, hostname, uint16(s.port), firstIPv4(ourIPs), mdnsTTL)
+	// Built per answer, so a name set after Start rides the next one.
+	response := func(ttl uint32) []byte {
+		dn, kind := s.Identity()
+		packet, _ := buildServiceResponseTXT(s.name, hostname, uint16(s.port), firstIPv4(ourIPs), ttl, map[string]string{"name": dn, "kind": kind})
+		return packet
+	}
 
 	s.logger.Info("mDNS responder started", "hostname", hostname)
 
@@ -60,8 +69,7 @@ func (s *Service) mdnsRespond(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			goodbyePacket, _ := buildServiceResponse(s.name, hostname, uint16(s.port), firstIPv4(ourIPs), 0)
-			if goodbyePacket != nil {
+			if goodbyePacket := response(0); goodbyePacket != nil {
 				_, _ = sendConn.Write(goodbyePacket)
 			}
 			return
@@ -79,8 +87,10 @@ func (s *Service) mdnsRespond(ctx context.Context) {
 			continue
 		}
 
-		if msg.Header.Flags&dnsFlagQR == 0 && !isFromSelf(src, ourIPs) && hasKeibidropQuestion(msg) && responsePacket != nil {
-			_, _ = sendConn.Write(responsePacket)
+		if msg.Header.Flags&dnsFlagQR == 0 && !isFromSelf(src, ourIPs) && hasKeibidropQuestion(msg) {
+			if responsePacket := response(mdnsTTL); responsePacket != nil {
+				_, _ = sendConn.Write(responsePacket)
+			}
 		}
 	}
 }

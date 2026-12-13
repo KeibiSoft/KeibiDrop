@@ -14,8 +14,8 @@ import (
 	"syscall"
 	"testing"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 // TestGetattrStatMetaMu runs Getattr (which lstats then mutates remFile.stat in

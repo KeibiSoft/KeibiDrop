@@ -1,0 +1,76 @@
+# Dependabot: every manifest, weekly, minor and patch updates grouped into one
+# pull request per ecosystem, major ones one per PR. The github-actions entry
+# also moves the commit hashes the workflows pin.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directories:
+      - /
+      - /keibifs
+      - /scripts/wan/netbench
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+    open-pull-requests-limit: 3
+    groups:
+      go-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+    open-pull-requests-limit: 3
+    groups:
+      actions-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+  - package-ecosystem: cargo
+    directories:
+      - /rust
+      - /rust/explorer-command
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+    open-pull-requests-limit: 3
+    ignore:
+      # Held at =0.24.0: it must share Slint's copy of muda (rust/Cargo.toml).
+      - dependency-name: tray-icon
+    groups:
+      cargo-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+  - package-ecosystem: npm
+    directory: /integrations/raycast
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+    open-pull-requests-limit: 3
+    groups:
+      npm-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+  # The two Dockerfiles pin their base images by tag and digest.
+  - package-ecosystem: docker
+    directories:
+      - /docker
+      - /tests
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+    open-pull-requests-limit: 3
+    groups:
+      docker-minor-and-patch:
+        update-types:
+          - minor
+          - patch

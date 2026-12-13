@@ -21,7 +21,7 @@ import (
 // leg is still open and can be parked).
 type roundArrival struct {
 	conn net.Conn
-	via  string // "direct" or "bridge"
+	via  legVia
 	err  error
 }
 
@@ -88,11 +88,11 @@ func startDirectAcceptor(ln deadlineListener, arrivals chan<- roundArrival, wind
 		for {
 			c, err := ln.Accept()
 			if err != nil {
-				a.arrivals <- roundArrival{via: "direct", err: err}
+				a.arrivals <- roundArrival{via: viaDirect, err: err}
 				return
 			}
 			select {
-			case a.arrivals <- roundArrival{conn: c, via: "direct"}:
+			case a.arrivals <- roundArrival{conn: c, via: viaDirect}:
 			case <-a.quit:
 				_ = c.Close()
 				return
@@ -175,12 +175,12 @@ func (kd *KeibiDrop) watchBridgeLeg(logger *slog.Logger, holder *bridgeLegHolder
 	for attempt := 0; attempt < 2; attempt++ {
 		if leg == nil {
 			if !holder.open() {
-				arrivals <- roundArrival{via: "bridge", err: errRoundWon}
+				arrivals <- roundArrival{via: viaBridge, err: errRoundWon}
 				return
 			}
 			c, err := kd.dialBridgeDir("pair1", logger)
 			if err != nil {
-				arrivals <- roundArrival{via: "bridge", err: err}
+				arrivals <- roundArrival{via: viaBridge, err: err}
 				return
 			}
 			leg = c
@@ -190,16 +190,16 @@ func (kd *KeibiDrop) watchBridgeLeg(logger *slog.Logger, holder *bridgeLegHolder
 		pc := newPeekConn(leg)
 		if !holder.set(pc) {
 			_ = pc.Close() // Another leg won while we dialed.
-			arrivals <- roundArrival{via: "bridge", err: errRoundWon}
+			arrivals <- roundArrival{via: viaBridge, err: errRoundWon}
 			return
 		}
 		err := pc.peek(time.Until(deadline))
 		if err == nil {
-			arrivals <- roundArrival{conn: pc, via: "bridge"}
+			arrivals <- roundArrival{conn: pc, via: viaBridge}
 			return
 		}
 		if isTimeout(err) {
-			arrivals <- roundArrival{conn: pc, via: "bridge", err: err}
+			arrivals <- roundArrival{conn: pc, via: viaBridge, err: err}
 			return
 		}
 		// The bridge closed the room (it expires unpaired rooms) or the winner
@@ -218,5 +218,5 @@ func (kd *KeibiDrop) watchBridgeLeg(logger *slog.Logger, holder *bridgeLegHolder
 	if n%4 == 1 {
 		logger.Info("Bridge legs are expiring before a joiner arrives", "rounds_so_far", n)
 	}
-	arrivals <- roundArrival{via: "bridge", err: errors.New("bridge leg closed twice this round")}
+	arrivals <- roundArrival{via: viaBridge, err: errors.New("bridge leg closed twice this round")}
 }

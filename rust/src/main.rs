@@ -1,19 +1,26 @@
 mod bindings;
+mod login_item;
+mod notify;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod tray;
+mod urlopen;
 
 use copypasta::{ClipboardContext, ClipboardProvider};
+use serde::Deserialize;
 
 use env;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use keibidrop_rust::answer::{Answer, Queue, Waiting, NOT_WAITING};
+use keibidrop_rust::*; // ui.slint components (MainWindow), compiled in lib.rs
 use slint::winit_030::WinitWindowAccessor;
 #[allow(deprecated)]
 use slint::winit_030::WinitWindowEventResult;
-use keibidrop_rust::*; // ui.slint components (MainWindow), compiled in lib.rs
 
 // The engine builds the link, in pkg/logic/common. This file held its own copy
 // of the address and it pointed at a page the site does not serve.
@@ -30,6 +37,48 @@ fn invite_link(code: &str) -> String {
         let link = CStr::from_ptr(p).to_string_lossy().to_string();
         libc::free(p as *mut libc::c_void);
         link
+    }
+}
+
+/// An invite the engine made (common.Invite): the sheet shows the link or the
+/// code and when it expires.
+#[derive(Deserialize, Default)]
+struct CreatedInvite {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    invite_link: String,
+    #[serde(default)]
+    expires_at: String,
+}
+
+/// KD_InviteCreate: form "link" or "code", trust "mine" or "friend". The
+/// engine starts its wait for the answer. Err holds the engine's error.
+fn invite_create(form: &str, trust: &str) -> Result<CreatedInvite, String> {
+    let (Ok(f), Ok(t)) = (CString::new(form), CString::new(trust)) else {
+        return Err(String::new());
+    };
+    let inv: Option<CreatedInvite> = unsafe {
+        c_json(bindings::KD_InviteCreate(
+            f.as_ptr() as *mut i8,
+            t.as_ptr() as *mut i8,
+        ))
+    };
+    inv.ok_or_else(get_last_error_raw)
+}
+
+/// The number of open invites, for the sheet's "N invites open" line.
+fn refresh_open_invites(app: &MainWindow) {
+    let open: Vec<serde_json::Value> =
+        unsafe { c_json(bindings::KD_OpenInvites()) }.unwrap_or_default();
+    app.set_add_open_count(open.len() as i32);
+}
+
+/// "2026-12-09T20:55:01.5+02:00" becomes "2026-12-09 20:55".
+fn short_time(rfc3339: &str) -> String {
+    match (rfc3339.get(..10), rfc3339.get(11..16)) {
+        (Some(day), Some(time)) => format!("{day} {time}"),
+        _ => rfc3339.to_string(),
     }
 }
 
@@ -75,7 +124,12 @@ fn is_hidden_path(path: &str) -> bool {
 /// `path` under `base`, with "/" between its parts on every platform.
 fn slash_rel(path: &Path, base: &Path) -> Option<String> {
     let rel = path.strip_prefix(base).ok()?;
-    Some(rel.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/"))
+    Some(
+        rel.iter()
+            .map(|c| c.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
 }
 
 /// Returns true if a filename should be hidden from the UI.
@@ -125,8 +179,7 @@ fn scan_save_folder(save_path: &str, current_folder: &str) -> Vec<FileInfo> {
 
     let all_files = walkdir(base);
     let mut files: Vec<FileInfo> = Vec::new();
-    let mut seen_folders: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut seen_folders: std::collections::HashSet<String> = std::collections::HashSet::new();
     // "/" between parts on every platform, as in the peer's names: the
     // grouping below splits on it, and Windows gives "\".
     let rels: Vec<Option<String>> = all_files.iter().map(|p| slash_rel(p, base)).collect();
@@ -155,7 +208,11 @@ fn scan_save_folder(save_path: &str, current_folder: &str) -> Vec<FileInfo> {
             };
             if seen_folders.insert(full_folder.clone()) {
                 let prefix = format!("{}/", full_folder);
-                let child_count = rels.iter().flatten().filter(|r| r.starts_with(&prefix)).count();
+                let child_count = rels
+                    .iter()
+                    .flatten()
+                    .filter(|r| r.starts_with(&prefix))
+                    .count();
                 files.push(FileInfo {
                     name: slint::SharedString::from(subfolder),
                     label: slint::SharedString::from(subfolder),
@@ -173,9 +230,7 @@ fn scan_save_folder(save_path: &str, current_folder: &str) -> Vec<FileInfo> {
             continue;
         }
 
-        let size = std::fs::metadata(path)
-            .map(|m| m.len() as i32)
-            .unwrap_or(0);
+        let size = std::fs::metadata(path).map(|m| m.len() as i32).unwrap_or(0);
         let ftype = file_type_from_name(&relative);
 
         files.push(FileInfo {
@@ -332,7 +387,8 @@ fn start_file_watcher(
                 // Group by current folder: show items at this level,
                 // collapse subdirectories into folder cards
                 let mut files: Vec<FileInfo> = Vec::new();
-                let mut seen_folders: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut seen_folders: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
 
                 for (name, size) in all_names.iter() {
                     let name = name.clone();
@@ -355,7 +411,8 @@ fn start_file_watcher(
                         };
                         if seen_folders.insert(full_folder.clone()) {
                             // Count files in this subfolder
-                            let child_count = all_names.iter()
+                            let child_count = all_names
+                                .iter()
                                 .filter(|(n, _)| n.starts_with(&format!("{}/", full_folder)))
                                 .count();
                             files.push(FileInfo {
@@ -400,17 +457,26 @@ fn start_file_watcher(
                     } else {
                         // Not tracked in-session. A leftover ".kdbitmap" sidecar means
                         // an incomplete download (e.g. from a previous run), not saved.
-                        let (partial, already_saved) = *on_disk.entry(name.clone()).or_insert_with(|| {
-                            let local = format!("{}/{}", save_path, name);
-                            (Path::new(&format!("{}.kdbitmap", local)).exists(), Path::new(&local).exists())
-                        });
+                        let (partial, already_saved) =
+                            *on_disk.entry(name.clone()).or_insert_with(|| {
+                                let local = format!("{}/{}", save_path, name);
+                                (
+                                    Path::new(&format!("{}.kdbitmap", local)).exists(),
+                                    Path::new(&local).exists(),
+                                )
+                            });
                         if partial {
                             let c_name = CString::new(name.clone()).unwrap();
                             let prog = bindings::KD_GetDownloadProgress(c_name.as_ptr() as *mut i8);
                             let p = if prog >= 0 { prog as f32 / 100.0 } else { 0.0 };
                             (false, p, false, false)
                         } else {
-                            (false, if already_saved { 1.0 } else { 0.0 }, already_saved, false)
+                            (
+                                false,
+                                if already_saved { 1.0 } else { 0.0 },
+                                already_saved,
+                                false,
+                            )
                         }
                     };
 
@@ -451,7 +517,8 @@ fn start_file_watcher(
                             format!("{}/{}", folder, subfolder)
                         };
                         if seen_folders.insert(full_folder.clone()) {
-                            let child_count = local_names.iter()
+                            let child_count = local_names
+                                .iter()
                                 .filter(|n| n.starts_with(&format!("{}/", full_folder)))
                                 .count();
                             if taken.insert(subfolder.to_string()) {
@@ -525,8 +592,11 @@ fn start_file_watcher(
 fn is_fuse_present() -> bool {
     #[cfg(target_os = "macos")]
     {
-        Path::new("/usr/local/lib/libfuse.dylib").exists()
-            || Path::new("/Library/Filesystems/macfuse.fs").exists()
+        // Both halves of macFUSE: the library cgofuse loads and the file system
+        // bundle. A half-removed macFUSE keeps the bundle, and then every mount
+        // fails.
+        Path::new("/usr/local/lib/libfuse.2.dylib").exists()
+            && Path::new("/Library/Filesystems/macfuse.fs").exists()
     }
     #[cfg(target_os = "linux")]
     {
@@ -575,7 +645,10 @@ fn engine_start_message(raw: &str) -> String {
             raw
         );
     }
-    format!("The engine did not start ({}). Press Retry, or Quit and open KeibiDrop again.", raw)
+    format!(
+        "The engine did not start ({}). Press Retry, or Quit and open KeibiDrop again.",
+        raw
+    )
 }
 
 /// "12.3 MB/s in, 0.4 MB/s out", or empty while the link is idle.
@@ -617,6 +690,24 @@ unsafe fn config_auto_connect_peer() -> String {
     for line in blob.lines() {
         if let Some((key, val)) = line.split_once('=') {
             if key.trim() == "auto_connect_peer" {
+                return val.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+// Where the friend's files show: the engine's share_path (the share folder in
+// the mount). The app opens and shows it as given and never builds it itself.
+unsafe fn config_share_path() -> String {
+    let ptr = bindings::KD_GetConfig();
+    if ptr.is_null() {
+        return String::new();
+    }
+    let blob = CStr::from_ptr(ptr).to_string_lossy().to_string();
+    for line in blob.lines() {
+        if let Some((key, val)) = line.split_once('=') {
+            if key.trim() == "share_path" {
                 return val.trim().to_string();
             }
         }
@@ -695,7 +786,11 @@ unsafe fn decline_contact_offer() {
     }
     if let Some(path) = contact_offer_declined_path() {
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
             let _ = writeln!(f, "{}", fp);
         }
     }
@@ -708,13 +803,25 @@ unsafe fn load_contacts_model() -> std::rc::Rc<slint::VecModel<ContactInfo>> {
     for i in 0..count {
         let name_ptr = bindings::KD_GetContactName(i);
         let fp_ptr = bindings::KD_GetContactFingerprint(i);
-        let name = if name_ptr.is_null() { String::new() } else { CStr::from_ptr(name_ptr).to_string_lossy().to_string() };
-        let fp = if fp_ptr.is_null() { String::new() } else { CStr::from_ptr(fp_ptr).to_string_lossy().to_string() };
+        let name = if name_ptr.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(name_ptr).to_string_lossy().to_string()
+        };
+        let fp = if fp_ptr.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(fp_ptr).to_string_lossy().to_string()
+        };
         if !name.is_empty() {
             // Match the FULL fingerprint or the name, like ResolveContact.
-            let auto = !auto_peer.is_empty()
-                && (auto_peer == fp || auto_peer.eq_ignore_ascii_case(&name));
-            let truncated_fp = if fp.len() > 16 { format!("{}...", &fp[..16]) } else { fp.clone() };
+            let auto =
+                !auto_peer.is_empty() && (auto_peer == fp || auto_peer.eq_ignore_ascii_case(&name));
+            let truncated_fp = if fp.len() > 16 {
+                format!("{}...", &fp[..16])
+            } else {
+                fp.clone()
+            };
             contacts.push(ContactInfo {
                 name: slint::SharedString::from(name),
                 fingerprint: slint::SharedString::from(truncated_fp),
@@ -776,37 +883,21 @@ fn refresh_tokens_status(app: &MainWindow) {
     }
 }
 
-/// A system notification: Notification Center on macOS, a toast on Windows,
-/// the desktop notifier on Linux. Off the UI thread, and a failure is silent:
-/// the notifier is a courtesy, never a dependency.
+/// A system notification that only informs (notify.rs; the ones with
+/// buttons are notify::ask). Off the UI thread, a failure is silent: the
+/// notifier is a courtesy, never a dependency.
 fn system_notify(body: &str) {
-    let body = body.to_string();
-    std::thread::spawn(move || {
-        let _ = std::panic::catch_unwind(|| {
-            #[cfg(target_os = "macos")]
-            {
-                let script = format!(
-                    "display notification \"{}\" with title \"KeibiDrop\"",
-                    body.replace('\\', "\\\\").replace('\"', "\\\"")
-                );
-                let _ = Command::new("osascript").arg("-e").arg(&script).output();
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = notify_rust::Notification::new()
-                    .summary("KeibiDrop")
-                    .body(&body)
-                    .timeout(notify_rust::Timeout::Milliseconds(4000))
-                    .show();
-            }
-        });
-    });
+    notify::plain(body);
 }
 
 /// True at most once per `every` for the reminder called `name`, paced by a
 /// stamp file in the config directory so the pace survives restarts. With no
 /// config directory every call is due.
-fn reminder_due(cfg_dir: &Option<std::path::PathBuf>, name: &str, every: std::time::Duration) -> bool {
+fn reminder_due(
+    cfg_dir: &Option<std::path::PathBuf>,
+    name: &str,
+    every: std::time::Duration,
+) -> bool {
     let Some(dir) = cfg_dir else { return true };
     let stamp = dir.join(format!(".reminder_{}", name));
     if let Ok(modified) = std::fs::metadata(&stamp).and_then(|m| m.modified()) {
@@ -831,43 +922,703 @@ fn engine_state_text() -> String {
     }
 }
 
-// Registers whatever is in the peer code field and reports whether it took.
-// Add and Connect both call it, so pasting a code and pressing Connect is
-// enough; nobody has to find Add first.
-fn add_peer_code_from_field(app: &MainWindow) -> bool {
-    let peer_code_shared = app.get_peer_code();
-    let peer_code = peer_code_shared.as_str();
-    if peer_code.trim().is_empty() {
-        return false;
+/// What KD_InviteJoin learned about the other side (common.InviteOffer).
+#[derive(Deserialize, Default, Clone)]
+struct InviteOffer {
+    #[serde(default)]
+    fingerprint: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    safety_words: String,
+    /// The trust the invite asks for; the engine saves a friend either way.
+    #[serde(default)]
+    trust: String,
+    #[serde(default)]
+    full_code: bool,
+}
+
+/// The line under the code field for an invite: who and their safety words,
+/// and, when the invite asks to be one of the person's own devices, that it is
+/// saved as a friend. The desktop has no switch for that choice yet.
+fn invite_hint(who: &str, offer: &InviteOffer) -> String {
+    let mut hint = format!("Connect to {}. Safety words: {}.", who, offer.safety_words);
+    if offer.trust == "mine" {
+        hint.push_str(
+            " The invite asks to be one of your own devices; KeibiDrop saves it as a friend.",
+        );
     }
-    let is_local = app.get_local_mode();
-    let c_code = match CString::new(peer_code) {
-        Ok(c) => c,
-        Err(_) => {
-            app.set_peer_code_added(false);
-            app.set_peer_code_error(true);
-            return false;
-        }
+    hint
+}
+
+/// A request waiting for an answer (common.Request), the fields shown.
+#[derive(Deserialize, Default)]
+struct Request {
+    #[serde(default)]
+    fingerprint: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    safety_words: String,
+    #[serde(default)]
+    own_safety_words: String,
+    #[serde(default)]
+    files: Option<KnockFiles>,
+}
+
+/// The files a send request announces (common.KnockFiles).
+#[derive(Deserialize, Default)]
+struct KnockFiles {
+    #[serde(default)]
+    count: u64,
+    #[serde(default)]
+    bytes: u64,
+}
+
+/// A transfer offer in band (common.TransferOffer), the fields shown.
+#[derive(Deserialize, Default)]
+struct TransferOffer {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    from: String,
+    #[serde(default)]
+    from_name: String,
+    #[serde(default)]
+    count: u64,
+    #[serde(default)]
+    bytes: u64,
+    #[serde(default)]
+    accepted: bool,
+    #[serde(default)]
+    done: bool,
+}
+
+/// The offer waiting or in progress, if any.
+fn offer_now() -> Option<TransferOffer> {
+    unsafe { c_json(bindings::KD_Offer()) }
+}
+
+/// Reads and frees a JSON answer from the engine. None for NULL (the last
+/// error says why) and for a shape the struct does not accept.
+unsafe fn c_json<T: serde::de::DeserializeOwned>(p: *mut std::os::raw::c_char) -> Option<T> {
+    if p.is_null() {
+        return None;
+    }
+    let text = CStr::from_ptr(p).to_string_lossy().to_string();
+    libc::free(p as *mut libc::c_void);
+    serde_json::from_str(&text).ok()
+}
+
+/// The requests waiting for an answer, oldest first.
+fn requests() -> Vec<Request> {
+    unsafe { c_json(bindings::KD_Requests()).unwrap_or_default() }
+}
+
+/// The four safety words of a code, "" for what is not a code.
+fn safety_words(fp: &str) -> String {
+    let Ok(c) = CString::new(fp) else {
+        return String::new();
     };
-    let result = unsafe {
-        if is_local {
-            bindings::KD_SetPeerDirectAddress(c_code.as_ptr() as *mut i8)
+    unsafe {
+        let p = bindings::KD_SafetyWords(c.as_ptr() as *mut i8);
+        if p.is_null() {
+            return String::new();
+        }
+        let words = CStr::from_ptr(p).to_string_lossy().to_string();
+        libc::free(p as *mut libc::c_void);
+        words
+    }
+}
+
+/// The notification body of a connect request: both word sets, for the
+/// cross-check the person makes before accepting.
+fn connect_request_body(their: &str, yours: &str) -> String {
+    format!(
+        "Their words: {their}. Your words: {yours}. Accept only if their screen shows your words."
+    )
+}
+
+/// The four safety words of this device's own code: what the friend's screen
+/// must show before a request is accepted.
+fn own_safety_words() -> String {
+    let fp = unsafe {
+        let p = bindings::KD_Fingerprint();
+        if p.is_null() {
+            return String::new();
+        }
+        let fp = CStr::from_ptr(p).to_string_lossy().to_string();
+        libc::free(p as *mut libc::c_void);
+        fp
+    };
+    safety_words(&fp)
+}
+
+/// The name to show for the device behind fp: what it said about itself in
+/// its request, the offer's name, else its safety words. A label, never an
+/// identity: the safety words are the check.
+fn request_name(fp: &str) -> String {
+    if let Some(r) = requests().into_iter().find(|r| r.fingerprint == fp) {
+        if !r.name.is_empty() {
+            return r.name;
+        }
+    }
+    if let Some(o) = offer_now() {
+        if o.from == fp && !o.from_name.is_empty() {
+            return o.from_name;
+        }
+    }
+    let words = safety_words(fp);
+    if words.is_empty() {
+        "A friend".to_string()
+    } else {
+        words
+    }
+}
+
+/// What waits for an answer, as the request card shows it: the requests
+/// oldest first, then the offer that waits. An invite this device opened is
+/// answered on the join screen, not here.
+fn waiting_now() -> Vec<Waiting> {
+    const FILES_BODY: &str = "Accept to save them in your inbox folder.";
+    let mut out = Vec::new();
+    for r in requests() {
+        if r.fingerprint.is_empty() || r.source == "invite-join" {
+            continue;
+        }
+        let who = if !r.name.is_empty() {
+            r.name.clone()
+        } else if !r.safety_words.is_empty() {
+            r.safety_words.clone()
         } else {
-            bindings::KD_AddPeerFingerprint(c_code.as_ptr() as *mut i8)
-        }
+            "A friend".to_string()
+        };
+        let (title, body) = match &r.files {
+            Some(f) => (
+                format!("{who} wants to send {}", files_label(f.count, f.bytes)),
+                FILES_BODY.to_string(),
+            ),
+            None => {
+                let own = if r.own_safety_words.is_empty() {
+                    own_safety_words()
+                } else {
+                    r.own_safety_words.clone()
+                };
+                (
+                    format!("{who} wants to connect"),
+                    connect_request_body(&r.safety_words, &own),
+                )
+            }
+        };
+        out.push(Waiting {
+            what: Answer::Request(r.fingerprint),
+            title,
+            body,
+        });
+    }
+    if let Some(o) = offer_now().filter(|o| !o.accepted && !o.done && !o.id.is_empty()) {
+        let who = if o.from_name.is_empty() {
+            request_name(&o.from)
+        } else {
+            o.from_name.clone()
+        };
+        out.push(Waiting {
+            what: Answer::Offer(o.id),
+            title: format!("{who} is sending {}", files_label(o.count, o.bytes)),
+            body: FILES_BODY.to_string(),
+        });
+    }
+    out
+}
+
+/// Shows on the request card what waits now.
+fn refresh_request_card(app: &MainWindow, queue: &std::cell::RefCell<Queue>) {
+    let card = queue.borrow_mut().update(waiting_now());
+    show_request(app, card.as_ref());
+}
+
+/// "3 files (2.1 GB)", "1 file"; no size when none is known.
+fn files_label(count: u64, bytes: u64) -> String {
+    let files = if count == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{count} files")
     };
-    if result != 0 {
-        println!("Peer code rejected, error code: {}", result);
-        app.set_peer_code_added(false);
-        app.set_peer_code_error(true);
-        return false;
+    if bytes == 0 {
+        return files;
+    }
+    let size = if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1e9)
+    } else if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1e6)
+    } else {
+        format!("{} kB", bytes / 1000)
+    };
+    format!("{files} ({size})")
+}
+
+/// Answers what `what` names and nothing else: a request (a knock, an invite
+/// answer, a LAN tap) or an in-band offer. The notification buttons, the tray
+/// and the in-app card all end here.
+fn answer(weak: &slint::Weak<MainWindow>, what: Answer, accept: bool) {
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let Ok(key) = CString::new(what.parts().1) else {
+            return;
+        };
+        let res = unsafe {
+            match what {
+                Answer::Request(_) => {
+                    bindings::KD_AnswerRequest(key.as_ptr() as *mut i8, accept as i32)
+                }
+                Answer::Offer(_) => {
+                    bindings::KD_AnswerOffer(key.as_ptr() as *mut i8, accept as i32)
+                }
+            }
+        };
+        let words = match res {
+            0 if !accept => "Declined.".to_string(),
+            0 if matches!(what, Answer::Request(_)) => "Accepted. Connecting...".to_string(),
+            0 => "Accepted. The files go to your inbox folder.".to_string(),
+            1 => NOT_WAITING.to_string(),
+            _ => get_last_error(),
+        };
+        show_toast(&weak, &words);
+        if res == -1 {
+            // Refused, such as during a session with another friend: the
+            // card stays and says why.
+            let (kind, key) = what.parts();
+            let (kind, key) = (kind.to_string(), key.to_string());
+            let _ = weak.upgrade_in_event_loop(move |app| {
+                if app.get_request_kind() == kind.as_str() && app.get_request_key() == key.as_str()
+                {
+                    app.set_request_note(words.into());
+                    app.set_request_busy(false);
+                }
+            });
+        }
+    });
+}
+
+/// What the peer code field did when asked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resolved {
+    /// A direct address took at once.
+    Taken,
+    /// The field is empty, the address was refused, or a check already runs.
+    Refused,
+    /// The engine reads the code off the UI thread; the answer lands later.
+    Checking,
+}
+
+// Whether a KD_InviteJoin is in flight: Add and Connect wait for it.
+static CHECKING_CODE: AtomicBool = AtomicBool::new(false);
+
+// Whether the app is in Local mode, so a connect error names the next step
+// for the mode the person is in (humanize_error).
+static LOCAL_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Hands the peer code field to the engine, off the UI thread. An invite link
+/// or typed code shows its name and safety words, with its fingerprint in
+/// join_fp; `then_connect` presses Connect once the code took.
+fn resolve_peer_code(weak: &slint::Weak<MainWindow>, then_connect: bool) -> Resolved {
+    let Some(app) = weak.upgrade() else {
+        return Resolved::Refused;
+    };
+    let text = app.get_peer_code().trim().to_string();
+    if text.is_empty() {
+        return Resolved::Refused;
+    }
+    if app.get_local_mode() {
+        let taken = CString::new(text.as_str())
+            .map(|c| unsafe { bindings::KD_SetPeerDirectAddress(c.as_ptr() as *mut i8) } == 0)
+            .unwrap_or(false);
+        app.set_peer_code_added(taken);
+        app.set_peer_code_error(!taken);
+        app.set_peer_code_hint(slint::SharedString::default());
+        // Local mode has no Connect button, so Add or Enter on an address dials
+        // it, as a picked nearby device does. Pairing then works when discovery
+        // is blocked.
+        if taken && !then_connect {
+            app.invoke_join_room_pressed();
+        }
+        return if taken {
+            Resolved::Taken
+        } else {
+            Resolved::Refused
+        };
+    }
+    if CHECKING_CODE.swap(true, Ordering::SeqCst) {
+        return Resolved::Refused;
     }
     app.set_peer_code_error(false);
-    app.set_peer_code_added(true);
-    true
+    app.set_error_message(slint::SharedString::default());
+    app.set_status_message("Checking the code...".into());
+    let from_link = app.get_join_from_link();
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let result = match CString::new(text) {
+            Ok(c) => {
+                let p = unsafe { bindings::KD_InviteJoin(c.as_ptr() as *mut i8) };
+                if p.is_null() {
+                    Err(get_last_error())
+                } else {
+                    unsafe { c_json::<InviteOffer>(p) }.ok_or_else(|| {
+                        "The engine's answer could not be read. Try again.".to_string()
+                    })
+                }
+            }
+            Err(_) => Err(
+                "This is not a KeibiDrop code. Paste the code or the link your friend sent you."
+                    .to_string(),
+            ),
+        };
+        CHECKING_CODE.store(false, Ordering::SeqCst);
+        let _ = weak.upgrade_in_event_loop(move |app| {
+            app.set_status_message(slint::SharedString::default());
+            match result {
+                Ok(offer) => {
+                    app.set_peer_code_error(false);
+                    app.set_peer_code_added(true);
+                    let who = if offer.name.is_empty() {
+                        offer.safety_words.clone()
+                    } else {
+                        offer.name.clone()
+                    };
+                    let hint = if offer.full_code {
+                        app.set_join_fp(slint::SharedString::default());
+                        if offer.safety_words.is_empty() {
+                            String::new()
+                        } else {
+                            format!("Friend's code added. Safety words: {}.", offer.safety_words)
+                        }
+                    } else {
+                        app.set_join_fp(offer.fingerprint.as_str().into());
+                        invite_hint(&who, &offer)
+                    };
+                    app.set_peer_code_hint(hint.into());
+                    if from_link {
+                        app.set_status_message(
+                            "Opened from a link. Press Connect when you are ready.".into(),
+                        );
+                    }
+                    if then_connect {
+                        app.invoke_connect_pressed();
+                    }
+                }
+                Err(why) => {
+                    app.set_peer_code_added(false);
+                    app.set_peer_code_error(true);
+                    app.set_join_fp(slint::SharedString::default());
+                    app.set_peer_code_hint(why.as_str().into());
+                    app.set_error_message(why.into());
+                }
+            }
+        });
+    });
+    Resolved::Checking
+}
+
+/// The joiner's Connect for an invite: the engine posts the answer, saves the
+/// inviter with the proposed trust and connects in the background. A failure
+/// arrives as connect_status.
+fn accept_invite(weak: &slint::Weak<MainWindow>, fp: &str) {
+    if let Some(app) = weak.upgrade() {
+        app.set_error_message(slint::SharedString::default());
+        app.set_status_message("Connecting...".into());
+    }
+    let Ok(c_fp) = CString::new(fp) else {
+        return;
+    };
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        if unsafe { bindings::KD_AcceptRequest(c_fp.as_ptr() as *mut i8) } != 0 {
+            let why = get_last_error();
+            let _ = weak.upgrade_in_event_loop(move |app| {
+                app.set_status_message(slint::SharedString::default());
+                app.set_error_message(why.into());
+            });
+        }
+    });
+}
+
+/// Shows the window and brings it to the front: the tray's Open, a link, a
+/// second start, a tap on a notification.
+fn show_window(app: &MainWindow) {
+    let _ = app.show();
+    app.window().with_winit_window(|w| {
+        w.set_visible(true);
+        w.focus_window();
+    });
+}
+
+/// A link that reached the app from the OS handler or a second instance. With a
+/// session up or a connect in flight it waits until the person disconnects. A
+/// link never connects by itself.
+fn open_link(app: &MainWindow, url: &str) {
+    if urlopen::parse_join_link(url).is_none() {
+        println!("Ignored a link that is not an invite link.");
+        return;
+    }
+    show_window(app);
+    if app.get_current_screen() != 0 || app.get_room_action() != 0 {
+        app.set_join_pending_link(url.into());
+        show_toast(
+            &app.as_weak(),
+            "A link was opened. Disconnect first to use it.",
+        );
+        return;
+    }
+    apply_link(app, url);
+}
+
+/// Prefills the join screen from the link and reads the card.
+fn apply_link(app: &MainWindow, url: &str) {
+    app.set_join_pending_link(slint::SharedString::default());
+    app.set_peer_code(url.into());
+    app.set_peer_code_added(false);
+    app.set_peer_code_error(false);
+    app.set_join_fp(slint::SharedString::default());
+    app.set_peer_code_hint(slint::SharedString::default());
+    app.set_join_from_link(true);
+    resolve_peer_code(&app.as_weak(), false);
+}
+
+/// Forgets a code the person did not connect to: a pending invite is
+/// declined in the engine, a field filled from a link is cleared.
+fn drop_join(app: &MainWindow) {
+    let fp = app.get_join_fp().to_string();
+    if !fp.is_empty() {
+        if let Ok(c) = CString::new(fp) {
+            unsafe { bindings::KD_DeclineRequest(c.as_ptr() as *mut i8) };
+        }
+    }
+    app.set_join_fp(slint::SharedString::default());
+    app.set_peer_code_hint(slint::SharedString::default());
+    if app.get_join_from_link() {
+        app.set_join_from_link(false);
+        app.set_peer_code(slint::SharedString::default());
+        app.set_peer_code_added(false);
+        app.set_peer_code_error(false);
+    }
+}
+
+/// A message from the OS handler or a second instance: "show", or
+/// "open <link>".
+fn handle_message(app: &MainWindow, message: &str) {
+    if message.trim() == "quit" {
+        app.invoke_quit_app();
+        return;
+    }
+    match message.split_once(' ') {
+        Some(("open", url)) => open_link(app, url.trim()),
+        Some(("send", path)) => queue_send(app, path),
+        _ => show_window(app),
+    }
+}
+
+// ---- Send with KeibiDrop ------------------------------------------------
+
+use keibidrop_rust::sendqueue::{display_name, SendCollector};
+
+// The paths that arrived and wait for the one-second window, and the paths
+// the open dialog holds (the dialog shows names, the engine gets paths).
+static SEND_QUEUE: Mutex<Option<SendCollector>> = Mutex::new(None);
+static SEND_PATHS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn absolute_path(p: &str) -> String {
+    let path = Path::new(p);
+    if path.is_absolute() {
+        return p.to_string();
+    }
+    env::current_dir()
+        .map(|d| d.join(path).to_string_lossy().to_string())
+        .unwrap_or_else(|_| p.to_string())
+}
+
+/// A path from `--send`, a second instance or the Finder service: queued;
+/// the window shows at once, the dialog opens when the batch is complete.
+fn queue_send(app: &MainWindow, path: &str) {
+    if path.trim().is_empty() {
+        return;
+    }
+    let mut q = SEND_QUEUE.lock().unwrap();
+    q.get_or_insert_with(SendCollector::default)
+        .push(path, std::time::Instant::now());
+    show_window(app);
+}
+
+/// The collector's batch is due: the dialog opens with every queued name,
+/// or grows when it is already open.
+fn open_send_dialog(app: &MainWindow, paths: Vec<String>) {
+    let mut held = SEND_PATHS.lock().unwrap();
+    if !app.get_send_visible() {
+        held.clear();
+    }
+    for p in paths {
+        if !held.iter().any(|h| *h == p) {
+            held.push(p);
+        }
+    }
+    let names: Vec<slint::SharedString> = held
+        .iter()
+        .map(|p| slint::SharedString::from(display_name(p)))
+        .collect();
+    app.set_send_names(slint::ModelRc::new(slint::VecModel::from(names)));
+    if !app.get_send_visible() {
+        app.set_send_selected(-1);
+    }
+    app.set_send_visible(true);
+    show_window(app);
+}
+
+/// Send pressed: the paths go to the engine as one offer to the picked
+/// friend, off the UI thread (the engine connects to them first).
+fn send_to_friend(weak: &slint::Weak<MainWindow>, contact: &str) {
+    let paths: Vec<String> = SEND_PATHS.lock().unwrap().drain(..).collect();
+    if paths.is_empty() || contact.is_empty() {
+        return;
+    }
+    let count = paths.len();
+    let contact = contact.to_string();
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let json = serde_json::to_string(&paths).unwrap_or_else(|_| "[]".to_string());
+        let (Ok(c), Ok(j), Ok(note)) = (
+            CString::new(contact.clone()),
+            CString::new(json),
+            CString::new(""),
+        ) else {
+            return;
+        };
+        let rc = unsafe {
+            bindings::KD_Send(
+                c.as_ptr() as *mut i8,
+                j.as_ptr() as *mut i8,
+                note.as_ptr() as *mut i8,
+            )
+        };
+        let msg = if rc == 0 {
+            if count == 1 {
+                format!("Sending 1 file to {contact}.")
+            } else {
+                format!("Sending {count} files to {contact}.")
+            }
+        } else {
+            humanize_error(&get_last_error_raw())
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                show_toast(&app.as_weak(), &msg);
+            }
+        });
+    });
+}
+
+// ---- the update chip -----------------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct UpdateInfo {
+    #[serde(default)]
+    current: String,
+    #[serde(default)]
+    latest: String,
+    #[serde(default)]
+    newer: bool,
+    #[serde(default)]
+    download_url: String,
+    #[serde(default)]
+    hint: String,
+    #[serde(default)]
+    page: String,
+}
+
+// What the chip's click opens: the download for this platform, else the
+// release page beside the one-line hint.
+static UPDATE_LINKS: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+
+fn open_url(url: &str) {
+    if url.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("explorer").arg(url).spawn();
+}
+
+/// Asks the engine for the newest version off the UI thread: at start and
+/// every 24 h from the day's cache, now when the person pressed Check now.
+fn check_update(weak: &slint::Weak<MainWindow>, force: bool) {
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let info: Option<UpdateInfo> =
+            unsafe { c_json(bindings::KD_CheckUpdateJSON(if force { 1 } else { 0 })) };
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(app) = weak.upgrade() else { return };
+            match info {
+                Some(info) if info.newer => {
+                    println!("Update available: {}", info.latest);
+                    *UPDATE_LINKS.lock().unwrap() = (info.download_url.clone(), info.page.clone());
+                    app.set_update_hint(slint::SharedString::from(info.hint.as_str()));
+                    app.set_update_available(slint::SharedString::from(info.latest.as_str()));
+                }
+                Some(info) if force => {
+                    let v = if info.current.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", info.current)
+                    };
+                    show_toast(&app.as_weak(), &format!("You have the newest version{v}."));
+                }
+                None if force => show_toast(
+                    &app.as_weak(),
+                    "Could not reach keibidrop.com. Try again later.",
+                ),
+                _ => {}
+            }
+        });
+    });
+}
+
+// The newest toast. A toast's timer clears only its own text, never a newer
+// toast that replaced it.
+static TOAST_GEN: AtomicU64 = AtomicU64::new(0);
+
+// What the toast says after a click copied its text.
+const TOAST_COPIED: &str = "Copied to clipboard";
+
+/// Whether the app waits for a nearby device to tap it (KD_ListenLAN): Local
+/// mode, engine idle, no connect in progress, and the connect screen with its
+/// nearby list showing.
+fn should_listen_lan(engine_state: &str, screen: i32, room_action: i32, local_mode: bool) -> bool {
+    local_mode && engine_state == "idle" && screen == 0 && room_action == 0
+}
+
+/// How long a toast stays: about 2 s for a short line, longer for a long
+/// one such as an error, at most 8 s.
+fn toast_duration(msg: &str) -> std::time::Duration {
+    let chars = msg.chars().count() as u64;
+    std::time::Duration::from_millis((1500 + chars * 60).clamp(2000, 8000))
+}
+
+/// The text a click on the toast copies: the toast's own text, so a person can
+/// paste an error into a report. Nothing for an empty toast or for the copy's
+/// own confirmation.
+fn toast_copy_text(toast: &str) -> Option<String> {
+    let t = toast.trim();
+    if t.is_empty() || t == TOAST_COPIED {
+        return None;
+    }
+    Some(t.to_string())
 }
 
 fn show_toast(weak: &slint::Weak<MainWindow>, msg: &str) {
+    let gen = TOAST_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let w = weak.clone();
     let m = msg.to_string();
     let _ = slint::invoke_from_event_loop(move || {
@@ -876,9 +1627,13 @@ fn show_toast(weak: &slint::Weak<MainWindow>, msg: &str) {
         }
     });
     let w2 = weak.clone();
+    let stay = toast_duration(msg);
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(stay);
         let _ = slint::invoke_from_event_loop(move || {
+            if TOAST_GEN.load(Ordering::SeqCst) != gen {
+                return; // a newer toast keeps its own time
+            }
             if let Some(app) = w2.upgrade() {
                 app.set_toast_message(slint::SharedString::default());
             }
@@ -905,7 +1660,10 @@ impl AddingFiles {
                 let _ = weak.upgrade_in_event_loop(|app| app.set_adding_files(true));
             }
         }
-        AddingFiles { weak: weak.clone(), busy: busy.clone() }
+        AddingFiles {
+            weak: weak.clone(),
+            busy: busy.clone(),
+        }
     }
 }
 
@@ -926,14 +1684,19 @@ impl Drop for AddingFiles {
 /// a small screen means under her frame. Works in the screen's own scale
 /// (macOS, Windows and Linux report it alike).
 fn first_size(app: &MainWindow) {
-    let Some((system, screen)) = app
-        .window()
-        .with_winit_window(|w| (w.scale_factor() as f32, w.current_monitor().map(|m| m.size())))
-    else {
+    let Some((system, screen)) = app.window().with_winit_window(|w| {
+        (
+            w.scale_factor() as f32,
+            w.current_monitor().map(|m| m.size()),
+        )
+    }) else {
         return;
     };
     let theme = app.global::<Theme>();
-    let (w, h) = (theme.get_frame_width() * system, theme.get_frame_height() * system);
+    let (w, h) = (
+        theme.get_frame_width() * system,
+        theme.get_frame_height() * system,
+    );
     let zoom = match screen {
         Some(screen) => {
             let (sw, sh) = (screen.width as f32, screen.height as f32);
@@ -943,7 +1706,10 @@ fn first_size(app: &MainWindow) {
         }
         None => 1.0,
     };
-    app.window().set_size(slint::PhysicalSize::new((w * zoom).round() as u32, (h * zoom).round() as u32));
+    app.window().set_size(slint::PhysicalSize::new(
+        (w * zoom).round() as u32,
+        (h * zoom).round() as u32,
+    ));
     refit(app);
 }
 
@@ -963,9 +1729,10 @@ fn fit_zoom(app: &MainWindow, size: slint::winit_030::winit::dpi::PhysicalSize<u
         .max(theme.get_zoom_min());
     app.set_zoom(zoom);
     if (app.window().scale_factor() - system * zoom).abs() > 0.001 {
-        app.window().dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
-            scale_factor: system * zoom,
-        });
+        app.window()
+            .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+                scale_factor: system * zoom,
+            });
     }
 }
 
@@ -976,18 +1743,68 @@ fn refit(app: &MainWindow) {
     };
     fit_zoom(app, size);
     let scale = app.window().scale_factor();
-    app.window().dispatch_event(slint::platform::WindowEvent::Resized {
-        size: slint::LogicalSize::new(size.width as f32 / scale, size.height as f32 / scale),
-    });
+    app.window()
+        .dispatch_event(slint::platform::WindowEvent::Resized {
+            size: slint::LogicalSize::new(size.width as f32 / scale, size.height as f32 / scale),
+        });
 }
 
 fn humanize_error(msg: &str) -> String {
-    let lower = msg.to_lowercase();
-    if lower.contains("timeout") || lower.contains("timed out") {
+    humanize_error_in(msg, LOCAL_MODE.load(Ordering::Relaxed))
+}
+
+/// The engine's send_failed event in words: KD_Send returns before the
+/// engine has connected and offered, so a failure comes later as an event,
+/// for every caller of KD_Send.
+fn send_failed_message(why: &str, local: bool) -> String {
+    format!("The files were not sent: {}", humanize_error_in(why, local))
+}
+
+/// humanize_error for a known mode: in Local mode the friend is on the same
+/// network and presses no Connect, so the next step says that instead.
+fn humanize_error_in(msg: &str, local: bool) -> String {
+    // The engine prefixes the step it was in ("create-room: ..."); the
+    // sentence after it is what people read.
+    let plain = ["create-room: ", "join-room: ", "connect: ", "accept: "]
+        .iter()
+        .fold(msg.trim(), |m, p| m.strip_prefix(p).unwrap_or(m));
+    let lower = plain.to_lowercase();
+    // session.ErrPeerTooOld: "Your friend's KeibiDrop is older than 0.5.0;
+    // ask them to update." Everything from "Your friend's" on.
+    if let Some(i) = lower.find("older than") {
+        let start = lower[..i].rfind("your friend").unwrap_or(0);
+        return plain[start..].to_string();
+    }
+    // The other device went away while pairing: it ended the exchange
+    // (session.ErrPeerEndedPairing), or its connection closed or reset during
+    // the key exchange (Windows: "forcibly closed by the remote host").
+    if lower.contains("ended the pairing")
+        || (lower.contains("key exchange")
+            && (lower.contains("forcibly closed")
+                || lower.contains("connection reset")
+                || lower.contains("broken pipe")
+                || lower.contains("eof")))
+    {
+        return "The other device left before the pairing finished. Try again.".into();
+    }
+    // The other device picked another device (session.ErrPeerBusy): its own
+    // sentence, whatever step wraps it.
+    if lower.contains("connecting with someone else") {
+        return "The other device is connecting with someone else. Try again in a moment.".into();
+    }
+    // Windows words a timeout as "did not properly respond after a period of
+    // time".
+    if lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("did not properly respond")
+    {
+        if local {
+            return "Your friend didn't respond in time. Check that KeibiDrop is open on their device, in Local mode.".into();
+        }
         return "Your friend didn't respond in time. Check that they pressed Connect.".into();
     }
     if lower.contains("relay at full capacity") || lower.contains("relay at maximum capacity") {
-        return "Relay is busy. Try again in a minute, or switch to Local Network mode.".into();
+        return "Relay is busy. Try again in a minute, or use Local mode.".into();
     }
     if lower.contains("rate limit") {
         return "Too many attempts. Wait a few minutes and try again.".into();
@@ -1016,13 +1833,23 @@ fn humanize_error(msg: &str) -> String {
     if lower.contains("invalid session") {
         return "Session expired. Reconnect to continue.".into();
     }
-    if lower.contains("connection refused") || lower.contains("no route") {
+    // Windows: "the target machine actively refused it".
+    if lower.contains("connection refused")
+        || lower.contains("actively refused")
+        || lower.contains("no route")
+    {
+        if local {
+            return "Can't reach your friend. Check that KeibiDrop is open on their device and that you are on the same network.".into();
+        }
         return "Can't reach your friend. Check your internet connection or try Local mode.".into();
     }
     if lower.contains("invalid fingerprint") || lower.contains("invalid length") {
         return "Invalid code format. Check that you copied the full code.".into();
     }
-    if lower.contains("context canceled") || lower.contains("canceled") || lower.contains("cancelled") {
+    if lower.contains("context canceled")
+        || lower.contains("canceled")
+        || lower.contains("cancelled")
+    {
         return "Connection cancelled.".into();
     }
     // The screen shows no Cancel for a connect it did not start (the engine's
@@ -1030,7 +1857,15 @@ fn humanize_error(msg: &str) -> String {
     if lower.contains("already in progress") {
         return "Still finishing the last connection attempt. Try again in a moment.".into();
     }
-    msg.to_string()
+    // The engine's own sentences (invites, trust, the wizard) end with a
+    // period and say what to do next. Anything else gets the next step.
+    if plain.ends_with('.') {
+        return plain.to_string();
+    }
+    format!(
+        "{}. Try again. If it keeps happening, press Report problem.",
+        plain
+    )
 }
 
 /// Shared logic for Create Room / Join Room buttons.
@@ -1051,9 +1886,11 @@ fn connect_room(
         if let Some(app) = weak_pre.upgrade() {
             app.set_room_action(room_action_val);
             app.set_error_message(slint::SharedString::default());
-            app.set_status_message(slint::SharedString::from(
-                if create { "Creating room..." } else { "Joining room..." },
-            ));
+            app.set_status_message(slint::SharedString::from(if create {
+                "Creating room..."
+            } else {
+                "Joining room..."
+            }));
         }
     });
 
@@ -1086,7 +1923,14 @@ fn connect_room(
             "Room {} successfully",
             if create { "created" } else { "joined" }
         );
-        finish_connect_ui(weak, running, downloads, save_path, current_folder, target_screen);
+        finish_connect_ui(
+            weak,
+            running,
+            downloads,
+            save_path,
+            current_folder,
+            target_screen,
+        );
     });
 }
 
@@ -1124,7 +1968,10 @@ fn connect_room_auto(
             let remaining = total_secs - elapsed;
             let mins = remaining / 60;
             let secs = remaining % 60;
-            let msg = format!("Waiting for your friend... ({}:{:02} remaining)", mins, secs);
+            let msg = format!(
+                "Waiting for your friend... ({}:{:02} remaining)",
+                mins, secs
+            );
             let w = countdown_weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = w.upgrade() {
@@ -1156,7 +2003,14 @@ fn connect_room_auto(
         }
 
         println!("Connected successfully");
-        finish_connect_ui(weak, running, downloads, save_path, current_folder, target_screen);
+        finish_connect_ui(
+            weak,
+            running,
+            downloads,
+            save_path,
+            current_folder,
+            target_screen,
+        );
     });
 }
 
@@ -1175,7 +2029,13 @@ unsafe fn finish_connect_ui(
     // Wire health/reconnect events into the Go event channel.
     bindings::KD_SetupEventCallbacks();
     running.store(true, Ordering::Relaxed);
-    start_file_watcher(running.clone(), weak.clone(), downloads, save_path, current_folder);
+    start_file_watcher(
+        running.clone(),
+        weak.clone(),
+        downloads,
+        save_path,
+        current_folder,
+    );
 
     let peer_persistent = bindings::KD_IsPeerPersistent() != 0;
     let peer_already_contact = bindings::KD_IsPeerAlreadyContact() != 0;
@@ -1273,6 +2133,26 @@ fn main() {
         println!("keibidrop {}", v);
         return;
     }
+    // A login item starts the app with --hidden: the tray icon, no window.
+    let hidden_start = env::args().skip(1).any(|a| a == "--hidden");
+    // An invite link on the command line: Windows and Linux open a link this
+    // way; macOS sends an Apple Event instead (urlopen.rs).
+    let link_arg = env::args()
+        .skip(1)
+        .find(|a| urlopen::parse_join_link(a).is_some());
+    // "Send with KeibiDrop": every path after --send. Explorer and the Finder
+    // may start one process per item; the collector joins them.
+    let send_args: Vec<String> = {
+        let args: Vec<String> = env::args().skip(1).collect();
+        match args.iter().position(|a| a == "--send") {
+            Some(i) => args[i + 1..]
+                .iter()
+                .filter(|p| !p.starts_with("--") && !p.trim().is_empty())
+                .map(|p| absolute_path(p))
+                .collect(),
+            None => Vec::new(),
+        }
+    };
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
@@ -1341,6 +2221,35 @@ fn main() {
         }
         (!config_exists && !identity_exists, cfg_no_fuse, cfg_dir)
     };
+    // One instance per config folder: a second start hands its link, or just
+    // "show", to the running one and leaves.
+    if let Some(dir) = &cfg_dir {
+        let messages: Vec<String> = if !send_args.is_empty() {
+            send_args.iter().map(|p| format!("send {p}")).collect()
+        } else {
+            vec![match &link_arg {
+                Some(url) => format!("open {url}"),
+                None => "show".to_string(),
+            }]
+        };
+        if urlopen::hand_to_running_all(dir, &messages) {
+            println!("KeibiDrop is already running: handed over.");
+            return;
+        }
+        // Several starts at once (Explorer's one process per selected item):
+        // one takes the lock and starts, the others wait for its endpoint,
+        // hand their paths over and leave.
+        if !urlopen::claim_instance(dir) {
+            if urlopen::wait_and_hand(dir, &messages, std::time::Duration::from_secs(5)) {
+                println!("KeibiDrop is starting elsewhere: handed over.");
+                return;
+            }
+            if !urlopen::reclaim_instance(dir) {
+                println!("Another KeibiDrop is starting; this one leaves.");
+                return;
+            }
+        }
+    }
     let use_fuse = if first_run {
         let fuse = fuse_present && !no_fuse_env;
         unsafe {
@@ -1358,9 +2267,12 @@ fn main() {
     // The FUSE offer shows once ever: after the first successful save,
     // never again once the marker file exists.
     let reminder_dir = cfg_dir.clone();
-    let fuse_offer_marker = cfg_dir.map(|d| d.join(".fuse_offer_done"));
+    let fuse_offer_marker = cfg_dir.as_ref().map(|d| d.join(".fuse_offer_done"));
     let fuse_offer_pending = Arc::new(AtomicBool::new(
-        fuse_offer_marker.as_ref().map(|m| !m.exists()).unwrap_or(false),
+        fuse_offer_marker
+            .as_ref()
+            .map(|m| !m.exists())
+            .unwrap_or(false),
     ));
 
     // Local mode: direct LAN connection, skip relay
@@ -1383,8 +2295,7 @@ fn main() {
     let to_save_c = CString::new(to_save.clone()).unwrap();
 
     // Shared download state
-    let downloads: Arc<Mutex<HashMap<String, DownloadInfo>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let downloads: Arc<Mutex<HashMap<String, DownloadInfo>>> = Arc::new(Mutex::new(HashMap::new()));
 
     // Folder navigation state (shared with file watcher and callbacks)
     let current_folder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
@@ -1405,7 +2316,10 @@ fn main() {
         // as "the app is broken" (BUGS 18). Keep the cause for the connect screen.
         let engine_error = if result != 0 {
             let raw = get_last_error_raw();
-            eprintln!("Failed to initialize KeibiDrop, error code: {}: {}", result, raw);
+            eprintln!(
+                "Failed to initialize KeibiDrop, error code: {}: {}",
+                result, raw
+            );
             Some(engine_start_message(&raw))
         } else {
             None
@@ -1434,11 +2348,113 @@ fn main() {
             if let Ok(img) = image::load_from_memory(icon_bytes) {
                 let rgba = img.to_rgba8();
                 let (w, h) = rgba.dimensions();
-                if let Ok(icon) = slint::winit_030::winit::window::Icon::from_rgba(rgba.into_raw(), w, h) {
+                if let Ok(icon) =
+                    slint::winit_030::winit::window::Icon::from_rgba(rgba.into_raw(), w, h)
+                {
                     winit_win.set_window_icon(Some(icon));
                 }
             }
         });
+
+        // Links and second starts reach the window from any thread.
+        {
+            let weak = app.as_weak();
+            let deliver = move |message: String| {
+                let _ = weak.upgrade_in_event_loop(move |app| handle_message(&app, &message));
+            };
+            if let Some(dir) = &cfg_dir {
+                urlopen::serve(dir, deliver.clone());
+            }
+            #[cfg(target_os = "windows")]
+            {
+                // An installer's Restart Manager, or a logoff, asks the app to
+                // close through its windows: quit cleanly, as the tray's Quit.
+                urlopen::win::install_session_end(deliver.clone());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                // The Finder service's paths and Cmd+Q take the same route as
+                // a link; the Quit item exists once winit built the menu.
+                urlopen::mac::install_services(deliver.clone());
+                // The menu appears as the app finishes launching: try until the
+                // Quit item is rewired, ten seconds at most.
+                let quit_deliver = deliver.clone();
+                let quit_timer = std::rc::Rc::new(slint::Timer::default());
+                let quit_timer_stop = quit_timer.clone();
+                let tries = std::rc::Rc::new(std::cell::Cell::new(0));
+                quit_timer.start(
+                    slint::TimerMode::Repeated,
+                    std::time::Duration::from_millis(250),
+                    move || {
+                        tries.set(tries.get() + 1);
+                        if urlopen::mac::hook_quit(quit_deliver.clone()) || tries.get() > 40 {
+                            quit_timer_stop.stop();
+                        }
+                    },
+                );
+                std::mem::forget(quit_timer);
+                urlopen::mac::install(deliver);
+            }
+            #[cfg(not(target_os = "macos"))]
+            drop(deliver);
+        }
+        // The one-second join of "Send with KeibiDrop" paths: the dialog opens
+        // once the batch is complete, with the paths from argv first.
+        app.set_windows(cfg!(windows));
+        if env::var("KEIBIDROP_SEND_DIALOG")
+            .map(|v| v == "0")
+            .unwrap_or(false)
+        {
+            app.set_send_enabled(false);
+        }
+        // KEIBIDROP_VIEW=old starts in the old view (the chip switches it).
+        if env::var("KEIBIDROP_VIEW").map(|v| v == "old").unwrap_or(false) {
+            app.set_new_view(false);
+        }
+        for p in &send_args {
+            queue_send(&app, p);
+        }
+        let send_timer = slint::Timer::default();
+        {
+            let weak_send = app.as_weak();
+            send_timer.start(
+                slint::TimerMode::Repeated,
+                std::time::Duration::from_millis(200),
+                move || {
+                    let batch = {
+                        let mut q = SEND_QUEUE.lock().unwrap();
+                        match q.as_mut() {
+                            Some(c) if c.due(std::time::Instant::now()) => Some(c.take()),
+                            _ => None,
+                        }
+                    };
+                    if let (Some(paths), Some(app)) = (batch, weak_send.upgrade()) {
+                        open_send_dialog(&app, paths);
+                    }
+                },
+            );
+        }
+        {
+            let weak_confirm = app.as_weak();
+            app.on_send_confirm(move |contact| {
+                if let Some(app) = weak_confirm.upgrade() {
+                    app.set_send_visible(false);
+                    app.set_send_selected(-1);
+                }
+                send_to_friend(&weak_confirm, contact.as_str());
+            });
+            let weak_cancel = app.as_weak();
+            app.on_send_cancel(move || {
+                SEND_PATHS.lock().unwrap().clear();
+                if let Some(app) = weak_cancel.upgrade() {
+                    app.set_send_visible(false);
+                    app.set_send_selected(-1);
+                }
+            });
+        }
+        // Whether a tray icon exists: then the X and the close button hide the
+        // window and Quit lives in the tray menu.
+        let tray_present = std::rc::Rc::new(std::cell::Cell::new(false));
 
         app.set_my_code(slint::SharedString::from(my_fp.clone()));
         app.set_mount_path(slint::SharedString::from(to_mount.clone()));
@@ -1446,8 +2462,18 @@ fn main() {
             app.set_my_code(slint::SharedString::default());
             app.set_engine_error(slint::SharedString::from(msg.as_str()));
         }
-        app.on_engine_quit(|| std::process::exit(0));
-        app.on_engine_retry(|| {
+        let cfg_dir_quit = cfg_dir.clone();
+        app.on_engine_quit(move || {
+            if let Some(d) = &cfg_dir_quit {
+                urlopen::forget_endpoint(d);
+            }
+            std::process::exit(0)
+        });
+        let cfg_dir_retry = cfg_dir.clone();
+        app.on_engine_retry(move || {
+            if let Some(d) = &cfg_dir_retry {
+                urlopen::forget_endpoint(d);
+            }
             // A clean restart of this executable is the reliable retry: the engine
             // is not re-entrant after a failed start.
             if let Ok(exe) = env::current_exe() {
@@ -1516,14 +2542,19 @@ fn main() {
                 CStr::from_ptr(ptr).to_string_lossy().to_string()
             }
         };
-        println!("Link-local address: {}", local_addr);
+        println!("Local address to give a friend: {}", local_addr);
         app.set_local_mode(local_mode_env);
+        LOCAL_MODE.store(local_mode_env, Ordering::Relaxed);
         app.set_local_address(slint::SharedString::from(&local_addr));
         if local_mode_env {
             bindings::KD_SetLocalMode(1);
+            // The same as the toggle: discovery fills the nearby list, and the
+            // state poll starts the listen for a device that taps this one.
+            bindings::KD_StartDiscovery();
         }
         app.on_local_mode_toggled(move |enabled| {
             println!("Local mode toggled: {}", enabled);
+            LOCAL_MODE.store(enabled, Ordering::Relaxed);
             bindings::KD_SetLocalMode(if enabled { 1 } else { 0 });
             if enabled {
                 bindings::KD_StartDiscovery();
@@ -1532,9 +2563,11 @@ fn main() {
                     let name = CStr::from_ptr(name_ptr).to_string_lossy().to_string();
                     println!("Discovery name: {}", name);
                 }
-                // Don't auto-CreateRoom; wait until user taps a peer,
-                // then tiebreaker decides who creates and who joins.
+                // No CreateRoom here: the state poll runs KD_ListenLAN while
+                // the app is idle. A tap here ends that listen, and the
+                // tiebreaker picks who creates.
             } else {
+                bindings::KD_StopListenLAN();
                 bindings::KD_StopDiscovery();
             }
         });
@@ -1550,7 +2583,9 @@ fn main() {
                         if !app.get_local_mode() {
                             app.set_discovery_name(slint::SharedString::from(""));
                             let empty: Vec<DiscoveredPeer> = vec![];
-                            app.set_discovered_peers(slint::ModelRc::new(slint::VecModel::from(empty)));
+                            app.set_discovered_peers(slint::ModelRc::new(slint::VecModel::from(
+                                empty,
+                            )));
                             return;
                         }
                         let name_ptr = bindings::KD_GetDiscoveryName();
@@ -1565,8 +2600,12 @@ fn main() {
                             let a = bindings::KD_GetDiscoveredPeerAddr(i);
                             if !n.is_null() && !a.is_null() {
                                 peers.push(DiscoveredPeer {
-                                    name: slint::SharedString::from(CStr::from_ptr(n).to_string_lossy().as_ref()),
-                                    addr: slint::SharedString::from(CStr::from_ptr(a).to_string_lossy().as_ref()),
+                                    name: slint::SharedString::from(
+                                        CStr::from_ptr(n).to_string_lossy().as_ref(),
+                                    ),
+                                    addr: slint::SharedString::from(
+                                        CStr::from_ptr(a).to_string_lossy().as_ref(),
+                                    ),
                                 });
                             }
                         }
@@ -1576,10 +2615,13 @@ fn main() {
                         let shown = app.get_discovered_peers();
                         let same = slint::Model::row_count(&shown) == peers.len()
                             && peers.iter().enumerate().all(|(i, p)| {
-                                slint::Model::row_data(&shown, i).is_some_and(|s| s.name == p.name && s.addr == p.addr)
+                                slint::Model::row_data(&shown, i)
+                                    .is_some_and(|s| s.name == p.name && s.addr == p.addr)
                             });
                         if !same {
-                            app.set_discovered_peers(slint::ModelRc::new(slint::VecModel::from(peers)));
+                            app.set_discovered_peers(slint::ModelRc::new(slint::VecModel::from(
+                                peers,
+                            )));
                         }
                     }
                 });
@@ -1614,7 +2656,10 @@ fn main() {
                 if let Some(app) = weak_peer_sel.upgrade() {
                     app.set_peer_code(slint::SharedString::from(&addr));
                     if i_am_creator {
-                        println!("I'm creator (listener), invoking CreateRoom for {}", peer_name);
+                        println!(
+                            "I'm creator (listener), invoking CreateRoom for {}",
+                            peer_name
+                        );
                         app.invoke_create_room_pressed();
                     } else {
                         println!("I'm joiner, invoking JoinRoom to {}", peer_name);
@@ -1624,12 +2669,11 @@ fn main() {
             }
         });
 
-        // Handle Add: register peer fingerprint or direct address (local mode)
+        // Add: a full code, an invite link or a typed code (the engine tells
+        // them apart), or a direct address in local mode.
         let weak = app.as_weak();
         app.on_add_peer_code(move || {
-            if let Some(app) = weak.upgrade() {
-                add_peer_code_from_field(&app);
-            }
+            resolve_peer_code(&weak, false);
         });
 
         // Handle Copy: copy fingerprint or local address to clipboard
@@ -1647,11 +2691,28 @@ fn main() {
                 my_fp.clone()
             };
             match ctx.as_mut().map(|c| c.set_contents(text)) {
-                Some(Ok(())) => show_toast(&weak_toast_copy, "Copied to clipboard"),
+                Some(Ok(())) => show_toast(&weak_toast_copy, TOAST_COPIED),
                 _ => show_toast(
                     &weak_toast_copy,
                     "Could not copy. Select the code and copy it manually.",
                 ),
+            }
+        });
+
+        // A click on the toast copies its text (toast_copy_text), so a long
+        // error can be pasted into a report. Its own clipboard handle, as the
+        // invite link's below.
+        let weak_toast_click = app.as_weak();
+        let mut toast_ctx = ClipboardContext::new().ok();
+        app.on_toast_clicked(move || {
+            let Some(app) = weak_toast_click.upgrade() else {
+                return;
+            };
+            let Some(text) = toast_copy_text(&app.get_toast_message()) else {
+                return;
+            };
+            if let Some(Ok(())) = toast_ctx.as_mut().map(|c| c.set_contents(text)) {
+                show_toast(&weak_toast_click, TOAST_COPIED);
             }
         });
 
@@ -1693,6 +2754,94 @@ fn main() {
             }
         });
 
+        // The one-link invite sheet. The engine makes the invite and waits
+        // for the answer; it arrives as invite_answered, then a request card.
+        let weak_add = app.as_weak();
+        app.on_add_open(move || {
+            if let Some(app) = weak_add.upgrade() {
+                refresh_open_invites(&app);
+                app.set_add_visible(true);
+            }
+        });
+        let weak_make = app.as_weak();
+        let mut make_ctx = ClipboardContext::new().ok();
+        app.on_add_make(move |form, own| {
+            let Some(app) = weak_make.upgrade() else {
+                return;
+            };
+            let trust = if own { "mine" } else { "friend" };
+            let inv = match invite_create(form.as_str(), trust) {
+                Ok(inv) => inv,
+                Err(e) => {
+                    show_toast(&weak_make, &humanize_error(&e));
+                    return;
+                }
+            };
+            let is_code = form.as_str() == "code";
+            app.set_add_code(if is_code { inv.code.as_str() } else { "" }.into());
+            app.set_add_link(inv.invite_link.as_str().into());
+            app.set_add_expires(short_time(&inv.expires_at).into());
+            refresh_open_invites(&app);
+            if !is_code {
+                let copied = matches!(
+                    make_ctx.as_mut().map(|c| c.set_contents(inv.invite_link.clone())),
+                    Some(Ok(()))
+                );
+                show_toast(
+                    &weak_make,
+                    if copied {
+                        "Invite link copied. Send it in any chat."
+                    } else {
+                        "Could not copy. Select the link and copy it."
+                    },
+                );
+            }
+        });
+        let weak_copy_link = app.as_weak();
+        let mut copy_link_ctx = ClipboardContext::new().ok();
+        app.on_add_copy_link(move || {
+            let Some(app) = weak_copy_link.upgrade() else {
+                return;
+            };
+            let link = app.get_add_link().to_string();
+            if link.is_empty() {
+                show_toast(&weak_copy_link, "Press Copy link first.");
+                return;
+            }
+            if let Some(Ok(())) = copy_link_ctx.as_mut().map(|c| c.set_contents(link)) {
+                show_toast(&weak_copy_link, TOAST_COPIED);
+            }
+        });
+        let weak_cancel_inv = app.as_weak();
+        app.on_add_cancel_invites(move || {
+            if let Ok(all) = CString::new("") {
+                bindings::KD_InviteCancel(all.as_ptr() as *mut i8);
+            }
+            if let Some(app) = weak_cancel_inv.upgrade() {
+                app.set_add_link("".into());
+                app.set_add_code("".into());
+                app.set_add_expires("".into());
+                refresh_open_invites(&app);
+            }
+            show_toast(&weak_cancel_inv, "Invites cancelled. Their links and codes stop working.");
+        });
+        // A pasted code or link takes the code field's route: Add shows who
+        // sent it and the safety words, and Connect stays the person's press.
+        let weak_add_join = app.as_weak();
+        app.on_add_join(move |text| {
+            let Some(app) = weak_add_join.upgrade() else {
+                return;
+            };
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            app.set_add_visible(false);
+            app.set_peer_code(text.into());
+            app.set_peer_code_added(false);
+            app.invoke_add_peer_code();
+        });
+
         // Create/Join Room setup
         let watcher_running = Arc::new(AtomicBool::new(false));
         let disconnecting = Arc::new(AtomicBool::new(false));
@@ -1715,8 +2864,14 @@ fn main() {
         app.on_create_room_pressed(move || {
             // Read current FUSE mode at press time (user may have toggled)
             let screen = if let Some(app) = weak_create.upgrade() {
-                if app.get_fuse_mode() { 2 } else { 1 }
-            } else { 1 };
+                if app.get_fuse_mode() {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
             connect_room(
                 weak_create.clone(),
                 watcher_running_create.clone(),
@@ -1736,8 +2891,14 @@ fn main() {
         let current_folder_join = current_folder.clone();
         app.on_join_room_pressed(move || {
             let screen = if let Some(app) = weak_join.upgrade() {
-                if app.get_fuse_mode() { 2 } else { 1 }
-            } else { 1 };
+                if app.get_fuse_mode() {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
             connect_room(
                 weak_join.clone(),
                 watcher_running_join.clone(),
@@ -1756,19 +2917,28 @@ fn main() {
         let downloads_connect = downloads.clone();
         let save_path_connect = to_save.clone();
         app.on_connect_pressed(move || {
-            if let Some(app) = weak_connect.upgrade() {
-                if app.get_room_action() != 0 {
-                    return;
-                }
-                // Register the pasted code first. A bad code shows its error and
-                // nothing connects.
-                if !app.get_peer_code_added() && !add_peer_code_from_field(&app) {
-                    return;
-                }
+            let Some(app) = weak_connect.upgrade() else {
+                return;
+            };
+            if app.get_room_action() != 0 || CHECKING_CODE.load(Ordering::SeqCst) {
+                return;
             }
-            let screen = if let Some(app) = weak_connect.upgrade() {
-                if app.get_fuse_mode() { 2 } else { 1 }
-            } else { 1 };
+            // Register the pasted code first. The engine may need the relay for
+            // it, so the check presses Connect again once the code took; a bad
+            // code shows its sentence and nothing connects.
+            if !app.get_peer_code_added()
+                && resolve_peer_code(&weak_connect, true) != Resolved::Taken
+            {
+                return;
+            }
+            // An invite link or a typed code: the engine answers it and
+            // connects.
+            let join_fp = app.get_join_fp().to_string();
+            if !join_fp.is_empty() {
+                accept_invite(&weak_connect, &join_fp);
+                return;
+            }
+            let screen = if app.get_fuse_mode() { 2 } else { 1 };
             connect_room_auto(
                 weak_connect.clone(),
                 watcher_running_connect.clone(),
@@ -1792,6 +2962,7 @@ fn main() {
                 app.set_room_action(0);
                 app.set_status_message(slint::SharedString::default());
                 app.set_error_message(slint::SharedString::default());
+                drop_join(&app);
             }
             let weak_bg = weak_cancel.clone();
             std::thread::spawn(move || {
@@ -1815,9 +2986,11 @@ fn main() {
         app.on_disconnect_pressed(move || {
             // If downloads in progress and not yet confirmed, show warning instead
             if let Some(app) = weak_disconnect.upgrade() {
-                if app.get_any_downloading() && !disconnect_confirmed_inner.swap(false, Ordering::Relaxed) {
+                if app.get_any_downloading()
+                    && !disconnect_confirmed_inner.swap(false, Ordering::Relaxed)
+                {
                     app.set_status_message(slint::SharedString::from(
-                        "Download in progress. Press Disconnect again to confirm."
+                        "Download in progress. Press Disconnect again to confirm.",
                     ));
                     disconnect_confirmed_inner.store(true, Ordering::Relaxed);
                     return;
@@ -1834,6 +3007,7 @@ fn main() {
 
             // Update UI immediately (we're on the UI thread, no blocking)
             if let Some(app) = weak_disconnect.upgrade() {
+                drop_join(&app);
                 app.set_peer_code(slint::SharedString::default());
                 app.set_room_action(3); // "disconnecting", disables Create/Join buttons
                 app.set_status_message(slint::SharedString::from("Disconnecting..."));
@@ -1865,35 +3039,33 @@ fn main() {
                         if !app.get_incognito_mode() {
                             app.set_contacts(slint::ModelRc::from(load_contacts_model()));
                         }
+                        // A link that arrived during the session.
+                        let link = app.get_join_pending_link().to_string();
+                        if !link.is_empty() {
+                            apply_link(&app, &link);
+                        }
                     }
                 });
             });
         });
 
-        // Handle Open Folder (FUSE mode). Use the engine-resolved mount path from
+        // Handle Open Folder (FUSE mode). Open the engine's share_path from
         // KD_GetConfig (the single source of truth), not a re-derived env default:
         // opening "." (the working dir) instead of the real mount was a fresh-
-        // install bug. Fall back to TO_MOUNT_PATH only if the engine reported none.
-        let mount_path = {
-            let resolved = app.get_cfg_mount_path().to_string();
-            if resolved.is_empty() {
-                env::var("TO_MOUNT_PATH").unwrap_or_default()
-            } else {
-                resolved
-            }
-        };
+        // install bug.
+        let share_path = config_share_path();
         app.on_open_folder_pressed(move || {
-            if mount_path.is_empty() {
-                eprintln!("Open Folder: no mount path resolved from engine config");
+            if share_path.is_empty() {
+                eprintln!("Open Folder: no share path from the engine config");
                 return;
             }
-            println!("Opening folder: {}", mount_path);
+            println!("Opening folder: {}", share_path);
             #[cfg(target_os = "macos")]
-            let _ = Command::new("open").arg(&mount_path).spawn();
+            let _ = Command::new("open").arg(&share_path).spawn();
             #[cfg(target_os = "linux")]
-            let _ = Command::new("xdg-open").arg(&mount_path).spawn();
+            let _ = Command::new("xdg-open").arg(&share_path).spawn();
             #[cfg(target_os = "windows")]
-            let _ = Command::new("explorer").arg(&mount_path).spawn();
+            let _ = Command::new("explorer").arg(&share_path).spawn();
         });
 
         {
@@ -1946,7 +3118,9 @@ fn main() {
                     // its own name, as KD_AddFile names it.
                     let mut list = String::new();
                     for path in &paths {
-                        let Some(name) = path.file_name() else { continue };
+                        let Some(name) = path.file_name() else {
+                            continue;
+                        };
                         list.push_str(&list_escape(&path.to_string_lossy()));
                         list.push('\t');
                         list.push_str(&list_escape(&name.to_string_lossy()));
@@ -1955,7 +3129,12 @@ fn main() {
                     let c_list = CString::new(list.replace('\0', "")).unwrap_or_default();
                     let res = bindings::KD_AddFilesAs(c_list.as_ptr() as *mut i8);
                     if res < paths.len() as std::os::raw::c_int {
-                        eprintln!("Shared {} of {} picked files: {}", res.max(0), paths.len(), get_last_error());
+                        eprintln!(
+                            "Shared {} of {} picked files: {}",
+                            res.max(0),
+                            paths.len(),
+                            get_last_error()
+                        );
                     }
                     let count = res.max(0) as usize;
                     if count == 1 {
@@ -1988,8 +3167,6 @@ fn main() {
                     return;
                 }
             }
-
-            
 
             // Mark as downloading
             {
@@ -2173,7 +3350,10 @@ fn main() {
                 std::thread::spawn(move || {
                     let c_n = CString::new(n.clone()).unwrap();
                     let c_p = CString::new(local_path.clone()).unwrap();
-                    let res = bindings::KD_SaveFileByName(c_n.as_ptr() as *mut i8, c_p.as_ptr() as *mut i8);
+                    let res = bindings::KD_SaveFileByName(
+                        c_n.as_ptr() as *mut i8,
+                        c_p.as_ptr() as *mut i8,
+                    );
                     let mut dl = dl_clone.lock().unwrap();
                     if let Some(info) = dl.get_mut(&n) {
                         info.downloading = false;
@@ -2189,19 +3369,134 @@ fn main() {
             }
         });
 
-        // Handle Exit: notify peer + clean shutdown
+        // The header X: with a tray icon it hides the window and the app
+        // keeps running; without one it quits, as the window's close button.
         let weak_exit = app.as_weak();
+        let tray_present_exit = tray_present.clone();
         app.on_exit_pressed(move || {
-            println!("Exit pressed, shutting down...");
+            let Some(app) = weak_exit.upgrade() else {
+                return;
+            };
+            if tray_present_exit.get() {
+                let _ = app.hide();
+                return;
+            }
+            app.invoke_quit_app();
+        });
+
+        // Quit (the tray menu, the X without a tray): tell the peer, unmount,
+        // stop the engine, end the event loop.
+        let weak_quit = app.as_weak();
+        let cfg_dir_quit = cfg_dir.clone();
+        app.on_quit_app(move || {
+            println!("Quit, shutting down...");
             // The window goes first: the teardown below may wait for a
             // connect in flight to end, and nobody should watch it do that.
-            if let Some(app) = weak_exit.upgrade() {
+            if let Some(app) = weak_quit.upgrade() {
                 let _ = app.hide();
+            }
+            if let Some(d) = &cfg_dir_quit {
+                urlopen::forget_endpoint(d);
             }
             bindings::KD_UnmountFilesystem();
             bindings::KD_Disconnect();
             bindings::KD_Stop();
+            let _ = slint::quit_event_loop();
         });
+
+        // The window's close button: hide with a tray icon, quit without.
+        let tray_present_close = tray_present.clone();
+        app.window().on_close_requested(move || {
+            if !tray_present_close.get() {
+                let _ = slint::quit_event_loop();
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+
+        // Start at login is off unless the person turns it on. The OS entry is
+        // the state.
+        app.set_cfg_login_item(login_item::is_on());
+        let weak_login = app.as_weak();
+        app.on_login_item_toggled(move |on| {
+            if let Err(why) = login_item::set(on) {
+                if let Some(app) = weak_login.upgrade() {
+                    app.set_cfg_login_item(!on);
+                }
+                show_toast(
+                    &weak_login,
+                    &format!("Could not change Start at login: {why}."),
+                );
+            }
+        });
+
+        // A request answered from the card or a notification button.
+        let weak_answer = app.as_weak();
+        app.on_answer_request(move |kind, key, accept| {
+            if let Some(what) = Answer::from_parts(&kind, &key) {
+                answer(&weak_answer, what, accept);
+            }
+        });
+        {
+            let weak_a = app.as_weak();
+            let weak_o = app.as_weak();
+            notify::init(
+                move |what, accept| answer(&weak_a, what, accept),
+                move || {
+                    let _ = weak_o.upgrade_in_event_loop(|app| show_window(&app));
+                },
+            );
+        }
+
+        // The tray icon, made once the event loop runs (macOS shows nothing
+        // for one made before). Its Open and Quit reach the window through
+        // the event loop.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let tray_slot: std::rc::Rc<std::cell::RefCell<Option<tray::Tray>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let weak_tray = app.as_weak();
+            let slot = tray_slot.clone();
+            let present = tray_present.clone();
+            slint::Timer::single_shot(std::time::Duration::from_millis(0), move || {
+                let weak_act = weak_tray.clone();
+                let built = tray::build(move |action| {
+                    let w = weak_act.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = w.upgrade() {
+                            match action {
+                                tray::Action::Open => show_window(&app),
+                                tray::Action::Quit => app.invoke_quit_app(),
+                                // The same path as the notification buttons and
+                                // the in-app card.
+                                tray::Action::Answer(what, accept) => {
+                                    answer(&app.as_weak(), what, accept)
+                                }
+                            }
+                        }
+                    });
+                });
+                match built {
+                    Some(t) => {
+                        *slot.borrow_mut() = Some(t);
+                        present.set(true);
+                        // The header X only hides the window now: its
+                        // accessible label says so.
+                        if let Some(app) = weak_tray.upgrade() {
+                            app.set_tray_present(true);
+                        }
+                    }
+                    None => {
+                        eprintln!("No tray icon: closing the window quits.");
+                        if hidden_start {
+                            if let Some(app) = weak_tray.upgrade() {
+                                show_window(&app);
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         // ---- Identity & Contacts ----
 
@@ -2217,7 +3512,11 @@ fn main() {
         let weak_incognito = app.as_weak();
         app.on_incognito_mode_toggled(move |enabled| {
             let new_fp_ptr = bindings::KD_SetIncognito(if enabled { 1 } else { 0 });
-            let new_fp = if new_fp_ptr.is_null() { String::new() } else { CStr::from_ptr(new_fp_ptr).to_string_lossy().to_string() };
+            let new_fp = if new_fp_ptr.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(new_fp_ptr).to_string_lossy().to_string()
+            };
 
             if let Some(app) = weak_incognito.upgrade() {
                 if !new_fp.is_empty() {
@@ -2300,7 +3599,10 @@ fn main() {
         app.on_settings_reset(move || {
             if bindings::KD_ResetSettings() != 0 {
                 let why = get_last_error_raw();
-                show_toast(&weak_reset, &format!("Could not reset the settings: {}.", why));
+                show_toast(
+                    &weak_reset,
+                    &format!("Could not reset the settings: {}.", why),
+                );
                 return;
             }
             if let Some(app) = weak_reset.upgrade() {
@@ -2341,14 +3643,26 @@ fn main() {
 
         // ---- Update notice ----
 
-        app.on_open_update_page(|| {
-            let url = "https://keibidrop.com/install.html";
-            #[cfg(target_os = "macos")]
-            let _ = Command::new("open").arg(url).spawn();
-            #[cfg(target_os = "linux")]
-            let _ = Command::new("xdg-open").arg(url).spawn();
-            #[cfg(target_os = "windows")]
-            let _ = Command::new("explorer").arg(url).spawn();
+        let weak_chip = app.as_weak();
+        app.on_open_update_page(move || {
+            let (download, page) = UPDATE_LINKS.lock().unwrap().clone();
+            if !download.is_empty() {
+                open_url(&download);
+                return;
+            }
+            // No download for this platform: the one-line hint, and the page
+            // as the link.
+            if let Some(app) = weak_chip.upgrade() {
+                let hint = app.get_update_hint().to_string();
+                if !hint.is_empty() {
+                    show_toast(&app.as_weak(), &hint);
+                }
+            }
+            open_url(if page.is_empty() {
+                "https://keibidrop.com/install.html"
+            } else {
+                &page
+            });
         });
 
         // ---- Feedback ----
@@ -2405,26 +3719,20 @@ fn main() {
             });
         });
 
-        // Ask keibidrop.com for the newest version off the UI thread. The
-        // engine returns empty when current, disabled, or offline.
+        // The newest version, off the UI thread: at start from the day's cache,
+        // every 24 h, and on "Check now".
+        check_update(&app.as_weak(), false);
+        let update_timer = slint::Timer::default();
         {
             let weak_upd = app.as_weak();
-            std::thread::spawn(move || {
-                let ptr = bindings::KD_CheckUpdate();
-                if ptr.is_null() {
-                    return;
-                }
-                let latest = CStr::from_ptr(ptr).to_string_lossy().to_string();
-                if latest.is_empty() {
-                    return;
-                }
-                println!("Update available: {}", latest);
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(app) = weak_upd.upgrade() {
-                        app.set_update_available(slint::SharedString::from(latest.as_str()));
-                    }
-                });
-            });
+            update_timer.start(
+                slint::TimerMode::Repeated,
+                std::time::Duration::from_secs(24 * 60 * 60),
+                move || check_update(&weak_upd, false),
+            );
+            let weak_now = app.as_weak();
+            app.on_check_update_now(move || check_update(&weak_now, true));
+            app.on_open_winfsp_page(|| open_url("https://github.com/winfsp/winfsp"));
         }
 
         // ---- Teleport (FUSE) offer after the first received file ----
@@ -2477,10 +3785,7 @@ fn main() {
                     app.set_fuse_mode(true);
                     bindings::KD_SetFUSEMode(1);
                     bindings::KD_SetNoFUSE(0);
-                    show_toast(
-                        &weak_offer_ok,
-                        "Teleport starts at the next connection.",
-                    );
+                    show_toast(&weak_offer_ok, "Teleport starts at the next connection.");
                 } else {
                     // Next launch mounts once the driver is installed.
                     bindings::KD_SetNoFUSE(0);
@@ -2535,8 +3840,14 @@ fn main() {
             }
 
             let screen = if let Some(app) = weak_connect_contact.upgrade() {
-                if app.get_fuse_mode() { 2 } else { 1 }
-            } else { 1 };
+                if app.get_fuse_mode() {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
 
             connect_room_auto(
                 weak_connect_contact.clone(),
@@ -2562,7 +3873,10 @@ fn main() {
                 // Auto-connect is the contacts panel's switch; saving leaves it as it was.
                 let auto = config_auto_connect_peer();
                 let saved_msg = if auto.eq_ignore_ascii_case(&name_str) {
-                    format!("Saved as '{}'. Reconnects to {} on its own.", name_str, name_str)
+                    format!(
+                        "Saved as '{}'. Reconnects to {} on its own.",
+                        name_str, name_str
+                    )
                 } else {
                     format!("Saved as '{}'", name_str)
                 };
@@ -2609,8 +3923,8 @@ fn main() {
                 CStr::from_ptr(name_ptr).to_string_lossy().to_string()
             };
             let current = config_auto_connect_peer();
-            let clearing = current == fp
-                || (!name.is_empty() && current.eq_ignore_ascii_case(&name));
+            let clearing =
+                current == fp || (!name.is_empty() && current.eq_ignore_ascii_case(&name));
             let target = if clearing { String::new() } else { fp.clone() };
             let c_target = CString::new(target).unwrap();
             if bindings::KD_SetAutoConnectPeer(c_target.as_ptr() as *mut i8) != 0 {
@@ -2652,9 +3966,13 @@ fn main() {
 
         app.on_open_fuse_install(|| {
             #[cfg(target_os = "macos")]
-            let _ = Command::new("open").arg("https://macfuse.github.io/").spawn();
+            let _ = Command::new("open")
+                .arg("https://macfuse.github.io/")
+                .spawn();
             #[cfg(target_os = "linux")]
-            let _ = Command::new("xdg-open").arg("https://github.com/libfuse/libfuse").spawn();
+            let _ = Command::new("xdg-open")
+                .arg("https://github.com/libfuse/libfuse")
+                .spawn();
             #[cfg(target_os = "windows")]
             let _ = Command::new("explorer").arg("https://winfsp.dev/").spawn();
         });
@@ -2831,126 +4149,139 @@ fn main() {
         let adding_drop = adding.clone();
         let sized = std::cell::Cell::new(false);
         #[allow(deprecated)]
-        app.window().on_winit_window_event(move |_slint_window, event| {
-            use slint::winit_030::winit;
-            // The first event means the window exists: size it for its screen.
-            if !sized.get() {
-                if let Some(app) = weak_dnd.upgrade() {
-                    sized.set(true);
-                    first_size(&app);
-                }
-            }
-            match event {
-                winit::event::WindowEvent::Resized(size) => {
+        app.window()
+            .on_winit_window_event(move |_slint_window, event| {
+                use slint::winit_030::winit;
+                // The first event means the window exists: size it for its
+                // screen.
+                if !sized.get() {
                     if let Some(app) = weak_dnd.upgrade() {
-                        fit_zoom(&app, *size);
+                        sized.set(true);
+                        first_size(&app);
                     }
-                    WinitWindowEventResult::Propagate
                 }
-                // Another screen: the adapter applies its factor, then the zoom goes back on.
-                winit::event::WindowEvent::ScaleFactorChanged { .. } => {
-                    let weak = weak_dnd.clone();
-                    slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-                        if let Some(app) = weak.upgrade() {
-                            refit(&app);
+                match event {
+                    winit::event::WindowEvent::Resized(size) => {
+                        if let Some(app) = weak_dnd.upgrade() {
+                            fit_zoom(&app, *size);
                         }
-                    });
-                    WinitWindowEventResult::Propagate
-                }
-                winit::event::WindowEvent::HoveredFile(_path) => {
-                    if let Some(app) = weak_dnd.upgrade() {
-                        app.set_drag_hovering(true);
+                        WinitWindowEventResult::Propagate
                     }
-                    WinitWindowEventResult::Propagate
-                }
-                winit::event::WindowEvent::HoveredFileCancelled => {
-                    if let Some(app) = weak_dnd.upgrade() {
-                        app.set_drag_hovering(false);
+                    // Another screen: the adapter applies its factor, then the
+                    // zoom goes back on.
+                    winit::event::WindowEvent::ScaleFactorChanged { .. } => {
+                        let weak = weak_dnd.clone();
+                        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                            if let Some(app) = weak.upgrade() {
+                                refit(&app);
+                            }
+                        });
+                        WinitWindowEventResult::Propagate
                     }
-                    WinitWindowEventResult::Propagate
-                }
-                winit::event::WindowEvent::DroppedFile(path) => {
-                    // The Teleport screen has no grid: a toast shows the drop.
-                    let mut on_teleport = false;
-                    if let Some(app) = weak_dnd.upgrade() {
-                        app.set_drag_hovering(false);
-                        on_teleport = app.get_current_screen() == 2;
+                    winit::event::WindowEvent::HoveredFile(_path) => {
+                        if let Some(app) = weak_dnd.upgrade() {
+                            app.set_drag_hovering(true);
+                        }
+                        WinitWindowEventResult::Propagate
                     }
-                    let path_str = path.to_string_lossy().to_string();
-                    println!("File dropped: {}", path_str);
-                    let path = path.to_path_buf();
-                    // Started here, before the thread: the ring keeps turning
-                    // from the hover straight into the add.
-                    let turning = AddingFiles::start(&weak_dnd, &adding_drop);
-                    let weak_toast = weak_dnd.clone();
-                    // Shared in place: the engine serves the dropped path (kd and
-                    // the FUSE mount do the same). The copy into the save folder
-                    // that ran first doubled the disk use on the system drive,
-                    // failed on files another program held open (os error 32),
-                    // and a folder reached the peer one file at a time, each
-                    // after its own full copy.
-                    std::thread::spawn(move || {
-                        let _turning = turning;
-                        let mut shared = false;
-                        if path.is_dir() {
-                            let dir_name = path.file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_default();
-                            // One call for the whole folder (KD_AddFilesAs): the
-                            // engine announces it in batches. A call per file sent
-                            // one message to the peer each and locked the list for
-                            // each round trip.
-                            let mut list = String::new();
-                            let mut count = 0usize;
-                            for entry in walkdir(&path) {
-                                if entry.is_file() {
-                                    let rel = entry.strip_prefix(&path).unwrap_or(&entry);
-                                    // Component-wise join: the peer gets "/" on
-                                    // Windows too, not a name with "\" inside.
-                                    let rel: Vec<String> = rel
-                                        .iter()
-                                        .map(|c| c.to_string_lossy().to_string())
-                                        .collect();
-                                    let remote_name = format!("{}/{}", dir_name, rel.join("/"));
-                                    if is_hidden_path(&remote_name) {
-                                        continue;
+                    winit::event::WindowEvent::HoveredFileCancelled => {
+                        if let Some(app) = weak_dnd.upgrade() {
+                            app.set_drag_hovering(false);
+                        }
+                        WinitWindowEventResult::Propagate
+                    }
+                    winit::event::WindowEvent::DroppedFile(path) => {
+                        // The Teleport screen has no grid: a toast shows the
+                        // drop.
+                        let mut on_teleport = false;
+                        if let Some(app) = weak_dnd.upgrade() {
+                            app.set_drag_hovering(false);
+                            on_teleport = app.get_current_screen() == 2;
+                        }
+                        let path_str = path.to_string_lossy().to_string();
+                        println!("File dropped: {}", path_str);
+                        let path = path.to_path_buf();
+                        // Started here, before the thread: the ring keeps
+                        // turning from the hover straight into the add.
+                        let turning = AddingFiles::start(&weak_dnd, &adding_drop);
+                        let weak_toast = weak_dnd.clone();
+                        // Shared in place: the engine serves the dropped path,
+                        // as kd and the FUSE mount do. A copy would double disk
+                        // use and fail on open files.
+                        std::thread::spawn(move || {
+                            let _turning = turning;
+                            let mut shared = false;
+                            if path.is_dir() {
+                                let dir_name = path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                // One call for the whole folder
+                                // (KD_AddFilesAs): the engine announces it in
+                                // batches.
+                                let mut list = String::new();
+                                let mut count = 0usize;
+                                for entry in walkdir(&path) {
+                                    if entry.is_file() {
+                                        let rel = entry.strip_prefix(&path).unwrap_or(&entry);
+                                        // Component-wise join: the peer gets
+                                        // "/" on Windows too, not a name with
+                                        // "\" inside.
+                                        let rel: Vec<String> = rel
+                                            .iter()
+                                            .map(|c| c.to_string_lossy().to_string())
+                                            .collect();
+                                        let remote_name = format!("{}/{}", dir_name, rel.join("/"));
+                                        if is_hidden_path(&remote_name) {
+                                            continue;
+                                        }
+                                        list.push_str(&list_escape(&entry.to_string_lossy()));
+                                        list.push('\t');
+                                        list.push_str(&list_escape(&remote_name));
+                                        list.push('\n');
+                                        count += 1;
                                     }
-                                    list.push_str(&list_escape(&entry.to_string_lossy()));
-                                    list.push('\t');
-                                    list.push_str(&list_escape(&remote_name));
-                                    list.push('\n');
-                                    count += 1;
+                                }
+                                let c_list =
+                                    CString::new(list.replace('\0', "")).unwrap_or_default();
+                                let res = bindings::KD_AddFilesAs(c_list.as_ptr() as *mut i8);
+                                shared = res > 0;
+                                if res < count as std::os::raw::c_int {
+                                    eprintln!(
+                                        "Shared {} of {} files from {}: {}",
+                                        res.max(0),
+                                        count,
+                                        path_str,
+                                        get_last_error()
+                                    );
+                                } else {
+                                    println!("Shared {} files from {}", res, path_str);
+                                }
+                            } else {
+                                let c_path = CString::new(path_str.clone()).unwrap();
+                                let res = bindings::KD_AddFile(c_path.as_ptr() as *mut i8);
+                                if res != 0 {
+                                    let err = get_last_error();
+                                    eprintln!("Failed to add dropped file: {}", err);
+                                } else {
+                                    println!("Dropped file added: {}", path_str);
+                                    shared = true;
                                 }
                             }
-                            let c_list = CString::new(list.replace('\0', "")).unwrap_or_default();
-                            let res = bindings::KD_AddFilesAs(c_list.as_ptr() as *mut i8);
-                            shared = res > 0;
-                            if res < count as std::os::raw::c_int {
-                                eprintln!("Shared {} of {} files from {}: {}", res.max(0), count, path_str, get_last_error());
-                            } else {
-                                println!("Shared {} files from {}", res, path_str);
+                            // Dropping still works with Teleport; the folder is
+                            // the way we suggest.
+                            if on_teleport && shared {
+                                show_toast(
+                                    &weak_toast,
+                                    "Shared with your friend. Tip: use the Teleport Folder.",
+                                );
                             }
-                        } else {
-                            let c_path = CString::new(path_str.clone()).unwrap();
-                            let res = bindings::KD_AddFile(c_path.as_ptr() as *mut i8);
-                            if res != 0 {
-                                let err = get_last_error();
-                                eprintln!("Failed to add dropped file: {}", err);
-                            } else {
-                                println!("Dropped file added: {}", path_str);
-                                shared = true;
-                            }
-                        }
-                        // Dropping still works with Teleport; the folder is the way we suggest.
-                        if on_teleport && shared {
-                            show_toast(&weak_toast, "Shared with your friend. Tip: use the Teleport Folder.");
-                        }
-                    });
-                    WinitWindowEventResult::Propagate
+                        });
+                        WinitWindowEventResult::Propagate
+                    }
+                    _ => WinitWindowEventResult::Propagate,
                 }
-                _ => WinitWindowEventResult::Propagate,
-            }
-        });
+            });
 
         // Contact presence polling timer: refreshes online dots every 10s.
         // KD_GetContactOnline is one relay HTTP round trip per contact
@@ -2983,12 +4314,25 @@ fn main() {
                                 let name_ptr = bindings::KD_GetContactName(i);
                                 let fp_ptr = bindings::KD_GetContactFingerprint(i);
                                 let online = bindings::KD_GetContactOnline(i) != 0;
-                                let name = if name_ptr.is_null() { String::new() } else { CStr::from_ptr(name_ptr).to_string_lossy().to_string() };
-                                let fp = if fp_ptr.is_null() { String::new() } else { CStr::from_ptr(fp_ptr).to_string_lossy().to_string() };
+                                let name = if name_ptr.is_null() {
+                                    String::new()
+                                } else {
+                                    CStr::from_ptr(name_ptr).to_string_lossy().to_string()
+                                };
+                                let fp = if fp_ptr.is_null() {
+                                    String::new()
+                                } else {
+                                    CStr::from_ptr(fp_ptr).to_string_lossy().to_string()
+                                };
                                 if !name.is_empty() {
                                     let auto = !auto_peer.is_empty()
-                                        && (auto_peer == fp || auto_peer.eq_ignore_ascii_case(&name));
-                                    let truncated_fp = if fp.len() > 16 { format!("{}...", &fp[..16]) } else { fp.clone() };
+                                        && (auto_peer == fp
+                                            || auto_peer.eq_ignore_ascii_case(&name));
+                                    let truncated_fp = if fp.len() > 16 {
+                                        format!("{}...", &fp[..16])
+                                    } else {
+                                        fp.clone()
+                                    };
                                     contacts.push(ContactInfo {
                                         name: slint::SharedString::from(name),
                                         fingerprint: slint::SharedString::from(truncated_fp),
@@ -3023,11 +4367,15 @@ fn main() {
             let downloads_state = downloads.clone();
             let to_save_state = to_save.clone();
             let current_folder_state = current_folder.clone();
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let tray_status = tray_slot.clone();
             timer.start(
                 slint::TimerMode::Repeated,
                 std::time::Duration::from_secs(1),
                 move || {
-                    let Some(app) = weak_state.upgrade() else { return };
+                    let Some(app) = weak_state.upgrade() else {
+                        return;
+                    };
                     let p = bindings::KD_SessionStateLine();
                     if p.is_null() {
                         return;
@@ -3037,6 +4385,18 @@ fn main() {
                     let mut parts = line.split('\t');
                     let state = parts.next().unwrap_or("").to_string();
                     let text = parts.next().unwrap_or("").to_string();
+                    // The tray shows the engine's tray model (KD_TrayModel);
+                    // the menu is rebuilt only when one of its lines changed
+                    // (tray.rs).
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    if let Some(t) = tray_status.borrow().as_ref() {
+                        let p = bindings::KD_TrayModel();
+                        if !p.is_null() {
+                            let json = CStr::from_ptr(p).to_string_lossy().to_string();
+                            libc::free(p as *mut libc::c_void);
+                            t.show(&json);
+                        }
+                    }
                     let _mount_ready = parts.next().unwrap_or("");
                     let recv: u64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                     let sent: u64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -3073,7 +4433,14 @@ fn main() {
                                     let save_path = to_save_state.clone();
                                     let current_folder = current_folder_state.clone();
                                     std::thread::spawn(move || {
-                                        finish_connect_ui(weak, running, downloads, save_path, current_folder, target);
+                                        finish_connect_ui(
+                                            weak,
+                                            running,
+                                            downloads,
+                                            save_path,
+                                            current_folder,
+                                            target,
+                                        );
                                     });
                                 }
                             }
@@ -3085,11 +4452,23 @@ fn main() {
                                 tail_spawned.set(false);
                             }
                         }
+                        // Idle in Local mode, nearby list showing: wait for a
+                        // tap. KD_ListenLAN is a no-op while a listen runs.
+                        if should_listen_lan(
+                            &state,
+                            app.get_current_screen(),
+                            app.get_room_action(),
+                            LOCAL_MODE.load(Ordering::Relaxed),
+                        ) {
+                            bindings::KD_ListenLAN();
+                        }
                         return;
                     }
                     app.set_session_state(slint::SharedString::from(state));
                     app.set_session_state_text(slint::SharedString::from(text));
-                    app.set_throughput_text(slint::SharedString::from(throughput_label(recv, sent)));
+                    app.set_throughput_text(slint::SharedString::from(throughput_label(
+                        recv, sent,
+                    )));
                     app.set_relay_throttled(throttled);
                 },
             );
@@ -3100,9 +4479,39 @@ fn main() {
         // This ensures disconnect/health events are always processed even when
         // the file watcher thread has stopped or hasn't started yet.
         let arrived_files: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        // The request card, fed from the engine's lists every second and at
+        // once on a request event, so a request that came while the window
+        // was hidden shows when it opens.
+        let card_queue = std::rc::Rc::new(std::cell::RefCell::new(Queue::default()));
+        {
+            let weak = app.as_weak();
+            let q = card_queue.clone();
+            app.on_request_set_aside(move |kind, key| {
+                if let (Some(app), Some(what)) = (weak.upgrade(), Answer::from_parts(&kind, &key)) {
+                    q.borrow_mut().set_aside(what);
+                    refresh_request_card(&app, &q);
+                }
+            });
+        }
+        let _card_timer = {
+            let timer = slint::Timer::default();
+            let weak = app.as_weak();
+            let q = card_queue.clone();
+            timer.start(
+                slint::TimerMode::Repeated,
+                std::time::Duration::from_secs(1),
+                move || {
+                    if let Some(app) = weak.upgrade() {
+                        refresh_request_card(&app, &q);
+                    }
+                },
+            );
+            timer
+        };
         let _event_timer = {
             let timer = slint::Timer::default();
             let weak_evt = app.as_weak();
+            let card_evt = card_queue.clone();
             let disconnecting_evt = disconnecting.clone();
             let watcher_running_evt = watcher_running.clone();
             let arrived_files = arrived_files.clone();
@@ -3155,16 +4564,101 @@ fn main() {
                             }
                         }
 
-                        // Connect status events
-                        if evt.starts_with("connect_status:") {
-                            let status = evt.trim_start_matches("connect_status:");
-                            let display = match status {
-                                "peer_not_ready" => "Peer not found yet. Make sure your peer pressed Connect.",
-                                s => s,
-                            };
+                        // Connect status events: the engine's progress words
+                        // while a connect runs, or why an accept or a pairing
+                        // failed.
+                        if let Some(status) = evt.strip_prefix("connect_status:") {
                             if let Some(app) = weak_evt.upgrade() {
-                                app.set_connect_status(slint::SharedString::from(display));
+                                // Nothing dialing on the connect screen: the
+                                // words say why an accept failed, in plain
+                                // form.
+                                let idle = app.get_current_screen() == 0 && app.get_room_action() == 0;
+                                let display = match status {
+                                    "peer_not_ready" => {
+                                        "Your friend is not there yet. Make sure they pressed Connect.".to_string()
+                                    }
+                                    s if idle => humanize_error(s),
+                                    // The engine's progress words say "peer".
+                                    s => s.replace("peer", "friend"),
+                                };
+                                if idle {
+                                    app.set_status_message(slint::SharedString::default());
+                                    app.set_error_message(display.as_str().into());
+                                }
+                                app.set_connect_status(display.into());
                             }
+                        }
+
+                        // A friend wants to connect or sends files; the
+                        // notification carries Accept and Decline.
+                        // invite_answered says who took our invite.
+                        if evt.starts_with("connect_request:") || evt.starts_with("transfer_offer:") {
+                            if let Some(app) = weak_evt.upgrade() {
+                                refresh_request_card(&app, &card_evt);
+                            }
+                        }
+                        if let Some(rest) = evt.strip_prefix("connect_request:") {
+                            let (fp, name) = rest.split_once(':').unwrap_or((rest, ""));
+                            let who = if name.is_empty() { request_name(fp) } else { name.to_string() };
+                            show_toast(&weak_evt, &format!("{who} wants to connect."));
+                            notify::ask(
+                                &Answer::Request(fp.to_string()),
+                                &format!("{who} wants to connect"),
+                                &connect_request_body(&safety_words(fp), &own_safety_words()),
+                            );
+                        } else if let Some(rest) = evt.strip_prefix("transfer_offer:") {
+                            let mut parts = rest.splitn(3, ':');
+                            let fp = parts.next().unwrap_or("");
+                            let count: u64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                            let bytes: u64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                            // A send that knocked before a session is a request
+                            // from fp; one in a session is the offer, by its id.
+                            let named = if requests().iter().any(|r| r.fingerprint == fp) {
+                                Some((Answer::Request(fp.to_string()), count, bytes))
+                            } else {
+                                offer_now()
+                                    .filter(|o| o.from == fp && !o.accepted)
+                                    .map(|o| (Answer::Offer(o.id), o.count, o.bytes))
+                            };
+                            if let Some((what, count, bytes)) = named {
+                                let line = format!("{} is sending {}", request_name(fp), files_label(count, bytes));
+                                show_toast(&weak_evt, &format!("{line}."));
+                                notify::ask(&what, &line, "Accept to save them in your inbox folder.");
+                            }
+                        } else if let Some(rest) = evt.strip_prefix("invite_answered:") {
+                            let (head, auto) = rest.rsplit_once(':').unwrap_or((rest, "0"));
+                            let name = head.split_once(':').map(|(_, n)| n).unwrap_or("");
+                            let who = if name.is_empty() { "A friend" } else { name };
+                            show_toast(
+                                &weak_evt,
+                                &if auto == "1" {
+                                    format!("{who} joined and is connecting.")
+                                } else {
+                                    format!("{who} joined your invite.")
+                                },
+                            );
+                            // The sheet would cover the request card.
+                            let _ = weak_evt.upgrade_in_event_loop(|app| {
+                                app.set_add_visible(false);
+                                app.set_add_link("".into());
+                                app.set_add_code("".into());
+                                app.set_add_expires("".into());
+                                refresh_open_invites(&app);
+                            });
+                        } else if let Some(count) = evt.strip_prefix("transfer_done:") {
+                            let msg = format!(
+                                "{} received in your inbox folder.",
+                                files_label(count.parse().unwrap_or(0), 0)
+                            );
+                            show_toast(&weak_evt, &msg);
+                            system_notify(&msg);
+                        } else if let Some(rest) = evt.strip_prefix("transfer_failed:") {
+                            let why = rest.split_once(':').map(|(_, w)| w).unwrap_or(rest);
+                            show_toast(&weak_evt, &format!("A file did not arrive: {}", humanize_error(why)));
+                        } else if let Some(why) = evt.strip_prefix("send_failed:") {
+                            let msg = send_failed_message(why, LOCAL_MODE.load(Ordering::Relaxed));
+                            show_toast(&weak_evt, &msg);
+                            system_notify(&msg);
                         }
 
                         // The volume went away under a live session; the engine
@@ -3325,6 +4819,7 @@ fn main() {
 
                             // Update UI immediately (we're on the UI thread)
                             if let Some(app) = weak_evt.upgrade() {
+                                drop_join(&app);
                                 app.set_peer_code(slint::SharedString::default());
                                 app.set_room_action(3);
                                 app.set_status_message(slint::SharedString::from(msg));
@@ -3352,10 +4847,14 @@ fn main() {
                                                 .to_string();
                                             app.set_my_code(slint::SharedString::from(fp));
                                         }
+                                        // The notice ("Your friend
+                                        // disconnected") stays until the next
+                                        // connect.
                                         app.set_room_action(0);
-                                        app.set_status_message(
-                                            slint::SharedString::default(),
-                                        );
+                                        let link = app.get_join_pending_link().to_string();
+                                        if !link.is_empty() {
+                                            apply_link(&app, &link);
+                                        }
                                     }
                                 });
                             });
@@ -3389,9 +4888,22 @@ fn main() {
             timer
         };
 
-        // Run UI loop
-        if let Err(e) = app.run() {
+        // Run the UI loop until Quit: with a tray icon the window may hide and
+        // the app keeps running. A login item starts it hidden.
+        let tray_possible = cfg!(any(target_os = "macos", target_os = "windows"));
+        if !(hidden_start && tray_possible) {
+            if let Err(e) = app.show() {
+                restart_with_software_renderer(e);
+            }
+        }
+        if let Err(e) = slint::run_event_loop_until_quit() {
             restart_with_software_renderer(e);
+        }
+        drop(send_timer);
+        drop(update_timer);
+        let _ = app.hide();
+        if let Some(d) = &cfg_dir {
+            urlopen::forget_endpoint(d);
         }
 
         // Cleanup
@@ -3416,7 +4928,10 @@ mod list_tests {
             r"trailing\",
         ] {
             let escaped = list_escape(name);
-            assert!(!escaped.contains('\t') && !escaped.contains('\n'), "{escaped:?}");
+            assert!(
+                !escaped.contains('\t') && !escaped.contains('\n'),
+                "{escaped:?}"
+            );
             assert_eq!(list_unescape(&escaped), name);
         }
         // What Go's listEscape writes for a Windows path.
@@ -3440,28 +4955,47 @@ mod list_tests {
         let base = std::env::temp_dir().join(format!("kd-scan-{}", std::process::id()));
         let deep = base.join("Projects").join("2025 Drafts");
         std::fs::create_dir_all(&deep).unwrap();
-        for f in [deep.join("photo 1.png"), deep.join(".DS_Store"), base.join("Projects").join("top.txt")] {
+        for f in [
+            deep.join("photo 1.png"),
+            deep.join(".DS_Store"),
+            base.join("Projects").join("top.txt"),
+        ] {
             std::fs::write(f, b"x").unwrap();
         }
         let root = base.to_string_lossy().to_string();
         let cards = |folder: &str| -> Vec<(String, String, String)> {
             let mut cards: Vec<_> = super::scan_save_folder(&root, folder)
                 .into_iter()
-                .map(|f| (f.name.to_string(), f.label.to_string(), f.file_type.to_string()))
+                .map(|f| {
+                    (
+                        f.name.to_string(),
+                        f.label.to_string(),
+                        f.file_type.to_string(),
+                    )
+                })
                 .collect();
             cards.sort();
             cards
         };
-        let card = |name: &str, label: &str, kind: &str| (name.to_string(), label.to_string(), kind.to_string());
+        let card = |name: &str, label: &str, kind: &str| {
+            (name.to_string(), label.to_string(), kind.to_string())
+        };
 
         assert_eq!(cards(""), vec![card("Projects", "Projects", "folder")]);
         assert_eq!(
             cards("Projects"),
-            vec![card("2025 Drafts", "2025 Drafts", "folder"), card("Projects/top.txt", "top.txt", "text")]
+            vec![
+                card("2025 Drafts", "2025 Drafts", "folder"),
+                card("Projects/top.txt", "top.txt", "text")
+            ]
         );
         assert_eq!(
             cards("Projects/2025 Drafts"),
-            vec![card("Projects/2025 Drafts/photo 1.png", "photo 1.png", "image")]
+            vec![card(
+                "Projects/2025 Drafts/photo 1.png",
+                "photo 1.png",
+                "image"
+            )]
         );
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -3486,6 +5020,230 @@ mod tests {
     }
 
     #[test]
+    fn a_too_old_friend_shows_the_sentence_alone() {
+        let raw = "create-room: Your friend's KeibiDrop is older than 0.5.0; ask them to update.";
+        assert_eq!(
+            super::humanize_error(raw),
+            "Your friend's KeibiDrop is older than 0.5.0; ask them to update."
+        );
+    }
+
+    #[test]
+    fn a_busy_session_says_to_disconnect_first() {
+        let s = "You are connected to another friend. Disconnect first.";
+        assert_eq!(super::humanize_error(&format!("accept: {s}")), s);
+    }
+
+    #[test]
+    fn an_invite_that_asks_for_an_own_device_says_it_is_saved_as_a_friend() {
+        let mut offer = super::InviteOffer {
+            safety_words: "amber bird cello dune".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::invite_hint("Ana", &offer),
+            "Connect to Ana. Safety words: amber bird cello dune."
+        );
+        offer.trust = "mine".into();
+        assert!(super::invite_hint("Ana", &offer).ends_with(
+            " The invite asks to be one of your own devices; KeibiDrop saves it as a friend."
+        ));
+    }
+
+    #[test]
+    fn the_engines_own_sentences_pass_as_they_are() {
+        let s = "This invite has expired. Ask your friend for a new link.";
+        assert_eq!(super::humanize_error(s), s);
+    }
+
+    #[test]
+    fn a_device_that_leaves_mid_pairing_reads_plainly() {
+        let left = "The other device left before the pairing finished. Try again.";
+        assert_eq!(
+            super::humanize_error("join-room: The other device ended the pairing. (EOF)"),
+            left
+        );
+        assert_eq!(
+            super::humanize_error(
+                "join-room: failed to read peer key exchange: read tcp 192.168.0.35:62470->192.168.0.89:26493: wsarecv: An existing connection was forcibly closed by the remote host."
+            ),
+            left
+        );
+    }
+
+    #[test]
+    fn a_busy_device_reads_as_its_own_sentence() {
+        let busy = "The other device is connecting with someone else. Try again in a moment.";
+        assert_eq!(super::humanize_error(&format!("join-room: {busy}")), busy);
+        assert_eq!(
+            super::humanize_error(&format!(
+                "join-room: failed to read peer key exchange: {busy}"
+            )),
+            busy
+        );
+    }
+
+    #[test]
+    fn local_mode_errors_name_the_local_next_step() {
+        let refused = "join-room: dial tcp 192.168.0.9:26431: connectex: No connection could be made because the target machine actively refused it.";
+        let timeout = "join-room: dial tcp 192.168.0.9:26431: i/o timeout";
+        let r = super::humanize_error_in(refused, true);
+        assert!(
+            !r.contains("Local mode"),
+            "in Local mode it does not send people to Local mode: {r}"
+        );
+        assert!(r.contains("same network"), "{r}");
+        let t = super::humanize_error_in(timeout, true);
+        assert!(
+            !t.contains("pressed Connect"),
+            "Local mode has no Connect to press: {t}"
+        );
+        // Outside Local mode the sentences stay as they were.
+        assert_eq!(
+            super::humanize_error_in(refused, false),
+            "Can't reach your friend. Check your internet connection or try Local mode."
+        );
+        assert_eq!(
+            super::humanize_error_in(timeout, false),
+            "Your friend didn't respond in time. Check that they pressed Connect."
+        );
+    }
+
+    // A send that fails after KD_Send returned (the engine's send_failed
+    // event) is said in words, with the reason the engine gave.
+    #[test]
+    fn a_failed_send_says_the_files_were_not_sent_and_why() {
+        assert_eq!(
+            super::send_failed_message("connect cancelled", false),
+            "The files were not sent: Connection cancelled."
+        );
+        let t =
+            super::send_failed_message("join-room: dial tcp 192.168.0.9:26431: i/o timeout", false);
+        assert!(
+            t.starts_with("The files were not sent: Your friend didn't respond in time."),
+            "{t}"
+        );
+    }
+
+    // A friend who did not take the send in time is named, as the engine
+    // words it (send.go noAnswerError), with nothing added.
+    #[test]
+    fn a_send_nobody_answered_names_the_friend() {
+        assert_eq!(
+            super::send_failed_message("Bob did not answer.", false),
+            "The files were not sent: Bob did not answer."
+        );
+    }
+
+    // An idle desktop in Local mode answers a device that taps it, as kd and
+    // the mobile app do; before, it parked the tap and two desktops could not
+    // pair by typed address at all.
+    #[test]
+    fn an_idle_window_in_local_mode_waits_for_a_tap() {
+        assert!(super::should_listen_lan("idle", 0, 0, true));
+    }
+
+    #[test]
+    fn no_listen_outside_local_mode_or_while_anything_else_runs() {
+        assert!(
+            !super::should_listen_lan("idle", 0, 0, false),
+            "Local mode off"
+        );
+        for state in [
+            "waiting_for_peer",
+            "connected",
+            "reconnecting",
+            "gave_up",
+            "mount_gone",
+            "mount_failed",
+            "",
+        ] {
+            assert!(
+                !super::should_listen_lan(state, 0, 0, true),
+                "engine state {state}"
+            );
+        }
+        for action in [1, 2, 3] {
+            assert!(
+                !super::should_listen_lan("idle", 0, action, true),
+                "room_action {action}: this window connects"
+            );
+        }
+        assert!(
+            !super::should_listen_lan("idle", 1, 0, true),
+            "not on the connect screen"
+        );
+    }
+
+    #[test]
+    fn a_toast_stays_long_enough_to_read() {
+        let short = super::toast_duration("Declined.");
+        let info = super::toast_duration("Copied to clipboard");
+        let error = super::toast_duration(
+            "Can't reach your friend. Check that KeibiDrop is open on their device and that you are on the same network.",
+        );
+        assert!(short >= std::time::Duration::from_secs(2), "{short:?}");
+        assert!(
+            info < std::time::Duration::from_secs(3),
+            "a short line stays brief: {info:?}"
+        );
+        assert!(
+            error >= std::time::Duration::from_secs(6),
+            "a long error stays to be read: {error:?}"
+        );
+        assert_eq!(
+            super::toast_duration(&"x".repeat(500)),
+            std::time::Duration::from_secs(8),
+            "at most 8 s"
+        );
+    }
+
+    #[test]
+    fn a_click_copies_the_toast_text_but_not_its_own_confirmation() {
+        assert_eq!(
+            super::toast_copy_text(" Could not save the setting. ").as_deref(),
+            Some("Could not save the setting.")
+        );
+        assert_eq!(
+            super::toast_copy_text(super::TOAST_COPIED),
+            None,
+            "nothing to copy in the confirmation"
+        );
+        assert_eq!(super::toast_copy_text(""), None);
+    }
+
+    #[test]
+    fn windows_wordings_read_like_the_others() {
+        assert_eq!(
+            super::humanize_error(
+                "join-room: dial tcp 127.0.0.1:26998: connectex: No connection could be made because the target machine actively refused it."
+            ),
+            super::humanize_error("join-room: dial tcp 127.0.0.1:26998: connect: connection refused")
+        );
+        assert_eq!(
+            super::humanize_error(
+                "join-room: dial tcp 10.0.0.9:26431: connectex: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond."
+            ),
+            super::humanize_error("join-room: dial tcp 10.0.0.9:26431: i/o timeout")
+        );
+    }
+
+    #[test]
+    fn an_unknown_error_gets_the_next_step() {
+        assert_eq!(
+            super::humanize_error("join-room: dial tcp: network is unreachable"),
+            "dial tcp: network is unreachable. Try again. If it keeps happening, press Report problem."
+        );
+    }
+
+    #[test]
+    fn files_labels() {
+        assert_eq!(super::files_label(1, 0), "1 file");
+        assert_eq!(super::files_label(3, 2_100_000_000), "3 files (2.1 GB)");
+        assert_eq!(super::files_label(2, 300_000), "2 files (300 kB)");
+    }
+
+    #[test]
     fn unrelated_events_are_left_alone() {
         for e in [
             "reconnecting:",
@@ -3497,5 +5255,18 @@ mod tests {
         ] {
             assert!(!event_ends_the_session(e), "{e} ended the session");
         }
+    }
+}
+
+#[cfg(test)]
+mod connect_request_tests {
+    use super::connect_request_body;
+
+    #[test]
+    fn the_request_shows_both_word_sets() {
+        assert_eq!(
+            connect_request_body("apple river stone cloud", "maple tiger lamp ocean"),
+            "Their words: apple river stone cloud. Your words: maple tiger lamp ocean. Accept only if their screen shows your words."
+        );
     }
 }

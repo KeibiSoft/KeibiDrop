@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
 	"github.com/stretchr/testify/require"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 func lastRename(events []types.FileEvent, path string) *types.FileEvent {
@@ -79,7 +79,8 @@ func TestRename_SwapStampAboveSeenWatermark(t *testing.T) {
 
 // Without a newer peer version the swap announces the working copy's own
 // identity: the in-memory stamp Write took, never the disk mtime below it.
-// The disk mtime is left alone.
+// The disk then takes the announced stamp: whoever wrote the bytes owns their
+// times, and the mount, the friend and the disk agree.
 func TestRename_SwapStampKeepsInMemoryIdentity(t *testing.T) {
 	d, snapshot := newConflictTestDir(t)
 	seedLocalFile(t, d, "/doc.txt", "v1")
@@ -91,6 +92,10 @@ func TestRename_SwapStampKeepsInMemoryIdentity(t *testing.T) {
 	disk := filepath.Join(d.LocalDownloadFolder, "doc.txt.tmp")
 	old := time.Unix(0, mem).Add(-5 * time.Millisecond)
 	require.NoError(t, os.Chtimes(disk, old, old))
+	// Read the time back: NTFS keeps 100 ns ticks, and the identity can carry
+	// the extra nanosecond of a stamp above the version before it.
+	before, err := os.Stat(disk)
+	require.NoError(t, err)
 
 	require.Equal(t, 0, d.Rename("/doc.txt.tmp", "/doc.txt"))
 
@@ -102,7 +107,8 @@ func TestRename_SwapStampKeepsInMemoryIdentity(t *testing.T) {
 	require.Equal(t, stamp, announcedNs(tmp))
 	st, err := os.Stat(filepath.Join(d.LocalDownloadFolder, "doc.txt"))
 	require.NoError(t, err)
-	require.Equal(t, old.UnixNano(), st.ModTime().UnixNano(), "the disk mtime is not rewritten on the rename path")
+	require.Less(t, before.ModTime().UnixNano(), stamp, "the disk was below the identity before the rename")
+	require.True(t, sameOnDisk(stamp, st.ModTime().UnixNano()), "the disk carries the rename's stamp (to the disk's grain)")
 }
 
 // A plain rename to a new name, no target: the announce is the file's own

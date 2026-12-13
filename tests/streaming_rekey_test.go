@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"io"
 	"os"
 	"path/filepath"
@@ -36,15 +37,11 @@ func durPercentile(ds []time.Duration, p float64) time.Duration {
 }
 
 // forceFrequentRatchet drops the ratchet byte threshold so a long transfer crosses many
-// key-epochs. Assigning the var directly bypasses the env-override floor. Register it before
+// key-epochs. Swapping the value directly bypasses the env-override floor. Register it before
 // SetupFUSEPeerPair so its cleanup runs last (after teardown), where no writer reads it.
 func forceFrequentRatchet(t *testing.T, bytesPerBump uint64) {
 	t.Helper()
-	origBytes, origMsgs := session.RekeyBytesThreshold, session.RekeyMsgsThreshold
-	session.RekeyBytesThreshold = bytesPerBump
-	t.Cleanup(func() {
-		session.RekeyBytesThreshold, session.RekeyMsgsThreshold = origBytes, origMsgs
-	})
+	testkit.Swap(t, session.RekeyBytesThreshold, bytesPerBump)
 }
 
 // maxWriterEpoch reads the highest live writer epoch across both peers' whole transport: the

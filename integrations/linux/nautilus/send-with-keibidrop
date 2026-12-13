@@ -1,0 +1,33 @@
+#!/bin/sh
+# Send with KeibiDrop, a Nautilus script: it hands the selected files to the
+# desktop app's Send dialog, skipping folders; nothing is sent before Send.
+# Install it as "Send with KeibiDrop": the file name is the menu entry.
+set -eu
+
+tell() {
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send "Send with KeibiDrop" "$1"
+  fi
+}
+
+if ! command -v keibidrop >/dev/null 2>&1; then
+  tell "The keibidrop app was not found on the PATH. Install KeibiDrop from https://keibidrop.com/install.html."
+  exit 1
+fi
+
+set --
+while IFS= read -r path; do
+  [ -n "$path" ] || continue
+  if [ -f "$path" ]; then
+    set -- "$@" "$path"
+  fi
+done <<PATHS
+${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-}
+PATHS
+
+if [ $# -eq 0 ]; then
+  tell "Send takes files. Zip a folder first, or share it in Teleport."
+  exit 0
+fi
+
+exec keibidrop --send "$@"

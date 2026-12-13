@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/stretchr/testify/require"
 )
 
@@ -54,6 +55,8 @@ func TestFUSEtoFUSE_BidirectionalEditPatterns(t *testing.T) {
 		getFreePortInRange(t, 26700, 26749), getFreePortInRange(t, 26750, 26799), aliceMount))
 	bob := spawnPeer(t, binary, peerEnv(
 		getFreePortInRange(t, 26800, 26849), getFreePortInRange(t, 26850, 26899), bobMount))
+	// The peers' files show in the share folder of each volume.
+	aliceMount, bobMount = filesystem.SharePath(aliceMount), filesystem.SharePath(bobMount)
 
 	t.Cleanup(func() {
 		for _, p := range []*testPeer{alice, bob} {
@@ -766,6 +769,8 @@ func TestFUSEtoFUSE_EditorSaves(t *testing.T) {
 		getFreePortInRange(t, 26700, 26749), getFreePortInRange(t, 26750, 26799), aliceMount))
 	bob := spawnPeer(t, binary, peerEnv(
 		getFreePortInRange(t, 26800, 26849), getFreePortInRange(t, 26850, 26899), bobMount))
+	// The peers' files show in the share folder of each volume.
+	aliceMount, bobMount = filesystem.SharePath(aliceMount), filesystem.SharePath(bobMount)
 
 	t.Cleanup(func() {
 		for _, p := range []*testPeer{alice, bob} {
@@ -822,6 +827,11 @@ func TestFUSEtoFUSE_EditorSaves(t *testing.T) {
 	}
 	fileMd5 := func(t *testing.T, p *testPeer, rel string) string {
 		t.Helper()
+		if runtime.GOOS == "windows" { // no md5 tool: the peer hashes in Go
+			resp := p.send(t, "md5 "+rel, 60*time.Second)
+			require.True(strings.HasPrefix(resp, "MD5:"), "md5 %s failed: %s", rel, resp)
+			return strings.TrimPrefix(resp, "MD5:")
+		}
 		out := ex(t, p, ".", md5cmd+" "+rel, 60*time.Second)
 		return strings.Fields(out)[0]
 	}
@@ -1026,6 +1036,8 @@ func TestFUSEtoFUSE_BigAssetBidirectional(t *testing.T) {
 		getFreePortInRange(t, 26700, 26749), getFreePortInRange(t, 26750, 26799), aliceMount))
 	bob := spawnPeer(t, binary, peerEnv(
 		getFreePortInRange(t, 26800, 26849), getFreePortInRange(t, 26850, 26899), bobMount))
+	// The peers' files show in the share folder of each volume.
+	aliceMount, bobMount = filesystem.SharePath(aliceMount), filesystem.SharePath(bobMount)
 
 	t.Cleanup(func() {
 		for _, p := range []*testPeer{alice, bob} {
@@ -1077,6 +1089,11 @@ func TestFUSEtoFUSE_BigAssetBidirectional(t *testing.T) {
 	// sized for a local-cache read plus a region refetch, not a full stream.
 	fileMd5 := func(t *testing.T, p *testPeer, rel string) string {
 		t.Helper()
+		if runtime.GOOS == "windows" { // no md5 tool: the peer hashes in Go
+			resp := p.send(t, "md5 "+rel, 180*time.Second)
+			require.True(strings.HasPrefix(resp, "MD5:"), "md5 %s failed: %s", rel, resp)
+			return strings.TrimPrefix(resp, "MD5:")
+		}
 		out := ex(t, p, ".", md5cmd+" "+rel, 180*time.Second)
 		return strings.Fields(out)[0]
 	}

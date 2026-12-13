@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/stretchr/testify/require"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 // A handle closed under its open count must not be handed out again. On

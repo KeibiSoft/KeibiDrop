@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/stretchr/testify/require"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 func TestWarmSiblings_LocalRewriteDuringTheBatchWins(t *testing.T) {

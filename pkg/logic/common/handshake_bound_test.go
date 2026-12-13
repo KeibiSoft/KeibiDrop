@@ -8,6 +8,7 @@ package common
 
 import (
 	"errors"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"net"
 	"testing"
 
@@ -31,9 +32,7 @@ func (c *recorderConn) Close() error {
 // stubHandshake swaps the handshake for the duration of one test.
 func stubHandshake(t *testing.T, err error) {
 	t.Helper()
-	orig := performInboundHandshake
-	performInboundHandshake = func(*session.Session, net.Conn) error { return err }
-	t.Cleanup(func() { performInboundHandshake = orig })
+	testkit.Swap(t, performInboundHandshake, func(*session.Session, net.Conn) error { return err })
 }
 
 // A failed handshake must not leak the accepted connection.

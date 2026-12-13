@@ -30,6 +30,35 @@ const warmBatchTimeout = 60 * time.Second
 // failed batch, so a broken link does not retrigger on every read.
 const warmFailCooldown = 5 * time.Second
 
+// WarmHeadMinRTT is the round trip from which a walk's warm batch also takes
+// the heads of the folder's bigger files. Heads are off unless
+// KEIBIDROP_WARM_HEADS=1: they slowed a cold walk at a 190 ms round trip.
+const WarmHeadMinRTT = 15 * time.Millisecond
+
+// warmHeadRate is the link rate the head budget assumes when it turns a round
+// trip into bytes: a good WAN path.
+const warmHeadRate = 32 << 20 // bytes per second
+
+// WarmHeadMaxBudget caps one batch with heads: past it the bytes for files
+// nobody opens cost more than the round trips they save.
+const WarmHeadMaxBudget = 32 << 20
+
+// warmWalkWindow: a second cold first read in the same directory within this
+// long is a walk of that directory (tar, grep -r, a copy). A lone cold open,
+// as in random access, warms only the small files, as before.
+const warmWalkWindow = 3 * time.Second
+
+// warmPlan is the head size and batch budget for a walk at rtt. Below
+// WarmHeadMinRTT: no heads. From it: one-unit heads, twice the bandwidth-delay
+// product, within WarmBatchBudget and WarmHeadMaxBudget.
+func warmPlan(rtt time.Duration, unit int64) (head, budget int64) {
+	if rtt < WarmHeadMinRTT || unit <= 0 || unit > ProbeFetch {
+		return 0, WarmBatchBudget
+	}
+	bdp := int64(float64(warmHeadRate) * rtt.Seconds())
+	return unit, min(max(2*bdp, int64(WarmBatchBudget)), int64(WarmHeadMaxBudget))
+}
+
 // warmClaim is one file claimed for a warm batch.
 type warmClaim struct {
 	path     string
@@ -37,6 +66,8 @@ type warmClaim struct {
 	bf       *blockFetch
 	bm       *ChunkBitmap // Bitmap snapshot at claim time. A swap mid-warm voids the claim.
 	size     int64
+	need     int64  // Bytes from offset 0 this claim lands: the file, or its head.
+	buf      []byte // The head as its frames arrive.
 	lf       *os.File
 	openPath string
 	done     bool
@@ -70,10 +101,15 @@ func (c *warmClaim) finish(d *Dir, err error) {
 	c.f.finishBlockFetch(0, c.bf, err)
 }
 
-// maybeWarmSiblings starts a warm batch for the directory of a cold small-file
-// read, at most one per directory at a time. Cheap on the read path: two flag
-// loads and one map lookup.
+// maybeWarmSiblings is maybeWarmDir for a cold read of a small file.
 func (d *Dir) maybeWarmSiblings(path string) {
+	d.maybeWarmDir(path, 0)
+}
+
+// maybeWarmDir starts a warm batch for the folder of a cold first read, one per
+// folder at a time. A small file warms its small siblings; with heads on, a
+// second cold read there within warmWalkWindow warms the heads too.
+func (d *Dir) maybeWarmDir(path string, size int64) {
 	r := d.Root
 	if r == nil {
 		r = d
@@ -89,24 +125,39 @@ func (d *Dir) maybeWarmSiblings(path string) {
 	if dirPath == "" {
 		dirPath = "/"
 	}
+	head, budget := int64(0), int64(WarmBatchBudget)
+	if r.warmHeadsOn {
+		head, budget = warmPlan(d.LinkRTT(), d.fetchUnit())
+	}
+	now := time.Now()
 	r.warmMu.Lock()
+	walk := r.lastColdDir == dirPath && now.Sub(r.lastColdAt) < warmWalkWindow
+	r.lastColdDir, r.lastColdAt = dirPath, now
+	if !walk {
+		head, budget = 0, WarmBatchBudget
+	}
+	if size > SmallFileWarmThreshold && head == 0 {
+		r.warmMu.Unlock()
+		return // A bigger file alone warms nothing.
+	}
 	if r.warmDirs == nil {
 		r.warmDirs = make(map[string]time.Time)
 	}
 	next, exists := r.warmDirs[dirPath]
-	if exists && (next.IsZero() || time.Now().Before(next)) {
+	if exists && (next.IsZero() || now.Before(next)) {
 		r.warmMu.Unlock()
 		return
 	}
 	r.warmDirs[dirPath] = time.Time{} // In flight.
 	r.warmMu.Unlock()
-	go d.warmSiblings(dirPath, path)
+	go d.warmSiblings(dirPath, path, head, budget)
 }
 
 // collectWarmCandidates lists the announced, uncached, unedited small files of
-// dirPath, in name order rotated to start after the trigger file, bounded by
-// the batch budget and the server's path cap.
-func (d *Dir) collectWarmCandidates(dirPath, triggerPath string) []*warmClaim {
+// dirPath, and with head > 0 the bigger files whose first head bytes are not
+// here, in name order rotated to start after the trigger file, bounded by
+// budget and the server's path cap.
+func (d *Dir) collectWarmCandidates(dirPath, triggerPath string, head, budgetCap int64) []*warmClaim {
 	r := d.Root
 	if r == nil {
 		r = d
@@ -143,36 +194,47 @@ func (d *Dir) collectWarmCandidates(dirPath, triggerPath string) []*warmClaim {
 	var claims []*warmClaim
 	var budget int64
 	for _, c := range rotated {
-		if len(claims) >= WarmBatchMaxFiles || budget >= WarmBatchBudget {
+		if len(claims) >= WarmBatchMaxFiles || budget >= budgetCap {
 			break
 		}
 		c.f.metaMu.RLock()
 		bm := c.f.Bitmap
 		notSynced := c.f.NotLocalSynced
 		edited := c.f.LocalNewer || c.f.HadEdits
-		gone := c.f.PeerStoppedSharing || c.f.localGone
+		gone := c.f.PeerStoppedSharing.Load() || c.f.localGone
 		c.f.metaMu.RUnlock()
 		if bm == nil || !notSynced || edited || gone {
 			continue
 		}
 		size := bm.FileSize()
-		if size <= 0 || size > SmallFileWarmThreshold || bm.IsComplete() {
+		if size <= 0 || bm.IsComplete() {
 			continue
+		}
+		need := size
+		if size > SmallFileWarmThreshold {
+			// A head: the first fetch unit, the one a cold first read claims.
+			if head <= 0 {
+				continue
+			}
+			need = min(size, head)
+			if bm.HasRange(0, int(need)) {
+				continue
+			}
 		}
 		bf, leader := c.f.beginBlockFetch(0)
 		if !leader {
 			continue // A reader or another warm owns it.
 		}
 		c.f.Download.Reset(uint64(size))
-		claims = append(claims, &warmClaim{path: c.path, f: c.f, bf: bf, bm: bm, size: size})
-		budget += size
+		claims = append(claims, &warmClaim{path: c.path, f: c.f, bf: bf, bm: bm, size: size, need: need})
+		budget += need
 	}
 	return claims
 }
 
-// warmSiblings runs one warm batch for dirPath. Every claim settles on every
-// exit path: an unsettled claim would hang the FUSE readers waiting on it.
-func (d *Dir) warmSiblings(dirPath, triggerPath string) {
+// warmSiblings runs one warm batch for dirPath, up to budget bytes. Every claim
+// settles on every exit path, or the FUSE readers waiting on it hang.
+func (d *Dir) warmSiblings(dirPath, triggerPath string, head, budget int64) {
 	r := d.Root
 	if r == nil {
 		r = d
@@ -198,7 +260,7 @@ func (d *Dir) warmSiblings(dirPath, triggerPath string) {
 		return
 	}
 
-	claims := d.collectWarmCandidates(dirPath, triggerPath)
+	claims := d.collectWarmCandidates(dirPath, triggerPath, head, budget)
 	if len(claims) == 0 {
 		ok = true // Nothing to warm. The next cold miss rescans.
 		return
@@ -232,7 +294,13 @@ func (d *Dir) warmSiblings(dirPath, triggerPath string) {
 
 	bctx, cancel := context.WithTimeout(ctx, warmBatchTimeout)
 	defer cancel()
-	recv, err := br.ReadBatch(bctx, paths, WarmBatchBudget)
+	var recv types.BatchFrameReceiver
+	var err error
+	if hr, ok := provider.(types.BatchHeadReader); ok && head > 0 {
+		recv, err = hr.ReadBatchHeads(bctx, paths, uint64(budget), uint64(head))
+	} else {
+		recv, err = br.ReadBatch(bctx, paths, uint64(budget))
+	}
 	if err != nil {
 		if errors.Is(err, types.ErrBatchUnsupported) {
 			r.batchUnsupported.Store(true)
@@ -256,19 +324,32 @@ func (d *Dir) warmSiblings(dirPath, triggerPath string) {
 		if c == nil || c.done {
 			continue
 		}
-		if frame.ErrCode != 0 {
+		if frame.ErrCode != 0 || int64(frame.TotalSize) != c.size {
+			// A size that moved means the origin's view of the file drifted:
+			// skip it, the per-file path recovers.
 			c.finish(d, errBlockFetchIncomplete)
 			continue
 		}
-		// The warm threshold is below the server frame cap, so a warmed file
-		// arrives as exactly one frame. Anything else means the origin's view
-		// of the file drifted: skip it, the per-file path recovers.
-		if frame.Offset != 0 || !frame.FileDone ||
-			int64(frame.TotalSize) != c.size || int64(len(frame.Data)) != c.size {
+		// A small file arrives as one frame. A head comes in frames, in
+		// order; a peer that predates heads sends the whole file, and the
+		// claim keeps its first need bytes. A gap is drift, as above.
+		if off := int64(frame.Offset); off != int64(len(c.buf)) {
 			c.finish(d, errBlockFetchIncomplete)
 			continue
 		}
-		d.landWarmFile(c, frame.Data)
+		data := frame.Data
+		if len(c.buf) == 0 && int64(len(data)) >= c.need {
+			d.landWarmFile(c, data[:c.need])
+			continue
+		}
+		take := min(int64(len(data)), c.need-int64(len(c.buf)))
+		c.buf = append(c.buf, data[:take]...)
+		if int64(len(c.buf)) >= c.need {
+			d.landWarmFile(c, c.buf)
+			c.buf = nil
+		} else if frame.FileDone {
+			c.finish(d, errBlockFetchIncomplete) // The file ended short of the claim.
+		}
 	}
 }
 
@@ -348,10 +429,15 @@ func (d *Dir) landWarmFile(c *warmClaim, data []byte) {
 		c.finish(d, errBlockFetchIncomplete)
 		return
 	}
+	// Mark the chunks the data covers whole: all of a small file, the full
+	// chunks of a head.
 	cs := int64(c.bm.ChunkSizeBytes())
-	for chunk := 0; int64(chunk)*cs < c.size; chunk++ {
+	for chunk := 0; int64(chunk)*cs < int64(len(data)); chunk++ {
 		begin := int64(chunk) * cs
 		end := min(begin+cs, c.size)
+		if end > int64(len(data)) {
+			break
+		}
 		c.bm.Set(chunk)
 		c.bm.SetHash(chunk, xxh3.Hash(data[begin:end]))
 	}
@@ -366,5 +452,8 @@ func (d *Dir) landWarmFile(c *warmClaim, data []byte) {
 	c.f.metaMu.Unlock()
 
 	r.warmFiles.Add(1)
+	if int64(len(data)) < c.size {
+		r.warmHeads.Add(1)
+	}
 	c.finish(d, nil)
 }

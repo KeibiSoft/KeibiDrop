@@ -21,12 +21,20 @@ import (
 const identityFile = "identity.enc"
 
 // CurrentIdentitySchemaVersion is the schema_version written by this build.
-const CurrentIdentitySchemaVersion = 1
+// Version 2 (0.6.0) adds the display name and the device kind. A version 1
+// envelope reads as before, with both empty; it is written back as version 2
+// at the next Save.
+const CurrentIdentitySchemaVersion = 2
 
 type DeviceIdentity struct {
 	Fingerprint string
 	Keys        *kbc.OwnKeys
 	CreatedAt   time.Time
+	// Name is the display name a friend sees next to the safety words; Kind is
+	// a session.Kind constant. Both are this device's own claim, sent in the
+	// handshake and the encrypted registration.
+	Name string
+	Kind string
 }
 
 // serializedIdentity is the JSON-serializable form of DeviceIdentity.
@@ -36,6 +44,8 @@ type serializedIdentity struct {
 	X25519Seed    []byte    `json:"x25519_seed"`
 	MLKEMSeed     []byte    `json:"mlkem_seed"`
 	CreatedAt     time.Time `json:"created_at"`
+	Name          string    `json:"name,omitempty"`
+	Kind          string    `json:"kind,omitempty"`
 }
 
 // LoadOrCreate loads an existing identity from configDir using src, or
@@ -109,6 +119,8 @@ func (d *DeviceIdentity) Save(configDir string, src MasterKeySource) error {
 		X25519Seed:    d.Keys.X25519Private.Bytes(),
 		MLKEMSeed:     d.Keys.MlKemPrivate.Bytes(),
 		CreatedAt:     d.CreatedAt,
+		Name:          d.Name,
+		Kind:          d.Kind,
 	}
 
 	jsonBytes, err := json.Marshal(&s)
@@ -204,6 +216,8 @@ func fromSerialized(s *serializedIdentity) (*DeviceIdentity, error) {
 		Fingerprint: fp,
 		Keys:        keys,
 		CreatedAt:   s.CreatedAt,
+		Name:        s.Name,
+		Kind:        s.Kind,
 	}, nil
 }
 

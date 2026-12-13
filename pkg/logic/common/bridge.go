@@ -5,8 +5,10 @@ package common
 import (
 	"crypto/sha256"
 	"fmt"
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 	"log/slog"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,7 +28,15 @@ func bridgeRoomToken(ownFingerprint, peerFingerprint, direction string) [32]byte
 }
 
 // bridgeHintApexes are the only domains a relay-suggested bridge may live under.
-var bridgeHintApexes = []string{"keibidrop.com", "keibisoft.com"}
+var bridgeHintApexes = seam.New([]string{"keibidrop.com", "keibisoft.com"})
+
+// bridgeWalk is the bridge list the relay handed this connect and the entry the
+// next dial takes, the same list on both peers. Under kd.mu. Empty between
+// connects and with a 0.5.x relay, which leaves every dial unchanged.
+type bridgeWalk struct {
+	list []string
+	at   int
+}
 
 // prepareBridgePolicy runs at room entry, before any relay exchange. Strict mode
 // clears the bridge address here, so every fallback site downstream sees no
@@ -39,16 +49,17 @@ func (kd *KeibiDrop) prepareBridgePolicy(logger *slog.Logger) {
 	}
 	kd.bridgeBase = kd.BridgeAddr
 	kd.bridgeFellBack.Store(false)
+	kd.mu.Lock()
+	kd.bridgeWalk = bridgeWalk{} // the list belongs to one connect; this one's answers fill it
+	kd.mu.Unlock()
 	kd.resetTokenSession()
 }
 
-// acceptBridgeHint applies a relay-suggested bridge address. The field rides
-// outside the encrypted blob, so a hostile relay could steer both peers to an
-// arbitrary host: accept only allowlisted hosts on peer-range ports. Never
-// apply a hint while a session is up, because a live session that changes its
-// dial target reconnects against a different bridge than its peer.
-func (kd *KeibiDrop) acceptBridgeHint(hint string, logger *slog.Logger) {
-	if hint == "" || hint == kd.BridgeAddr || kd.StrictMode {
+// acceptBridgeHint applies a relay's bridge hint and walk list. Both ride
+// outside the encrypted blob, so only allowlisted hosts on peer-range ports
+// pass. No hint applies during a session, so both peers keep one bridge.
+func (kd *KeibiDrop) acceptBridgeHint(hint string, list []string, logger *slog.Logger) {
+	if hint == "" || kd.StrictMode {
 		return
 	}
 	kd.mu.Lock()
@@ -62,8 +73,60 @@ func (kd *KeibiDrop) acceptBridgeHint(hint string, logger *slog.Logger) {
 		logger.Warn("Bridge hint rejected", "hint", hint)
 		return
 	}
-	logger.Info("Relay assigned bridge", "bridge", hint)
+	walk := []string{hint}
+	for _, b := range list {
+		switch {
+		case b == hint || slices.Contains(walk, b):
+		case !validBridgeHintAddr(b):
+			logger.Warn("Bridge list entry rejected", "entry", b)
+		default:
+			walk = append(walk, b)
+		}
+	}
+	changed := hint != kd.BridgeAddr
+	kd.mu.Lock()
+	if changed {
+		kd.bridgeWalk = bridgeWalk{list: walk}
+	} else {
+		// The pick stands: a list that grew or shrank keeps the walk's place.
+		kd.bridgeWalk.list = walk
+		kd.bridgeWalk.at = min(kd.bridgeWalk.at, len(walk))
+	}
+	kd.mu.Unlock()
+	if !changed {
+		return
+	}
+	kd.bridgeFellBack.Store(false)
 	kd.BridgeAddr = hint
+	logger.Info("Relay assigned bridge", "bridge", hint, "walk", walk)
+	// A leg parked on the old bridge waits for a joiner who dials the new one.
+	kd.closeParkedBridgeIn()
+}
+
+// BridgeList is the relay's bridge list for the connect in flight or the
+// session it made, the pick first; empty with no list (a 0.5.x relay) and
+// between connects. kd status and kd peer-info show it as `bridges`.
+func (kd *KeibiDrop) BridgeList() []string {
+	kd.mu.Lock()
+	defer kd.mu.Unlock()
+	return append([]string{}, kd.bridgeWalk.list...)
+}
+
+// bridgeAfter moves the walk past a failed dial of addr and names the next
+// entry. False when the list is spent, when addr is not the walk's entry, or
+// during a live session, whose reconnect keeps its bridge.
+func (kd *KeibiDrop) bridgeAfter(addr string) (string, bool) {
+	kd.mu.Lock()
+	defer kd.mu.Unlock()
+	w := &kd.bridgeWalk
+	if kd.ReconnectManager != nil || w.at >= len(w.list) || w.list[w.at] != addr {
+		return "", false
+	}
+	w.at++
+	if w.at < len(w.list) {
+		return w.list[w.at], true
+	}
+	return "", false
 }
 
 // validBridgeHintAddr accepts host:port with the host under an allowlisted
@@ -78,7 +141,7 @@ func validBridgeHintAddr(addr string) bool {
 		return false
 	}
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
-	for _, apex := range bridgeHintApexes {
+	for _, apex := range bridgeHintApexes.Load() {
 		if host == apex || strings.HasSuffix(host, "."+apex) {
 			return true
 		}
@@ -86,25 +149,39 @@ func validBridgeHintAddr(addr string) bool {
 	return false
 }
 
-// effectiveBridgeAddr is the address every bridge lane must dial. After a
-// failover it is the base address, so TCP pairs, the UDP lane, and reconnects
-// all pair on the same bridge.
+// effectiveBridgeAddr is the address every bridge lane dials: the walk's entry,
+// else the hint, else the base after a failover, so TCP, UDP and reconnects
+// pair on one bridge.
 func (kd *KeibiDrop) effectiveBridgeAddr() string {
 	if kd.bridgeFellBack.Load() && kd.bridgeBase != "" {
 		return kd.bridgeBase
+	}
+	kd.mu.Lock()
+	defer kd.mu.Unlock()
+	if w := kd.bridgeWalk; w.at < len(w.list) {
+		return w.list[w.at]
 	}
 	return kd.BridgeAddr
 }
 
 // dialBridgeDir connects to the bridge relay and sends a direction-tagged room
-// token. One failed dial gets one more try: the same address for a transient
-// blip, or the base address when an assigned bridge is unreachable. A failover
-// sticks for the session. Both peers converge only when both fail the assigned
-// dial (bridge down); one-sided reachability still fails the connect.
+// token. A failed dial gets one more try: the next bridge on the relay's list
+// (the same on both peers), else the same address, or the base, which sticks.
 func (kd *KeibiDrop) dialBridgeDir(direction string, logger *slog.Logger) (net.Conn, error) {
 	addr := kd.effectiveBridgeAddr()
 	conn, err := kd.dialBridgeAddr(addr, direction, logger)
 	if err == nil {
+		return conn, nil
+	}
+
+	if next, ok := kd.bridgeAfter(addr); ok {
+		logger.Warn("Bridge unreachable, taking the next one on the relay's list",
+			"failed", addr, "next", next, "error", err)
+		conn, nextErr := kd.dialBridgeAddr(next, direction, logger)
+		if nextErr != nil {
+			kd.bridgeAfter(next) // the attempt after this one moves on again
+			return nil, fmt.Errorf("bridge %s: %v; bridge %s: %w", addr, err, next, nextErr)
+		}
 		return conn, nil
 	}
 
@@ -172,7 +249,7 @@ func (kd *KeibiDrop) dialBridgeAddr(addr, direction string, logger *slog.Logger)
 // while the creator runs its direct window, and the next bridge phase reads it.
 func (kd *KeibiDrop) bridgeInbound(logger *slog.Logger) bool {
 	if parked := kd.takeParkedBridgeIn(); parked != nil {
-		if err := session.PerformInboundHandshakeWait(kd.session, parked, bridgeRoundWait); err == nil {
+		if err := session.PerformInboundHandshakeWait(kd.session, parked, bridgeRoundWait.Load()); err == nil {
 			logger.Info("Joiner arrived on the bridge leg parked from the last round")
 			return true
 		} else {
@@ -190,7 +267,7 @@ func (kd *KeibiDrop) bridgeInbound(logger *slog.Logger) bool {
 	// until the REMOTE bridge closes the unpaired room, which is what produced the
 	// +38s EOF and made the round length a property of the bridge, not of us. The
 	// handshake clears the deadline itself once the conn becomes the transport.
-	if err := session.PerformInboundHandshakeWait(kd.session, inConn, bridgeRoundWait); err != nil {
+	if err := session.PerformInboundHandshakeWait(kd.session, inConn, bridgeRoundWait.Load()); err != nil {
 		kd.session.ResetInboundCrypto()
 		kd.parkBridgeIn(inConn)
 		logger.Info("No joiner on the bridge this round", "error", err)

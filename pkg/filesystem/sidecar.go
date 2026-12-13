@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	winfuse "github.com/winfsp/cgofuse/fuse"
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 )
 
 type winfuseStat = winfuse.Stat_t
@@ -47,6 +47,11 @@ func (f *File) flushSidecar() {
 		f.sidecarTimer = nil
 	}
 	f.sidecarMu.Unlock()
+	// The friend removed the file: its copy and sidecar go, and a new sidecar
+	// is an orphan that the mount hides and that keeps the folder.
+	if f.PeerStoppedSharing.Load() {
+		return
+	}
 	f.metaMu.RLock()
 	bm := f.Bitmap
 	real := f.RealPathOfFile
@@ -66,6 +71,11 @@ func (f *File) flushSidecar() {
 	}
 	if err := SaveSidecar(BitmapPath(real), bm, meta); err != nil && f.logger != nil {
 		f.logger.Debug("Sidecar write failed", "path", real, "error", err)
+	}
+	// The remove marks the object before it deletes the copy and the
+	// sidecar. A remove that ran during this write leaves the sidecar to us.
+	if f.PeerStoppedSharing.Load() {
+		_ = os.Remove(BitmapPath(real))
 	}
 }
 

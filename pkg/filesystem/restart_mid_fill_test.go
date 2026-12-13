@@ -16,9 +16,9 @@ import (
 	"time"
 
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
 	"github.com/stretchr/testify/require"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 // stoppableProvider is a fillProvider whose fill can be refused: the link

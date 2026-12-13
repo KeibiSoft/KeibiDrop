@@ -9,6 +9,7 @@
 package filesystem
 
 import (
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,10 +30,10 @@ const lowDiskClear = LowDiskFloor + ReadAheadBlock
 const diskGuardTTL = time.Second
 
 // freeDiskSpace is what the guard asks the OS; tests replace it.
-var freeDiskSpace = func(path string) (uint64, error) {
+var freeDiskSpace = seam.New(func(path string) (uint64, error) {
 	avail, _, _, err := GetFreeDiskSpace(path)
 	return avail, err
-}
+})
 
 // diskGuard remembers the last free-space answer and whether the disk is
 // under the floor. Root-only, like the callbacks.
@@ -75,7 +76,7 @@ func (d *Dir) fetchAllowed() bool {
 	var crossed *bool
 	if time.Since(g.checked) >= diskGuardTTL {
 		g.checked = time.Now()
-		if free, err := freeDiskSpace(r.LocalDownloadFolder); err == nil {
+		if free, err := freeDiskSpace.Load()(r.LocalDownloadFolder); err == nil {
 			g.free = free
 			was := g.low.Load()
 			low := was

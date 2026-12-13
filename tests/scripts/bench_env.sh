@@ -1,3 +1,4 @@
+#!/bin/bash
 # ABOUTME: Benchmark environment setup for KeibiDrop McGeoch-style regression tests.
 # ABOUTME: Sources or runs standalone; idempotent — safe to call before each experiment run.
 

@@ -35,8 +35,9 @@ func TestFoldSurvivesConnReinstall(t *testing.T) {
 	secret := bytes.Repeat([]byte{7}, 32)
 	sess.stageFoldBothConns(secret, false)
 
-	// Reconnect: the handshake installs fresh conns (epoch 0) into the same session.
-	peerWriter, freshInbound := newConnPair(t, key, suite)
+	// Reconnect: the handshake installs fresh conns (epoch 0), on a new key, into the same
+	// session. The fold secret travels in the session, not in the conn key.
+	peerWriter, freshInbound := newConnPair(t, testkit.RandBytes(t, 32), suite)
 	peerWriter.SetKeyUpdate(true)
 	freshInbound.SetKeyUpdate(true)
 	sess.installInbound(freshInbound)
@@ -64,7 +65,6 @@ func TestFoldSurvivesConnReinstall(t *testing.T) {
 // "decryption failed at epoch N".
 func TestFoldStageInstallOrdering(t *testing.T) {
 	logger := testkit.DiscardLogger()
-	key := testkit.RandBytes(t, 32)
 	suite := kbc.CipherChaCha20
 	secret := bytes.Repeat([]byte{9}, 32)
 
@@ -72,11 +72,11 @@ func TestFoldStageInstallOrdering(t *testing.T) {
 		sess := NewSession(logger, "", time.Minute)
 		// A pre-existing conn so stageFoldBothConns has a live lane to stage (its snapshot is
 		// non-empty); the fresh install below is the one racing the round.
-		_, seed := newConnPair(t, key, suite)
+		_, seed := newConnPair(t, testkit.RandBytes(t, 32), suite)
 		seed.SetKeyUpdate(true)
 		sess.installInbound(seed)
 
-		peerWriter, freshInbound := newConnPair(t, key, suite)
+		peerWriter, freshInbound := newConnPair(t, testkit.RandBytes(t, 32), suite)
 		peerWriter.SetKeyUpdate(true)
 		freshInbound.SetKeyUpdate(true)
 

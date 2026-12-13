@@ -162,7 +162,7 @@ func TestRoomSocket_PoisonOnlyRebindsAPairedSocket(t *testing.T) {
 	require.Zero(t, relay.pairCount(), "one peer alone must never produce a pairing")
 
 	// Paired: a counterpart registers, the room pairs, and now poison must rebind.
-	counterpart, err := net.ListenUDP("udp", nil)
+	counterpart, err := net.ListenUDP("udp", loopbackUDP)
 	require.NoError(t, err)
 	defer counterpart.Close()
 	relayAddr, err := net.ResolveUDPAddr("udp", relay.addr())
@@ -200,6 +200,7 @@ func TestEnsureQUICMaintainer_ArmsAfterAStaleMaintainerReleases(t *testing.T) {
 		BridgeAddr:     relay.addr(),
 	}
 
+	kd.quicGen.Store(7) // the bring-up being armed
 	// A previous generation's maintainer is parked and still holds the flag.
 	require.True(t, kd.quicRedialing.CompareAndSwap(false, true))
 	kd.mu.Lock()

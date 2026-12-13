@@ -63,24 +63,28 @@ func (r *rotatingLog) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// rotateLocked moves the current file to .1 and opens a fresh one. The rename
-// runs with the file still open: the open handle follows the file, so nothing
-// written in between is lost. Where the rename is refused (another process
-// holds the file on Windows) the log stays where it is and appending goes on,
-// since a large file beats lost lines.
+// rotateLocked moves the current file to .1 and opens a fresh one. The file is
+// closed first: Windows refuses to rename an open file. If the rename still
+// fails (another process holds the file), appending goes on in the same file.
 func (r *rotatingLog) rotateLocked() {
 	old := r.path + ".1"
+	_ = r.f.Close()
 	_ = os.Remove(old) // Rename does not replace on Windows.
-	if err := os.Rename(r.path, old); err != nil {
-		return
+	prev := r.path
+	if os.Rename(r.path, old) == nil {
+		prev = old
 	}
 	f, err := os.OpenFile(r.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		return // the old handle keeps writing into .1
+		if f, err = os.OpenFile(prev, os.O_WRONLY|os.O_APPEND, 0o644); err != nil {
+			return
+		}
 	}
-	_ = r.f.Close()
 	r.f = f
 	r.size = 0
+	if st, err := f.Stat(); err == nil {
+		r.size = st.Size()
+	}
 }
 
 func (r *rotatingLog) Close() error {

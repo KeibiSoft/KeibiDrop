@@ -9,9 +9,8 @@ package common
 
 import (
 	"context"
-	"log/slog"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"net/url"
-	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,11 +23,9 @@ import (
 // #122: cancelling earlier races the in-flight DISCONNECT RPC response write
 // and either crashes the gRPC server or leaks Serve()/ClientConn goroutines.
 func TestHandleNotifyDisconnectHonorsGraceDelay(t *testing.T) {
-	origDelay := grpcDisconnectGraceDelay
-	grpcDisconnectGraceDelay = 50 * time.Millisecond
-	t.Cleanup(func() { grpcDisconnectGraceDelay = origDelay })
+	testkit.Swap(t, grpcDisconnectGraceDelay, 50*time.Millisecond)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	logger := testkit.TestLogger(t)
 	relayURL, _ := url.Parse("https://localhost:9999")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -46,6 +43,6 @@ func TestHandleNotifyDisconnectHonorsGraceDelay(t *testing.T) {
 	require.NotZero(t, got, "Cancel was never invoked by handleNotifyDisconnect")
 
 	elapsed := time.Unix(0, got).Sub(start)
-	require.GreaterOrEqual(t, elapsed, grpcDisconnectGraceDelay,
+	require.GreaterOrEqual(t, elapsed, grpcDisconnectGraceDelay.Load(),
 		"Cancel fired too early (in-flight RPC response would race teardown)")
 }

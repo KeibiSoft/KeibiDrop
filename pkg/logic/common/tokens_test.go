@@ -94,7 +94,8 @@ func TestWalletAddPersistAndPerms(t *testing.T) {
 	sums := w2.Summaries()
 	require.Len(t, sums, 1)
 	require.Equal(t, 60, sums[0].UnitsLeft)
-	require.Equal(t, code, sums[0].Code)
+	require.Equal(t, MaskTokenCode(code), sums[0].Code, "a summary shows the code masked")
+	require.Equal(t, code, w2.Codes()[0].Code, "the reloaded chain gives back the same code")
 	require.NotNil(t, w2.pickFunded(), "60 units left but no funded pick")
 
 	w2.markRevealed(w2.pickFunded(), 100, false)
@@ -267,6 +268,24 @@ func TestNoteBusySignalThrottleAndFundedMute(t *testing.T) {
 
 	st := kd2.BridgeInfo()
 	require.NotZero(t, st.WalletGB, "BridgeInfo lost the wallet balance")
+}
+
+// kd status showed "Relay is busy right now" to a paid session long after
+// the relay stopped reporting load: the notice follows the busy flag.
+func TestBridgeInfo_NoticeOnlyWhileBusy(t *testing.T) {
+	kd := newTokenTestKD(t, "")
+	kd.noteBusySignal(true, "server copy")
+	st := kd.BridgeInfo()
+	require.True(t, st.Busy)
+	require.Equal(t, "server copy", st.Notice)
+
+	kd.noteBusySignal(false, "")
+	st = kd.BridgeInfo()
+	require.False(t, st.Busy)
+	require.Empty(t, st.Notice, "a stale busy notice stayed in the status")
+
+	kd.noteBusySignal(true, "")
+	require.Equal(t, "server copy", kd.BridgeInfo().Notice, "a busy signal without text reuses the last server copy")
 }
 
 func TestCreditLevelEvents(t *testing.T) {
@@ -545,4 +564,56 @@ func TestReveals_TargetIsRelativeToTheChainPosition(t *testing.T) {
 	oldTarget := ts.sessionUnits() + revealLead
 	require.Less(t, oldTarget, c.Revealed,
 		"the old target sat below the chain position, which is why nothing was ever revealed")
+}
+
+// A code is like cash, and summaries go into logs and agent transcripts:
+// a summary never holds a spendable code, only Codes does.
+func TestSummaries_ShowNoSpendableCode(t *testing.T) {
+	w, err := openTokenWallet(t.TempDir())
+	require.NoError(t, err)
+	code := encodeTokenCode(testSeed(t), 100)
+	_, err = w.Add(code)
+	require.NoError(t, err)
+
+	masked := w.Summaries()[0].Code
+	require.NotEqual(t, code, masked)
+	require.Equal(t, "KDT1.…"+code[len(code)-4:], masked)
+	_, _, err = decodeTokenCode(masked)
+	require.Error(t, err, "a masked code must not decode")
+
+	require.Equal(t, code, w.Codes()[0].Code)
+	require.Equal(t, w.Summaries()[0].GBLeft, w.Codes()[0].GBLeft)
+}
+
+func TestMaskTokenCode_ShortOrUntagged(t *testing.T) {
+	require.Equal(t, "…", MaskTokenCode(""))
+	require.Equal(t, "…", MaskTokenCode("KDT1.abc"))
+	require.Equal(t, "…", MaskTokenCode("no-tag-at-all"))
+}
+
+// A session on the free bridge shows one gentle line, the same on every
+// client: its speed is capped and a data pack unlocks full speed. A paid
+// session and a direct one show nothing.
+func TestBridgeInfo_OnlyTheFreeBridgeShowsTheSpeedHint(t *testing.T) {
+	kd := newTokenTestKD(t, "")
+	kd.bridgeBase = "bridge.example:26600"
+	kd.bridgeFellBack.Store(true)
+
+	kd.ConnectionMode = "bridge"
+	st := kd.BridgeInfo()
+	require.NotEmpty(t, st.Via, "the session rides the bridge")
+	require.True(t, st.Capped)
+	require.Equal(t, FreeBridgeHint, st.Hint)
+
+	kd.tokenSess = &tokenSession{}
+	kd.tokenSess.paid.Store(true)
+	st = kd.BridgeInfo()
+	require.False(t, st.Capped, "a paid session runs at full speed")
+	require.Empty(t, st.Hint)
+
+	kd.tokenSess = nil
+	kd.ConnectionMode = "direct"
+	st = kd.BridgeInfo()
+	require.False(t, st.Capped, "a direct connection never touches the bridge")
+	require.Empty(t, st.Hint)
 }

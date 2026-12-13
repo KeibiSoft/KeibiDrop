@@ -7,8 +7,8 @@
 package tests
 
 import (
-	"bytes"
 	"fmt"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"runtime"
 	"testing"
 	"time"
@@ -28,16 +28,14 @@ func TestSoak_RatchetChurnNoGoroutineLeak(t *testing.T) {
 
 	// Ratchet ON (default). Drop the byte threshold so every transfer forces an epoch bump;
 	// restore it so no later test inherits it.
-	origBytes, origMsgs := session.RekeyBytesThreshold, session.RekeyMsgsThreshold
-	session.RekeyBytesThreshold = 1 << 20
-	t.Cleanup(func() { session.RekeyBytesThreshold, session.RekeyMsgsThreshold = origBytes, origMsgs })
+	testkit.Swap(t, session.RekeyBytesThreshold, 1<<20)
 
 	tp := SetupPeerPair(t, false)
 	require := require.New(t)
 	requireResilienceReady(t, tp)
 	initiator, _ := rekeyRoles(t, tp)
 
-	payload := bytes.Repeat([]byte("soak-ratchet-pl!"), 96*1024) // ~1.5 MiB, over the 1 MiB threshold
+	payload := incompressibleBytes(0x50a4, 16*96*1024) // ~1.5 MiB, over the 1 MiB threshold, and incompressible so the wire carries it whole
 
 	// Warm up so every lazily-created goroutine/buffer exists before we snapshot the baseline.
 	for i := 0; i < 3; i++ {

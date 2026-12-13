@@ -45,6 +45,36 @@ func TestSessionState_ConnectWaitIsShownThenCleared(t *testing.T) {
 	require.Equal(t, "Not connected", kd.SessionState().Text)
 }
 
+// A mount that failed says why on the state line, so kd status, the kdmcp
+// status tool and the app give the reason and not only the log.
+func TestSessionState_AFailedMountSaysWhy(t *testing.T) {
+	const why = "FUSE mount failed for /x: ensure user_allow_other is set in /etc/fuse.conf"
+	type stateCase struct {
+		name      string
+		fuse      bool
+		running   bool
+		reason    string
+		wantState string
+		wantError string
+	}
+	cases := []stateCase{
+		{"the mount failed", true, true, why, StateMountFailed, why},
+		{"a mount is still due", true, true, "", StateMountGone, ""},
+		{"FUSE is off", false, true, why, StateConnected, ""},
+		{"no session", true, false, why, StateIdle, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			kd := &KeibiDrop{logger: quietLogger(), wallet: &TokenWallet{}, IsFUSE: c.fuse}
+			kd.running.Store(c.running)
+			kd.mountFailed.Store(c.reason)
+			st := kd.SessionState()
+			require.Equal(t, c.wantState, st.State)
+			require.Equal(t, c.wantError, st.MountError)
+		})
+	}
+}
+
 func TestBytesPerSecond(t *testing.T) {
 	require.Equal(t, uint64(2_000_000), bytesPerSecond(3_000_000, 1_000_000, time.Second))
 	require.Equal(t, uint64(500_000), bytesPerSecond(1_000_000, 0, 2*time.Second))

@@ -32,7 +32,9 @@ type TrialSpec struct {
 	TrialID    uint64  `json:"trial_id"`
 }
 
-func (s *TrialSpec) isUDP() bool  { return s.Lane == "udp" || s.Lane == "udp-batch" || s.Lane == "udp-gso" }
+func (s *TrialSpec) isUDP() bool {
+	return s.Lane == "udp" || s.Lane == "udp-batch" || s.Lane == "udp-gso"
+}
 func (s *TrialSpec) isQUIC() bool {
 	return s.Lane == "quic" || s.Lane == "quic-secure" || s.Lane == "quic-conn"
 }

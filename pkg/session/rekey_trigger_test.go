@@ -15,9 +15,7 @@ import (
 )
 
 func TestHealthMonitorProactiveRekeyTrigger(t *testing.T) {
-	old := RekeyBytesThreshold
-	RekeyBytesThreshold = 1
-	t.Cleanup(func() { RekeyBytesThreshold = old })
+	testkit.Swap(t, RekeyBytesThreshold, 1)
 
 	key := testkit.RandBytes(t, 32)
 	sink := &writeSink{}
@@ -49,7 +47,7 @@ func TestHealthMonitorProactiveRekeyTrigger(t *testing.T) {
 	m.TransferEnded()
 
 	// Below threshold: no rekey even when idle.
-	RekeyBytesThreshold = 1 << 62
+	RekeyBytesThreshold.Store(1 << 62)
 	require.False(t, sc.ShouldRekey())
 	require.False(t, m.maybeRekey(), "no rekey below threshold")
 	require.Equal(t, 1, fired)
@@ -59,9 +57,7 @@ func TestHealthMonitorProactiveRekeyTrigger(t *testing.T) {
 // key-update conn ratcheted to the wrap guard has to rotate on a fresh epoch-0 key.
 func TestHealthMonitorNearWrapTriggersRekey(t *testing.T) {
 	// Byte threshold out of reach so shouldRekey() is false; only near-wrap can fire.
-	old := RekeyBytesThreshold
-	RekeyBytesThreshold = 1 << 62
-	t.Cleanup(func() { RekeyBytesThreshold = old })
+	testkit.Swap(t, RekeyBytesThreshold, 1<<62)
 
 	key := testkit.RandBytes(t, 32)
 	sc := NewSecureConn(&writeSink{}, key, kbc.CipherChaCha20, NoncePrefixOutbound)
@@ -81,9 +77,7 @@ func TestHealthMonitorNearWrapTriggersRekey(t *testing.T) {
 // The QUIC lane ratchets independently of the TCP pair, so the near-wrap rescue must also fire when
 // only the ExtraEpoch (QUIC) source nears the guard while the TCP pair sits at epoch 0.
 func TestHealthMonitorQUICNearWrapTriggersRekey(t *testing.T) {
-	old := RekeyBytesThreshold
-	RekeyBytesThreshold = 1 << 62
-	t.Cleanup(func() { RekeyBytesThreshold = old })
+	testkit.Swap(t, RekeyBytesThreshold, 1<<62)
 
 	key := testkit.RandBytes(t, 32)
 	sc := NewSecureConn(&writeSink{}, key, kbc.CipherChaCha20, NoncePrefixOutbound)
@@ -109,9 +103,7 @@ func TestHealthMonitorQUICNearWrapTriggersRekey(t *testing.T) {
 // are cumulative and never reset by a ratchet, so ShouldRekey latches true while rotation is already
 // handled in band. Only the near-wrap disjunct may re-handshake it.
 func TestHealthMonitorVolumeTriggerGatedOffWhenRatcheting(t *testing.T) {
-	old := RekeyBytesThreshold
-	RekeyBytesThreshold = 1
-	t.Cleanup(func() { RekeyBytesThreshold = old })
+	testkit.Swap(t, RekeyBytesThreshold, 1)
 
 	key := testkit.RandBytes(t, 32)
 	sc := NewSecureConn(&writeSink{}, key, kbc.CipherChaCha20, NoncePrefixOutbound)

@@ -202,7 +202,9 @@ func (w *TokenWallet) remove(c *walletChain) {
 	}
 }
 
-// TokenChainSummary is what CLIs and UIs display.
+// TokenChainSummary is what CLIs and UIs display. Code is masked
+// (MaskTokenCode): display output goes into logs and agent transcripts, and a
+// code is like cash. Only Codes gives the full codes.
 type TokenChainSummary struct {
 	Code      string  `json:"code"`
 	GBTotal   float64 `json:"gb_total"`
@@ -212,7 +214,26 @@ type TokenChainSummary struct {
 	AddedAt   int64   `json:"added_at"`
 }
 
-func (w *TokenWallet) Summaries() []TokenChainSummary {
+func (w *TokenWallet) Summaries() []TokenChainSummary { return w.summaries(MaskTokenCode) }
+
+// Codes is Summaries with the full, spendable codes, for a backup that the
+// person asks for by name (kd tokens codes). Nothing else shows them.
+func (w *TokenWallet) Codes() []TokenChainSummary {
+	return w.summaries(func(code string) string { return code })
+}
+
+// MaskTokenCode keeps the format tag and the last four characters, so a
+// person can tell the chains apart. The last characters hold only checksum
+// bits, never seed bits.
+func MaskTokenCode(code string) string {
+	tag, body, ok := strings.Cut(code, ".")
+	if !ok || len(body) <= 4 {
+		return "…"
+	}
+	return tag + ".…" + body[len(body)-4:]
+}
+
+func (w *TokenWallet) summaries(show func(code string) string) []TokenChainSummary {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	out := make([]TokenChainSummary, 0, len(w.chains))
@@ -222,7 +243,7 @@ func (w *TokenWallet) Summaries() []TokenChainSummary {
 			left = 0
 		}
 		out = append(out, TokenChainSummary{
-			Code:      encodeTokenCode(c.seed, c.Units),
+			Code:      show(encodeTokenCode(c.seed, c.Units)),
 			GBTotal:   float64(c.Units) * float64(TokenUnitBytes) / float64(1<<30),
 			GBLeft:    float64(left) * float64(TokenUnitBytes) / float64(1<<30),
 			UnitsLeft: left,
@@ -322,7 +343,7 @@ func (kd *KeibiDrop) exhaustEvent() string {
 // noteCreditLevel surfaces the wallet's remaining credit: one event per
 // downward crossing of each threshold, re-armed by any top-up that clears
 // the low mark. The critical copy is honest: dry credit means the free
-// tier, which is only slower under contention, never a cutoff.
+// tier, which has a speed cap and is never a cutoff.
 func (kd *KeibiDrop) noteCreditLevel() {
 	left := kd.Wallet().unitsLeft()
 	gb := float64(left) * float64(TokenUnitBytes) / float64(1<<30)
@@ -353,8 +374,9 @@ type CreditStatus struct {
 
 // TokensCreditStatus reports remaining relay credit against the same
 // thresholds noteCreditLevel uses. The copy stays honest: dry credit means
-// the free tier on bridged transfers, slower only under contention, never a
-// cutoff, and direct connections are never affected.
+// the free tier on bridged transfers, which has a speed cap and slows down
+// when the bridge is busy, never a cutoff; direct connections are never
+// affected.
 func (kd *KeibiDrop) TokensCreditStatus() CreditStatus {
 	left := kd.Wallet().unitsLeft()
 	st := CreditStatus{
@@ -364,10 +386,10 @@ func (kd *KeibiDrop) TokensCreditStatus() CreditStatus {
 	switch {
 	case left == 0:
 		st.Level = "empty"
-		st.Notice = "No relay credit: bridged transfers ride the free tier, slower when the bridge is busy. Direct connections are unaffected. Top up to restore paid speed."
+		st.Notice = "No relay credit: bridged transfers ride the free tier, where speed is capped and slows down when the bridge is busy. Direct connections are unaffected. A data pack unlocks full speed."
 	case left < criticalCreditUnits:
 		st.Level = "critical"
-		st.Notice = fmt.Sprintf("Relay credit nearly gone (%.1f GB). At zero, bridged transfers drop to the free tier, slower when the bridge is busy. Top up now to avoid the slowdown.", st.WalletGB)
+		st.Notice = fmt.Sprintf("Relay credit nearly gone (%.1f GB). At zero, bridged transfers drop to the free tier, where speed is capped. Top up now to keep full speed.", st.WalletGB)
 	case left < lowCreditUnits:
 		st.Level = "low"
 		st.Notice = fmt.Sprintf("Relay credit is getting low (%.0f GB left). Top up before it runs out to keep paid bridge speed.", st.WalletGB)
@@ -377,9 +399,14 @@ func (kd *KeibiDrop) TokensCreditStatus() CreditStatus {
 	return st
 }
 
-// TokensSummaries lists wallet chains for display.
+// TokensSummaries lists wallet chains for display, with masked codes.
 func (kd *KeibiDrop) TokensSummaries() []TokenChainSummary {
 	return kd.Wallet().Summaries()
+}
+
+// TokensCodes lists wallet chains with their full codes (TokenWallet.Codes).
+func (kd *KeibiDrop) TokensCodes() []TokenChainSummary {
+	return kd.Wallet().Codes()
 }
 
 // TokensRefreshBalances asks the relay ledger for each chain's remaining
@@ -1020,6 +1047,10 @@ func (kd *KeibiDrop) noteBusySignal(busy bool, notice string) {
 	kd.emitEvent("relay_busy:" + notice)
 }
 
+// FreeBridgeHint is the one status line a session on the free bridge shows.
+// Every surface reads it from BridgeStatus, so the words live here only.
+const FreeBridgeHint = "This connection runs on our free bridge, where speed is capped. A data pack unlocks full speed."
+
 // BridgeStatus is the relay-visibility surface: which bridge a session rides,
 // whether it holds paid priority, and what the relay says about load. Shown
 // by the CLI status, the kd daemon and the desktop UI.
@@ -1030,8 +1061,10 @@ type BridgeStatus struct {
 	Contention bool    `json:"contention"`     // bridge signaled contention in its ack
 	Busy       bool    `json:"busy"`           // relay flagged the assigned bridge busy
 	Notice     string  `json:"notice,omitempty"`
-	WalletGB   float64 `json:"wallet_gb"`  // prepaid value left across chains
-	SessionGB  float64 `json:"session_gb"` // bytes this session moved via the bridge, both directions
+	WalletGB   float64 `json:"wallet_gb"`      // prepaid value left across chains
+	SessionGB  float64 `json:"session_gb"`     // bytes this session moved via the bridge, both directions
+	Capped     bool    `json:"capped"`         // the session rides the free bridge, whose speed is capped
+	Hint       string  `json:"hint,omitempty"` // FreeBridgeHint while Capped
 }
 
 func (kd *KeibiDrop) BridgeInfo() BridgeStatus {
@@ -1039,9 +1072,13 @@ func (kd *KeibiDrop) BridgeInfo() BridgeStatus {
 	kd.mu.Lock()
 	ts := kd.tokenSess
 	st.Busy = kd.busyFlag
-	st.Notice = kd.busyNotice
+	if st.Busy {
+		// The text tells about the load that the relay reported. When the
+		// load stops, the text is stale.
+		st.Notice = kd.busyNotice
+	}
 	kd.mu.Unlock()
-	if kd.ConnectionMode == "bridge" || kd.mixedLegs() {
+	if kd.ConnectionMode == ModeBridge || kd.mixedLegs() {
 		st.Addr = kd.effectiveBridgeAddr()
 		if host, _, err := net.SplitHostPort(st.Addr); err == nil {
 			st.Via = host
@@ -1058,6 +1095,9 @@ func (kd *KeibiDrop) BridgeInfo() BridgeStatus {
 		if !s.Dead {
 			st.WalletGB += s.GBLeft
 		}
+	}
+	if st.Via != "" && !st.Paid {
+		st.Capped, st.Hint = true, FreeBridgeHint
 	}
 	return st
 }

@@ -55,11 +55,11 @@ func TestSecureConn_RoundTrip(t *testing.T) {
 	for _, suite := range cipherSuites {
 		suite := suite
 		t.Run(string(suite), func(t *testing.T) {
-			key := testkit.RandBytes(t, 32)
-
 			testkit.RunTable(t, roundTripSizes, func(c testkit.NamedSize) string { return c.Name },
 				func(t *testing.T, c testkit.NamedSize) error {
-					writer, reader := newConnPair(t, key, suite)
+					// A key per conn pair, as every real handshake gives: a second pair on the
+					// same key would repeat nonces, and its writer refuses (ErrWriteKeyReused).
+					writer, reader := newConnPair(t, testkit.RandBytes(t, 32), suite)
 					original := testkit.RandBytes(t, c.Size)
 
 					join := testkit.Go(func() error {

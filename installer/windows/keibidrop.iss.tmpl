@@ -1,68 +1,371 @@
+; KeibiDrop Windows installer (Inno Setup 6.1 or newer), filled from this
+; template by installer/windows/build.sh. Beyond the files it sets up the link
+; schemes, WinFsp, the Explorer verb, PATH and the LAN firewall rules.
+
+#define MyAppName "KeibiDrop"
+#define MyAppPublisher "KeibiSoft SRL"
+#define MyAppURL "https://keibidrop.com"
+#define MyAppExeName "keibidrop.exe"
+#define MyAppVersion "${VERSION}"
+#define MyAppVersionNumeric "${VERSION_NUMERIC}"
+#define WinFspVersion "${WINFSP_VERSION}"
+#define WinFspMsi "winfsp-${WINFSP_VERSION}.msi"
+
 [Setup]
-AppName=KeibiDrop
-AppVersion=${VERSION}
-AppPublisher=KeibiSoft SRL
-AppPublisherURL=https://keibidrop.com
+; One AppId for every version: a newer installer upgrades in place and Apps &
+; features shows one entry. winget derives the ProductCode from it ({AppId}_is1).
+AppId={{B9C762B8-9B5A-4A50-8DD7-EC42FA2E3F0D}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} {#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
 AppSupportURL=https://github.com/KeibiSoft/KeibiDrop/issues
+AppUpdatesURL={#MyAppURL}/install.html
+VersionInfoVersion={#MyAppVersionNumeric}
+VersionInfoDescription={#MyAppName} {#MyAppVersion} installer
 DefaultDirName={autopf}\KeibiDrop
-DefaultGroupName=KeibiDrop
-OutputBaseFilename=keibidrop-${VERSION}-windows-amd64-setup
+DefaultGroupName={#MyAppName}
+DisableProgramGroupPage=yes
+OutputDir=.
+OutputBaseFilename=keibidrop-{#MyAppVersion}-windows-amd64-setup
 SetupIconFile=keibidrop.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0
 WizardStyle=modern
 LicenseFile=LICENSE
-ChangesEnvironment=yes
+; The WinFsp driver installs machine-wide, so the installer needs admin rights.
 PrivilegesRequired=admin
+ChangesEnvironment=yes
+; A running KeibiDrop is closed before its files are replaced (Restart Manager)
+; and not started again by Setup. The app quits cleanly on that request (the
+; session-end window in urlopen.rs), so no "force" is needed.
+CloseApplications=yes
+RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "explorermenu"; Description: "Add ""Send with KeibiDrop"" to the right-click menu of Explorer"; GroupDescription: "System integration:"
+Name: "addtopath"; Description: "Add the kd command to the PATH (for scripts and AI agents)"; GroupDescription: "System integration:"
 
 [Files]
 Source: "keibidrop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "keibidrop-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "kd.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "winfsp.msi"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: not IsWinFspInstalled
+Source: "kdmcp.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "kdlink.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Windows 11's first-level Explorer entry: the signed DLL and the signed sparse
+; package that declares it ([Code] registers the package). Explorer's COM
+; surrogate can hold the DLL open: an upgrade then replaces it at the restart.
+Source: "appx\keibidrop_explorer_command.dll"; DestDir: "{app}\appx"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "appx\keibidrop-explorer-menu.msix"; DestDir: "{app}\appx"; Flags: ignoreversion
 Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "LICENSING.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
+; The marker the app reads (its presence only): this copy was installed by
+; Setup, so the shortcuts carry the AppUserModelID below and the app's toasts
+; use it. The zip has no marker and the app keeps the PowerShell id there.
+Source: "installed-by-setup"; DestDir: "{app}"; Flags: ignoreversion
+Source: "winfsp\License.txt"; DestDir: "{app}\winfsp"; DestName: "LICENSE-WinFsp.txt"; Flags: ignoreversion
+; The WinFsp installer, unmodified, as released by the WinFsp project. It stays
+; inside this setup and is extracted only when [Code] decides to run it.
+Source: "{#WinFspMsi}"; Flags: dontcopy
 
 [Icons]
-Name: "{group}\KeibiDrop"; Filename: "{app}\keibidrop.exe"; IconFilename: "{app}\keibidrop.exe"
-Name: "{group}\KeibiDrop CLI"; Filename: "{app}\keibidrop-cli.exe"
-Name: "{commondesktop}\KeibiDrop"; Filename: "{app}\keibidrop.exe"; Tasks: desktopicon
-
-[Tasks]
-Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"
-Name: "addtopath"; Description: "Add to system PATH (for kd CLI)"; GroupDescription: "System integration:"; Flags: checkedonce
-
-[Run]
-; Install WinFsp silently if not already installed
-Filename: "msiexec.exe"; Parameters: "/i ""{tmp}\winfsp.msi"" /qn"; StatusMsg: "Installing WinFsp (FUSE support)..."; Check: not IsWinFspInstalled; Flags: waituntilterminated
-; Offer to launch after install
-Filename: "{app}\keibidrop.exe"; Description: "Launch KeibiDrop"; Flags: nowait postinstall skipifsilent
+; Windows drops a toast from an id that no Start menu shortcut carries, and the
+; app posts its notifications under this one.
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "KeibiSoft.KeibiDrop"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserModelID: "KeibiSoft.KeibiDrop"; Tasks: desktopicon
 
 [Registry]
-; Add to PATH if selected
-Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath('{app}')
+; keibidrop:// and kd:// open an invite link in the app, which prefills the join
+; screen and never connects by itself. uninsdeletekey removes the key with the
+; app.
+Root: HKA; Subkey: "Software\Classes\keibidrop"; ValueType: string; ValueName: ""; ValueData: "URL:KeibiDrop invite link"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\keibidrop"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\keibidrop\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKA; Subkey: "Software\Classes\keibidrop\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\kd"; ValueType: string; ValueName: ""; ValueData: "URL:KeibiDrop invite link"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\kd"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\kd\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKA; Subkey: "Software\Classes\kd\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+; "Send with KeibiDrop" in Explorer's right-click menu, for files only (on
+; Windows 11 under "Show more options"). MultiSelectModel Player keeps it for
+; any selection; the app joins the per-item starts into one dialog.
+Root: HKA; Subkey: "Software\Classes\*\shell\KeibiDrop"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Send with KeibiDrop"; Tasks: explorermenu; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\*\shell\KeibiDrop"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"; Tasks: explorermenu
+Root: HKA; Subkey: "Software\Classes\*\shell\KeibiDrop"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: explorermenu
+Root: HKA; Subkey: "Software\Classes\*\shell\KeibiDrop\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --send ""%1"""; Tasks: explorermenu
+; The PATH, when the task is chosen. [Code] takes it out again on uninstall.
+Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
-function IsWinFspInstalled: Boolean;
+const
+  EnvKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+  // The bundled WinFsp. An installed WinFsp at or above it is left alone.
+  WinFspNeedMajor = 2;
+  WinFspNeedMinor = 2;
+  WinFspNeedRev = 26323;
+
+var
+  WinFspRestart: Boolean; // the WinFsp MSI asked for a restart (3010 or 1641)
+
+// ---- WinFsp ----------------------------------------------------------------
+
+// WinFspInstallDir is where WinFsp is, from the value its MSI writes. WinFsp is
+// a 32-bit package, so the value lives in the 32-bit view of HKLM. '' when it
+// is not installed.
+function WinFspInstallDir: String;
 begin
-  Result := DirExists(ExpandConstant('{commonpf}\WinFsp'));
+  if not RegQueryStringValue(HKLM32, 'SOFTWARE\WinFsp', 'InstallDir', Result) then
+    Result := '';
 end;
 
-function NeedsAddPath(Param: string): boolean;
+// WinFspNeeded: no WinFsp, or one older than the bundled version. The version
+// comes from the x64 DLL the engine loads. A WinFsp whose version cannot be
+// read is left alone rather than installed over.
+function WinFspNeeded: Boolean;
 var
-  OrigPath: string;
+  Dir, Dll: String;
+  Major, Minor, Rev, Build: Word;
 begin
-  if not RegQueryStringValue(HKEY_LOCAL_MACHINE,
-    'SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
-    'Path', OrigPath)
-  then begin
+  Dir := WinFspInstallDir;
+  if Dir = '' then
+  begin
     Result := True;
     exit;
   end;
-  Result := Pos(';' + Param + ';', ';' + OrigPath + ';') = 0;
+  Dll := AddBackslash(Dir) + 'bin\winfsp-x64.dll';
+  if not FileExists(Dll) then
+  begin
+    Result := True;
+    exit;
+  end;
+  if not GetVersionComponents(Dll, Major, Minor, Rev, Build) then
+  begin
+    Result := False;
+    exit;
+  end;
+  Result := (Major < WinFspNeedMajor)
+    or ((Major = WinFspNeedMajor) and (Minor < WinFspNeedMinor))
+    or ((Major = WinFspNeedMajor) and (Minor = WinFspNeedMinor) and (Rev < WinFspNeedRev));
+end;
+
+// InstallWinFsp runs the bundled MSI silently at the core feature level, all
+// the engine needs. /norestart: the driver loads on first use; only a running
+// old WinFsp asks for a restart (3010).
+procedure InstallWinFsp;
+var
+  Params: String;
+  Code: Integer;
+begin
+  ExtractTemporaryFile('{#WinFspMsi}');
+  Params := '/i "' + ExpandConstant('{tmp}\{#WinFspMsi}') + '" /qn /norestart';
+  WizardForm.StatusLabel.Caption :=
+    'Installing WinFsp {#WinFspVersion}, Windows File System Proxy, Copyright (C) Bill Zissimopoulos';
+  Log('WinFsp: msiexec ' + Params);
+  if not Exec(ExpandConstant('{sys}\msiexec.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Code := -1;
+  Log('WinFsp: msiexec returned ' + IntToStr(Code));
+  case Code of
+    0: ;
+    3010, 1641: WinFspRestart := True;
+  else
+    SuppressibleMsgBox(
+      'WinFsp, the driver Teleport uses, did not install (msiexec returned ' + IntToStr(Code) + ').' + #13#10#13#10 +
+      'KeibiDrop still sends and receives files. For Teleport, restart Windows and run this installer again, ' +
+      'or install WinFsp from https://winfsp.dev/.',
+      mbInformation, MB_OK, IDOK);
+  end;
+end;
+
+// ---- PATH ------------------------------------------------------------------
+
+function NeedsAddPath(Dir: String): Boolean;
+var
+  OrigPath: String;
+begin
+  if not RegQueryStringValue(HKLM, EnvKey, 'Path', OrigPath) then
+  begin
+    Result := True;
+    exit;
+  end;
+  Result := Pos(';' + Uppercase(Dir) + ';', ';' + Uppercase(OrigPath) + ';') = 0;
+end;
+
+// StripPathEntry returns Path without every entry equal to Dir.
+function StripPathEntry(const Path, Dir: String): String;
+var
+  Rest, Item: String;
+  I: Integer;
+begin
+  Result := '';
+  Rest := Path;
+  while Rest <> '' do
+  begin
+    I := Pos(';', Rest);
+    if I = 0 then
+    begin
+      Item := Rest;
+      Rest := '';
+    end else
+    begin
+      Item := Copy(Rest, 1, I - 1);
+      Rest := Copy(Rest, I + 1, Length(Rest));
+    end;
+    if (Item <> '') and (CompareText(RemoveBackslashUnlessRoot(Item), RemoveBackslashUnlessRoot(Dir)) <> 0) then
+    begin
+      if Result <> '' then
+        Result := Result + ';';
+      Result := Result + Item;
+    end;
+  end;
+end;
+
+procedure RemoveFromPath(Dir: String);
+var
+  OrigPath, NewPath: String;
+begin
+  if not RegQueryStringValue(HKLM, EnvKey, 'Path', OrigPath) then
+    exit;
+  NewPath := StripPathEntry(OrigPath, Dir);
+  if NewPath <> OrigPath then
+    RegWriteExpandStringValue(HKLM, EnvKey, 'Path', NewPath);
+end;
+
+// ---- Firewall --------------------------------------------------------------
+
+procedure Netsh(const Params: String);
+var
+  Code: Integer;
+begin
+  Log('Firewall: netsh ' + Params);
+  if not Exec(ExpandConstant('{sys}\netsh.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Code := -1;
+  Log('Firewall: netsh returned ' + IntToStr(Code));
+end;
+
+// Each engine binary gets inbound from the local subnet only, on KeibiDrop's
+// ports (TCP and UDP 26000-27000, UDP 5353), on Private and Public networks:
+// Windows 11 makes a new network Public. A stranger still meets the prompt.
+procedure SetFirewallRules(Add: Boolean);
+var
+  Exes: TArrayOfString;
+  I: Integer;
+  Name, Prog: String;
+begin
+  SetArrayLength(Exes, 4);
+  Exes[0] := 'keibidrop.exe';
+  Exes[1] := 'kd.exe';
+  Exes[2] := 'kdmcp.exe';
+  Exes[3] := 'keibidrop-cli.exe';
+  for I := 0 to GetArrayLength(Exes) - 1 do
+  begin
+    Name := 'KeibiDrop (' + Exes[I] + ')';
+    Netsh('advfirewall firewall delete rule name="' + Name + '"');
+    if Add then
+    begin
+      Prog := ExpandConstant('{app}\') + Exes[I];
+      Netsh('advfirewall firewall add rule name="' + Name + '" dir=in action=allow program="' + Prog + '" enable=yes profile=private,public protocol=TCP localport=26000-27000 remoteip=localsubnet');
+      Netsh('advfirewall firewall add rule name="' + Name + '" dir=in action=allow program="' + Prog + '" enable=yes profile=private,public protocol=UDP localport=26000-27000,5353 remoteip=localsubnet');
+    end;
+  end;
+end;
+
+// ---- Explorer menu, first level (Windows 11) ------------------------------
+
+// Windows 11 shows a packaged app's context menu entries in the first level of
+// the Explorer menu. The sparse package declares the entry, with {app} as its
+// external location, for the person who runs Setup.
+const
+  ExplorerMenuPackage = 'KeibiSoft.KeibiDrop.ExplorerMenu';
+
+function IsWindows11: Boolean;
+var
+  Version: TWindowsVersion;
+begin
+  GetWindowsVersionEx(Version);
+  Result := (Version.Major > 10) or ((Version.Major = 10) and (Version.Build >= 22000));
+end;
+
+// PSQuoted is S as a PowerShell literal in single quotes.
+function PSQuoted(const S: String): String;
+var
+  T: String;
+begin
+  T := S;
+  StringChangeEx(T, '''', '''''', True);
+  Result := '''' + T + '''';
+end;
+
+procedure PowerShell(const Command: String);
+var
+  Code: Integer;
+begin
+  Log('Explorer menu: ' + Command);
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Command + '"',
+      '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Code := -1;
+  Log('Explorer menu: powershell returned ' + IntToStr(Code));
+end;
+
+// RemoveExplorerMenu removes the registration, if there is one: before an
+// upgrade copies the files, and on uninstall.
+procedure RemoveExplorerMenu;
+begin
+  PowerShell('Get-AppxPackage -Name ' + PSQuoted(ExplorerMenuPackage) + ' | Remove-AppxPackage');
+end;
+
+// AddExplorerMenu registers the package. A failure (an unsigned developer
+// build, an old Windows) leaves the classic entry, which always works.
+procedure AddExplorerMenu;
+begin
+  PowerShell('Add-AppxPackage -Path ' + PSQuoted(ExpandConstant('{app}\appx\keibidrop-explorer-menu.msix')) +
+    ' -ExternalLocation ' + PSQuoted(ExpandConstant('{app}')));
+end;
+
+// ---- Events ----------------------------------------------------------------
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+    RemoveExplorerMenu;
+  if CurStep = ssPostInstall then
+  begin
+    if WinFspNeeded then
+      InstallWinFsp;
+    SetFirewallRules(True);
+    if WizardIsTaskSelected('explorermenu') and IsWindows11 then
+      AddExplorerMenu;
+  end;
+end;
+
+function NeedRestart(): Boolean;
+begin
+  Result := WinFspRestart;
+end;
+
+// The uninstaller leaves WinFsp in place: other programs may use it, and the
+// person removes it from Apps & features when it is no longer wanted.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    RemoveExplorerMenu;
+  if CurUninstallStep = usPostUninstall then
+  begin
+    RemoveFromPath(ExpandConstant('{app}'));
+    SetFirewallRules(False);
+  end;
 end;
