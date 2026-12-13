@@ -82,6 +82,16 @@ func (d *Dir) noteRemovedHere(path string, versions [2]int64, size, base int64) 
 	r.removedHere.note(path, removedFile{versions: versions, size: size, base: base, at: time.Now()})
 }
 
+// NoteRemovedWhileAway records a remove made here while no session ran, as
+// the next session tells the friend: a friend's offer of that version in the
+// same moment is a late one (RemovedHere), and the name does not come back.
+func (d *Dir) NoteRemovedWhileAway(path string, version, size int64) {
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	d.noteRemovedHere(path, [2]int64{version, 0}, size, 0)
+}
+
 // replacedStamps returns the stamps a create of path starts from when this
 // side removed a file there: git checkout and a save by replace remove a file
 // and create it again. base is the newest version whose bytes this side held

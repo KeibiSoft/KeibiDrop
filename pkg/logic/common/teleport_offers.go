@@ -25,16 +25,30 @@ import (
 
 // teleportOffer is one Teleport file as a friend last heard it.
 type teleportOffer struct {
-	Size    uint64 `json:"s"`
-	ModTime uint64 `json:"m"` // the stamp that went out
+	Size    uint64    `json:"s"`
+	ModTime uint64    `json:"m"` // the stamp that went out
+	Kind    offerKind `json:"k,omitempty"`
 }
+
+// offerKind says what an offer is. A change made while no session ran is kept
+// as one of the last three (teleport_away.go).
+type offerKind uint8
+
+const (
+	offerFile    offerKind = iota // a file the friend heard at ModTime
+	offerDir                      // a folder
+	offerNew                      // a file the friend never heard of
+	offerGone                     // a file removed here; the friend holds ModTime
+	offerGoneDir                  // a folder removed here
+)
 
 // teleportOfferEntry is one line of the store.
 type teleportOfferEntry struct {
-	PeerTag [16]byte `json:"t"`
-	Path    string   `json:"p"`
-	Size    uint64   `json:"s"`
-	ModTime uint64   `json:"m"`
+	PeerTag [16]byte  `json:"t"`
+	Path    string    `json:"p"`
+	Size    uint64    `json:"s"`
+	ModTime uint64    `json:"m"`
+	Kind    offerKind `json:"k,omitempty"`
 }
 
 // teleportOffersStore persists the offers of every friend, encrypted at rest in
@@ -63,7 +77,7 @@ func (s *teleportOffersStore) Save(all map[[16]byte]map[string]teleportOffer) {
 	var entries []teleportOfferEntry
 	for tag, offers := range all {
 		for p, o := range offers {
-			entries = append(entries, teleportOfferEntry{PeerTag: tag, Path: p, Size: o.Size, ModTime: o.ModTime})
+			entries = append(entries, teleportOfferEntry{PeerTag: tag, Path: p, Size: o.Size, ModTime: o.ModTime, Kind: o.Kind})
 		}
 	}
 	if len(entries) == 0 {
@@ -106,7 +120,7 @@ func (s *teleportOffersStore) Load() map[[16]byte]map[string]teleportOffer {
 		if out[e.PeerTag] == nil {
 			out[e.PeerTag] = make(map[string]teleportOffer)
 		}
-		out[e.PeerTag][e.Path] = teleportOffer{Size: e.Size, ModTime: e.ModTime}
+		out[e.PeerTag][e.Path] = teleportOffer{Size: e.Size, ModTime: e.ModTime, Kind: e.Kind}
 	}
 	return out
 }
@@ -155,35 +169,51 @@ func (o *teleportOffers) note(tag [16]byte, batch []*bindings.NotifyRequest) {
 		case bindings.NotifyType_ADD_FILE, bindings.NotifyType_EDIT_FILE:
 			a := req.GetAttr()
 			m[req.Path] = teleportOffer{Size: uint64(max(a.GetSize(), 0)), ModTime: a.GetModificationTime()} // #nosec G115 -- a size is never negative
+		case bindings.NotifyType_ADD_DIR:
+			if _, ok := m[req.Path]; !ok {
+				m[req.Path] = teleportOffer{Kind: offerDir}
+			}
 		case bindings.NotifyType_REMOVE_FILE:
 			delete(m, req.Path)
 		case bindings.NotifyType_REMOVE_DIR:
 			prefix := strings.TrimSuffix(req.Path, "/") + "/"
+			delete(m, strings.TrimSuffix(req.Path, "/"))
 			for p := range m {
 				if strings.HasPrefix(p, prefix) {
 					delete(m, p)
 				}
 			}
-		case bindings.NotifyType_RENAME_FILE:
-			if v, ok := m[req.OldPath]; ok {
+		case bindings.NotifyType_RENAME_FILE, bindings.NotifyType_RENAME_DIR:
+			// A folder travels as RENAME_FILE too: its mode tells it apart.
+			if req.Type == bindings.NotifyType_RENAME_DIR ||
+				(req.Attr != nil && req.Attr.Mode&posixTypeMask == posixDir) {
+				renameDirOffers(m, req.OldPath, req.Path)
+			} else if v, ok := m[req.OldPath]; ok {
 				delete(m, req.OldPath)
 				m[req.Path] = v
-			}
-		case bindings.NotifyType_RENAME_DIR:
-			from, to := strings.TrimSuffix(req.OldPath, "/")+"/", strings.TrimSuffix(req.Path, "/")+"/"
-			moved := make(map[string]teleportOffer)
-			for p, v := range m {
-				if strings.HasPrefix(p, from) {
-					delete(m, p)
-					moved[to+strings.TrimPrefix(p, from)] = v
-				}
-			}
-			for p, v := range moved {
-				m[p] = v
 			}
 		}
 	}
 	o.saveLaterLocked()
+}
+
+// renameDirOffers moves the folder's own offer and every offer under it.
+func renameDirOffers(m map[string]teleportOffer, oldPath, newPath string) {
+	from, to := strings.TrimSuffix(oldPath, "/")+"/", strings.TrimSuffix(newPath, "/")+"/"
+	if v, ok := m[strings.TrimSuffix(oldPath, "/")]; ok {
+		delete(m, strings.TrimSuffix(oldPath, "/"))
+		m[strings.TrimSuffix(newPath, "/")] = v
+	}
+	moved := make(map[string]teleportOffer)
+	for p, v := range m {
+		if strings.HasPrefix(p, from) {
+			delete(m, p)
+			moved[to+strings.TrimPrefix(p, from)] = v
+		}
+	}
+	for p, v := range moved {
+		m[p] = v
+	}
 }
 
 // forFriend returns a copy of the offers to the friend with tag.
@@ -288,9 +318,41 @@ func (kd *KeibiDrop) reofferTeleport(logger *slog.Logger, fp string) int {
 	sort.Strings(paths)
 	keep := make(map[string]teleportOffer, len(offers))
 	reqs := make([]*bindings.NotifyRequest, 0, len(offers))
+	var removes []*bindings.NotifyRequest
 	for _, p := range paths {
+		o := offers[p]
+		switch o.Kind {
+		case offerGone:
+			// A remove made while no session ran goes first, with the version
+			// the friend holds: the friend removes only that version. A friend's
+			// offer of that version in the same moment stays out.
+			keep[p] = o
+			removes = append(removes, &bindings.NotifyRequest{
+				Type: bindings.NotifyType_REMOVE_FILE, Path: p, BaseMtimeNs: int64(o.ModTime), // #nosec G115 -- Unix nanoseconds fit
+			})
+			kd.guardRemovedWhileAway(p, int64(o.ModTime), int64(o.Size)) // #nosec G115 -- a stamp and a size fit
+			continue
+		case offerGoneDir:
+			keep[p] = o
+			removes = append(removes, &bindings.NotifyRequest{Type: bindings.NotifyType_REMOVE_DIR, Path: p})
+			continue
+		}
 		real := filepath.Join(kd.ToSave, filepath.FromSlash(strings.TrimPrefix(p, "/")))
 		info, err := os.Lstat(real)
+		if o.Kind == offerDir {
+			if err != nil || !info.IsDir() {
+				continue // gone, or not a folder any more
+			}
+			keep[p] = o
+			atime, btime := statTimes(info)
+			mt := uint64(info.ModTime().UnixNano()) // #nosec G115 -- Unix nanoseconds fit
+			reqs = append(reqs, &bindings.NotifyRequest{
+				Type: bindings.NotifyType_ADD_DIR, Path: p,
+				Attr: &bindings.Attr{Mode: uint32(info.Mode().Perm()) | 0o040000, AccessTime: atime,
+					ModificationTime: mt, ChangeTime: mt, BirthTime: btime},
+			})
+			continue
+		}
 		if err != nil || !info.Mode().IsRegular() {
 			continue // gone, or not a file any more
 		}
@@ -300,13 +362,19 @@ func (kd *KeibiDrop) reofferTeleport(logger *slog.Logger, fp string) int {
 		if kd.friendAnnounced(p) {
 			continue // the friend's file now
 		}
-		keep[p] = offers[p]
+		keep[p] = o
+		// A file the friend never heard of is a fresh create: the same name
+		// made on the friend's side meanwhile ends as a conflict copy.
+		base := int64(o.ModTime) // #nosec G115 -- Unix nanoseconds fit
+		if o.Kind == offerNew {
+			base = -1
+		}
 		atime, btime := statTimes(info)
 		mt := uint64(info.ModTime().UnixNano()) // #nosec G115 -- Unix nanoseconds fit
 		reqs = append(reqs, &bindings.NotifyRequest{
 			Type:        bindings.NotifyType_ADD_FILE,
 			Path:        p,
-			BaseMtimeNs: int64(offers[p].ModTime), // #nosec G115 -- Unix nanoseconds fit
+			BaseMtimeNs: base,
 			Attr: &bindings.Attr{
 				Mode:             uint32(info.Mode().Perm()) | 0o100000,
 				Size:             info.Size(),
@@ -318,6 +386,7 @@ func (kd *KeibiDrop) reofferTeleport(logger *slog.Logger, fp string) int {
 		})
 	}
 	kd.teleportOffers.replace(tag, keep)
+	reqs = append(removes, reqs...)
 	if len(reqs) == 0 {
 		return 0
 	}

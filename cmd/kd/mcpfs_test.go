@@ -23,6 +23,8 @@ import (
 	"github.com/KeibiSoft/KeibiDrop/internal/mcpfs/client"
 	"github.com/KeibiSoft/KeibiDrop/internal/mcpfs/mcptest"
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
+	"github.com/stretchr/testify/require"
+	"runtime"
 )
 
 func mcpfsFixture() *mcptest.Server {
@@ -153,8 +155,10 @@ func TestMcpfs_AFriendCallsOnlyWhatTheOwnerLists(t *testing.T) {
 	}
 	cases := []tc{
 		{name: "a listed tool", args: []string{"call", filepath.Join(tools, "search_docs.json"), "--query", "q"}, out: `{"query":"q"}`},
+		// The folder lists only the shared tools: a friend sees neither the
+		// name nor the schema of another. The owner refuses a hand-made call too.
 		{name: "a tool that is not listed", args: []string{"call", filepath.Join(tools, "list_endpoints.json")},
-			exit: exitRefused, err: "does not share the tool list_endpoints"},
+			exit: exitNotFound, err: "no tool file"},
 		{name: "a resource the server lists", args: []string{"read", root, "docs://guide/intro"}, out: "Read this first."},
 		{name: "an address the server does not list", args: []string{"read", root, "docs://guide/secret"},
 			exit: exitRefused, err: "does not share a read"},
@@ -166,6 +170,14 @@ func TestMcpfs_AFriendCallsOnlyWhatTheOwnerLists(t *testing.T) {
 			fp.True(fmt.Sprintf("stdout %q holds %q", out, c.out), strings.Contains(out, c.out)),
 			fp.True(fmt.Sprintf("stderr %q holds %q", errOut, c.err), strings.Contains(errOut, c.err)),
 		)
+	})
+
+	testkit.Run(t, func() error {
+		listed, err := filepath.Glob(filepath.Join(tools, "*.json"))
+		if err != nil {
+			return err
+		}
+		return fp.Equal("the tools a friend sees", strings.Join(listed, ","), filepath.Join(tools, "search_docs.json"))
 	})
 
 	testkit.Run(t, func() error {
@@ -322,5 +334,53 @@ func TestMcpfs_AllowList(t *testing.T) {
 			fp.False("another name", some("c")),
 			fp.False("a part of a name is not the name", some("a,b")),
 		)
+	})
+}
+
+// A folder inside the Teleport folder is one the friend sees. mount wrote every
+// tool and its runnable script there, past share's list of tools and its rule
+// that nothing in a shared folder is run (2026-12-13). It refuses, and writes
+// nothing.
+func TestMcpfsMount_RefusesAFolderInsideTeleport(t *testing.T) {
+	teleport := t.TempDir()
+	testkit.Swap(t, mcpfsEngine, func(command string, args ...string) (json.RawMessage, error) {
+		if command != "mount-info" {
+			return nil, errors.New("unexpected " + command)
+		}
+		return json.Marshal(map[string]any{"share_path": teleport, "ready": true})
+	})
+	dir := filepath.Join(teleport, "work", "mcp-mount")
+	err := mcpfsMount([]string{"stdio://", dir, "--", "true"}, io.Discard)
+	var fail *mcpfsFail
+	require.ErrorAs(t, err, &fail)
+	require.Equal(t, exitInvalidArgument, fail.exit)
+	require.Contains(t, fail.msg, "inside the Teleport folder")
+	_, statErr := os.Stat(dir)
+	require.True(t, os.IsNotExist(statErr), "nothing is written")
+
+	testkit.RunTable(t, []struct {
+		name   string
+		dir    string
+		inside bool
+	}{
+		{"the Teleport folder itself", teleport, true},
+		{"a folder under it", dir, true},
+		{"the same folder in other letter case", strings.ToUpper(dir), runtime.GOOS == "darwin" || runtime.GOOS == "windows"},
+		{"a folder beside it", teleport + "-other", false},
+		{"a folder elsewhere", t.TempDir(), false},
+	}, func(c struct {
+		name   string
+		dir    string
+		inside bool
+	}) string {
+		return c.name
+	}, func(t *testing.T, c struct {
+		name   string
+		dir    string
+		inside bool
+	}) error {
+		got, _ := mcpfsInsideTeleport(c.dir)
+		require.Equal(t, c.inside, got, c.dir)
+		return nil
 	})
 }

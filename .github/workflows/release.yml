@@ -17,7 +17,57 @@ permissions:
   contents: read
 
 jobs:
+  # The FSKit module needs the macOS 27 SDK, which only the xcode-27 image has
+  # (Apple silicon). This job builds and signs both slices; each .dmg job puts
+  # the one for its chip inside KeibiDrop.app. Without the module's profile
+  # secret it builds nothing, and the app ships without the module.
+  fskit-module:
+    runs-on: xcode-27
+    name: FSKit module
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and sign the module (arm64, x86_64)
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          FSKIT_PROVISIONING_PROFILE: ${{ secrets.FSKIT_PROVISIONING_PROFILE }}
+        run: |
+          mkdir -p fskit-out
+          if [ -z "$FSKIT_PROVISIONING_PROFILE" ]; then
+            echo "No FSKIT_PROVISIONING_PROFILE secret: the app ships without the FSKit module."
+            exit 0
+          fi
+          CERT_PATH=$RUNNER_TEMP/cert.p12
+          KEYCHAIN_PATH=$RUNNER_TEMP/build.keychain-db
+          echo "$APPLE_CERTIFICATE_P12" | base64 -d > "$CERT_PATH"
+          security create-keychain -p "" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -k "$KEYCHAIN_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          mkdir -p keibifs/fskit/profiles
+          echo "$FSKIT_PROVISIONING_PROFILE" | base64 -d > keibifs/fskit/profiles/keibidrop-fs.provisionprofile
+          # The bundle version takes numbers only: 0.6.0-beta.1 gives 0.6.0.
+          TAG="${GITHUB_REF#refs/tags/v}"
+          for arch in arm64 x86_64; do
+            make -C keibifs/fskit product ARCH="$arch" VERSION="${TAG%%-*}" TIMESTAMP=--timestamp \
+              IDENTITY="Developer ID Application: KEIBISOFT S.R.L. (74WXJSBRUQ)"
+            ditto -c -k --keepParent "keibifs/fskit/build/product-$arch/KeibiDropFS.appex" "fskit-out/KeibiDropFS-$arch.zip"
+          done
+
+      - name: Upload the module
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fskit-module
+          path: fskit-out/
+          if-no-files-found: ignore
+
   build:
+    needs: fskit-module
     strategy:
       # A failed build does not cancel the others, so every system reports.
       # publish still needs all of them.
@@ -39,6 +89,12 @@ jobs:
             name: Linux-x86_64
             goos: linux
             goarch: amd64
+            package: deb
+          # Linux on ARM: VMs on Apple silicon Macs, Raspberry Pi, ARM laptops.
+          - os: ubuntu-22.04-arm
+            name: Linux-arm64
+            goos: linux
+            goarch: arm64
             package: deb
           - os: windows-2022
             name: Windows-x86_64
@@ -311,10 +367,29 @@ jobs:
             cp kdlink "dist/kdlink-$V-$P"
           fi
 
+      # No artifact when the module job had no profile: the app ships without it.
+      - name: Fetch the FSKit module (macOS)
+        if: matrix.package == 'dmg'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fskit-module
+          path: fskit-in
+
       - name: Package .dmg (macOS, both chips)
         if: matrix.package == 'dmg'
+        env:
+          TARGET_GOARCH: ${{ matrix.goarch }}
         run: |
-          make package-macos VERSION="$RELEASE_VERSION" GOARCH=${{ matrix.goarch }} CODESIGN_IDENTITY="Developer ID Application: KEIBISOFT S.R.L. (74WXJSBRUQ)"
+          ARCH=arm64
+          if [ "$TARGET_GOARCH" = amd64 ]; then ARCH=x86_64; fi
+          FSKIT_APPEX=""
+          if [ -f "fskit-in/KeibiDropFS-$ARCH.zip" ]; then
+            ditto -x -k "fskit-in/KeibiDropFS-$ARCH.zip" "fskit-in/$ARCH"
+            FSKIT_APPEX="fskit-in/$ARCH/KeibiDropFS.appex"
+          fi
+          make package-macos VERSION="$RELEASE_VERSION" GOARCH="$TARGET_GOARCH" FSKIT_APPEX="$FSKIT_APPEX" \
+            CODESIGN_IDENTITY="Developer ID Application: KEIBISOFT S.R.L. (74WXJSBRUQ)"
 
       - name: Package .tar.gz
         if: matrix.package != 'zip'
@@ -652,7 +727,7 @@ jobs:
           fi
 
           # The installer is the primary Windows download from 0.6.0.
-          for PAT in '_amd64\.deb' '\.mcpb' '-windows-amd64-setup\.exe'; do
+          for PAT in '_amd64\.deb' '_arm64\.deb' '\.mcpb' '-windows-amd64-setup\.exe'; do
             URL=$(curl -sL "$API" | grep -o "https://[^\"]*${PAT}" | head -1)
             if [ -z "$URL" ]; then
               echo "::error::no asset matching ${PAT} in latest"

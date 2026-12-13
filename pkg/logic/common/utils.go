@@ -788,6 +788,10 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 		s := kd.session
 		kd.mu.Unlock()
 		if s == nil || s.GRPCClient == nil {
+			// No session carries it: the next one with the friend offers it.
+			if event.Action != types.CancelPendingNotify {
+				kd.noteWhileAway(event)
+			}
 			return
 		}
 

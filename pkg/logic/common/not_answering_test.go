@@ -60,3 +60,16 @@ func TestSessionState_AFriendThatStoppedAnsweringIsNamed(t *testing.T) {
 	}, "the status line names the friend that stopped answering")
 	require.Equal(t, StateConnected, kd.SessionState().State, "the state stays connected: only the text changes")
 }
+
+// An own device is armed by its fingerprint, which stays the same when its
+// name changes. With no session the status line fell back to that raw value:
+// "Waiting for CXY7dq2...", "CXY7dq2... is away". It names the saved contact.
+func TestSessionState_AnArmedFingerprintShowsTheContactsName(t *testing.T) {
+	kd := newAutoConnectTestKD(t)
+	kd.AutoConnectPeer = peerCodeN(1)
+	kd.emitConnectStatus("Waiting for peer...")
+	require.Equal(t, "Waiting for dataset-box", kd.SessionState().Text)
+
+	kd.AutoConnectPeer = "dataset-box" // a name a person typed stays as typed
+	require.Equal(t, "Waiting for dataset-box", kd.SessionState().Text)
+}

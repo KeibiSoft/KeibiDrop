@@ -263,9 +263,21 @@ package-macos: $(DIST)
 	cp kdlink $(DIST)/dmg-staging/KeibiDrop.app/Contents/MacOS/
 	cp assets/icons/keibidrop.icns $(DIST)/dmg-staging/KeibiDrop.app/Contents/Resources/keibidrop.icns
 	sed 's/VERSION_PLACEHOLDER/$(VERSION)/g' assets/Info.plist.tmpl > $(DIST)/dmg-staging/KeibiDrop.app/Contents/Info.plist
+	# The FSKit module ships inside the app when FSKIT_APPEX names one built and
+	# signed for this arch (keibifs/fskit: make product). It keeps its own
+	# entitlements and profile, so the app is signed from the inside out and
+	# never with --deep, which would sign it again with the app's.
+	@if [ -n "$(FSKIT_APPEX)" ]; then \
+		mkdir -p $(DIST)/dmg-staging/KeibiDrop.app/Contents/Extensions; \
+		cp -R "$(FSKIT_APPEX)" $(DIST)/dmg-staging/KeibiDrop.app/Contents/Extensions/KeibiDropFS.appex; \
+	fi
 	# Sign .app bundle if CODESIGN_IDENTITY is set
 	@if [ -n "$(CODESIGN_IDENTITY)" ]; then \
-		codesign --deep --force --options runtime --entitlements $(MACOS_ENTITLEMENTS) --sign "$(CODESIGN_IDENTITY)" --timestamp $(DIST)/dmg-staging/KeibiDrop.app; \
+		for b in keibidrop-cli kd kdmcp kdlink; do \
+			codesign --force --options runtime --entitlements $(MACOS_ENTITLEMENTS) --sign "$(CODESIGN_IDENTITY)" --timestamp $(DIST)/dmg-staging/KeibiDrop.app/Contents/MacOS/$$b || exit 1; \
+		done; \
+		codesign --force --options runtime --entitlements $(MACOS_ENTITLEMENTS) --sign "$(CODESIGN_IDENTITY)" --timestamp $(DIST)/dmg-staging/KeibiDrop.app && \
+		codesign --verify --deep --strict --verbose=2 $(DIST)/dmg-staging/KeibiDrop.app || exit 1; \
 		echo "Signed KeibiDrop.app with $(CODESIGN_IDENTITY)"; \
 	fi
 	# Applications symlink for drag-to-install

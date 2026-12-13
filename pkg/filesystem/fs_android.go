@@ -96,6 +96,12 @@ func RenameShared(oldPath, newPath string) error {
 // guards on Root() != nil first, and Root() is always nil here.
 func (d *Dir) PendingAnnounceSuperseded(_ string) bool { return false }
 
+// RemovedHere and NoteRemovedWhileAway: Android has no mount, so no remove here.
+func (d *Dir) RemovedHere(_ string) (versions [2]int64, size int64, ok bool) {
+	return versions, 0, false
+}
+func (d *Dir) NoteRemovedWhileAway(_ string, _, _ int64) {}
+
 // AddRemoteFileWithBase is a no-op on Android: its only caller,
 // BackfillRemoteFilesIntoFS, guards on Root() != nil first, and Root() is
 // always nil here.

@@ -16,10 +16,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// fskitModuleID is the KeibiFS module's bundle ID: the measurement module's
-// until the product module has its own.
-const fskitModuleID = "com.keibisoft.keibifs.null"
-
 // MacMountBackend returns the backend and hint from the macOS version, FSKit's
 // report on our module, macFUSE and KD_FUSE_BACKEND. It asks FSKit at every
 // call, so a module switched on counts at the next mount.
@@ -28,7 +24,7 @@ func MacMountBackend() (Backend, Hint) {
 	module := winfuse.ModuleAbsent
 	override := os.Getenv(FUSEBackendEnv)
 	if major >= 27 && override == "" {
-		module = winfuse.FSKitModuleState(fskitModuleID)
+		_, module = winfuse.PickFSKitModule()
 	}
 	return PickMacBackend(major, runtime.GOARCH == "arm64", module, MacFUSEInstalled(pathExists), override)
 }

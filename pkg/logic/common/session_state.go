@@ -227,6 +227,13 @@ func (kd *KeibiDrop) peerLabel(sess *session.Session) string {
 			return c.Name
 		}
 	}
+	// An own device is armed by its fingerprint: name the saved contact, never
+	// the fingerprint. A name a person typed stays as typed.
+	if kd.AddressBook != nil && kd.AutoConnectPeer != "" {
+		if c := kd.AddressBook.Lookup(kd.AutoConnectPeer); c != nil {
+			return c.Name
+		}
+	}
 	return kd.AutoConnectPeer
 }
 

@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -207,6 +208,12 @@ func mcpfsMount(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// A folder inside the Teleport folder is one the friend sees: mount would
+	// put every tool and its runnable script there, past share's list of tools
+	// and its rule that nothing in a shared folder is run.
+	if inside, share := mcpfsInsideTeleport(root); inside {
+		return mcpfsErr(exitInvalidArgument, "%s is inside the Teleport folder (%s), which your friend sees, and mount puts every tool there with a script that runs it. Share chosen tools with kd mcpfs share NAME SERVER --tools A,B, or mount a folder outside Teleport", root, share)
+	}
 	driver, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("cannot find this program's own path for the tool scripts: %w", err)
@@ -285,7 +292,20 @@ func mcpfsServe(ctx context.Context, root, label, driver string, s mcpfsServing,
 	if err != nil {
 		return err
 	}
-	folder, err := export.Write(ctx, root, cat, c, export.Options{Label: label, Driver: driver})
+	// A share lists only the tools a friend may call: the names and schemas of
+	// the others stay on this machine. mount (a driver) lists every tool.
+	listed := cat
+	if driver == "" {
+		shared := *cat
+		shared.Tools = nil
+		for _, t := range cat.Tools {
+			if allow != nil && allow(t.Name) {
+				shared.Tools = append(shared.Tools, t)
+			}
+		}
+		listed = &shared
+	}
+	folder, err := export.Write(ctx, root, listed, c, export.Options{Label: label, Driver: driver})
 	if err != nil {
 		return err
 	}
@@ -379,6 +399,51 @@ func mcpfsTeleport() (string, error) {
 		return "", mcpfsErr(exitNotConnected, "the Teleport folder is not open: connect to a friend with Teleport on, or use --dir")
 	}
 	return info.SharePath, nil
+}
+
+// mcpfsInsideTeleport reports whether dir is the Teleport folder or a folder
+// under it, and the Teleport folder. With no answer from the engine there is no
+// Teleport folder: the engine owns the mount.
+func mcpfsInsideTeleport(dir string) (bool, string) {
+	data, err := mcpfsEngine.Load()("mount-info")
+	if err != nil {
+		return false, ""
+	}
+	var info struct {
+		SharePath string `json:"share_path"`
+	}
+	if json.Unmarshal(data, &info) != nil || info.SharePath == "" {
+		return false, ""
+	}
+	share, under := realPathOf(info.SharePath), realPathOf(dir)
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		// Their disks ignore letter case by default: one folder, two spellings.
+		share, under = strings.ToLower(share), strings.ToLower(under)
+	}
+	rel, err := filepath.Rel(share, under)
+	if err != nil {
+		return false, info.SharePath
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))), info.SharePath
+}
+
+// realPathOf resolves the links in the part of p that exists (on macOS /tmp is
+// /private/tmp) and keeps the rest, which mount is about to make.
+func realPathOf(p string) string {
+	p = filepath.Clean(p)
+	var rest []string
+	for cur := p; ; cur = filepath.Dir(cur) {
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(rest) - 1; i >= 0; i-- {
+				real = filepath.Join(real, rest[i])
+			}
+			return real
+		}
+		if filepath.Dir(cur) == cur {
+			return p
+		}
+		rest = append(rest, filepath.Base(cur))
+	}
 }
 
 // mcpfsDevice is the name this device has in a folder a friend sees: its

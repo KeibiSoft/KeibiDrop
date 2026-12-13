@@ -191,6 +191,9 @@ func (kd *KeibiDrop) checkFriendRestart(logger *slog.Logger, fresh bool) bool {
 		return false
 	}
 	fp := s.PeerFingerprint()
+	if fp != "" {
+		kd.lastFriend.Store(fp)
+	}
 	if fresh {
 		kd.teleportSent.reset()
 		kd.friendBoot.note(fp, s.PeerBoot(), true)

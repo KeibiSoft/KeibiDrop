@@ -21,5 +21,11 @@ func TestMacMountBackend_Live(t *testing.T) {
 	}
 	b, h := MacMountBackend()
 	t.Logf("macOS %d, module %s, macFUSE %v: backend %q, hint %q",
-		macOSMajor(), winfuse.FSKitModuleState(fskitModuleID), MacFUSEInstalled(pathExists), b, h)
+		macOSMajor(), fskitPickedState(), MacFUSEInstalled(pathExists), b, h)
+}
+
+// fskitPickedState is what FSKit reports about the module kd mounts through.
+func fskitPickedState() winfuse.ModuleState {
+	_, st := winfuse.PickFSKitModule()
+	return st
 }

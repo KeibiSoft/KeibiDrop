@@ -145,6 +145,9 @@ type KeibiDrop struct {
 	// persistent identity (teleport_offers.go).
 	teleportStore  *teleportOffersStore
 	teleportOffers teleportOffers
+	// lastFriend is the fingerprint of the friend of the last session (a
+	// string): changes made while no session runs are kept for it.
+	lastFriend atomic.Value
 
 	// QUIC control channel: a UDP gRPC pair that mirrors the TCP pair for control,
 	// metadata, and IP-change survival. File transfer stays on TCP. It comes up when the

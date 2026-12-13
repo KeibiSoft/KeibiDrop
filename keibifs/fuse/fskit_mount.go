@@ -26,7 +26,6 @@ import (
 
 const (
 	appGroup  = "74WXJSBRUQ.keibifs" // the module's App Group entitlement: team ID plus name
-	fsType    = "kfsnull"            // the module's file system type until it is renamed
 	serveSpin = 20 * time.Microsecond
 	// handlerWait bounds the teardown's wait for requests still being answered.
 	handlerWait = 5 * time.Second
@@ -234,7 +233,8 @@ func (host *FileSystemHost) mountBackend(mountpoint string, o mountOptions) bool
 	host.fsop.Init()
 	go b.beat()
 	go b.serve()
-	if out, err := exec.Command("/sbin/mount", "-t", fsType, b.source, mountpoint).CombinedOutput(); err != nil {
+	module, _ := PickFSKitModule()
+	if out, err := exec.Command("/sbin/mount", "-t", module.Type, b.source, mountpoint).CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "cgofuse: mount: %v: %s", err, out)
 		region.Stop()
 		<-b.done
