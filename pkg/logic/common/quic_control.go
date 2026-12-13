@@ -1084,11 +1084,14 @@ func (kd *KeibiDrop) MigrateQUICControl(ctx context.Context) error {
 }
 
 // quicLaneAnsweredSince reports that the QUIC lane answered a control Ping
-// after since. An answer from before proves nothing about now: a friend that
-// froze answered on every lane until it froze.
-func (kd *KeibiDrop) quicLaneAnsweredSince(since time.Time) bool {
-	t := kd.quicPingOK.Load()
-	return t != 0 && t > since.UnixNano()
+// after since. With no such answer yet, it asks the lane once and waits for
+// the answer while ctx lasts. An answer from before since proves nothing
+// about now: a friend that froze answered on every lane until it froze.
+func (kd *KeibiDrop) quicLaneAnsweredSince(ctx context.Context, since time.Time) bool {
+	if t := kd.quicPingOK.Load(); t != 0 && t > since.UnixNano() {
+		return true
+	}
+	return kd.PingQUICControl(ctx) == nil
 }
 
 // QUICKeibiClient returns a KeibiService client over the QUIC control channel, or nil

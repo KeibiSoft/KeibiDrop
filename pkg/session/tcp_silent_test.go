@@ -50,7 +50,7 @@ func silentMonitor(t *testing.T, otherAlive bool) (m *HealthMonitor, hb *waiting
 	m.ctx = context.Background()
 	m.health.Store(int32(HealthHealthy)) // as Start sets it
 	fired = new(int)
-	m.OtherLaneAlive = func(time.Time) bool { return otherAlive }
+	m.OtherLaneAlive = func(context.Context, time.Time) bool { return otherAlive }
 	m.OnTCPSilent = func() { *fired++ }
 	return m, hb, out, far, fired
 }
@@ -159,15 +159,15 @@ func TestHealthMonitor_LegThatHeardBytesIsNotCalledEarly(t *testing.T) {
 }
 
 // A friend that froze answered on every lane until it froze. An answer on the
-// other lane from before this heartbeat began says nothing about now: the fast
-// verdict took such a friend for a dead TCP path, tore the session down, and a
-// freeze of 10 s ended a big read in an I/O error a minute after the friend was
-// back (2026-12-13). The count decides instead.
+// other lane from before this heartbeat began says nothing about now. Before,
+// the fast verdict took such a friend for a dead TCP path and tore the session
+// down 2 to 3 s into the freeze, so a big read failed with an I/O error even
+// when the friend froze for only 10 s. The count decides instead.
 func TestHealthMonitor_AnAnswerFromBeforeTheHeartbeatIsNoProof(t *testing.T) {
 	m, _, _, _, fired := silentMonitor(t, true)
 	var lastAnswer atomic.Int64
 	lastAnswer.Store(time.Now().UnixNano()) // the other lane answered, then the friend froze
-	m.OtherLaneAlive = func(since time.Time) bool { return lastAnswer.Load() > since.UnixNano() }
+	m.OtherLaneAlive = func(_ context.Context, since time.Time) bool { return lastAnswer.Load() > since.UnixNano() }
 	m.tick()
 	require.Zero(t, *fired, "no answer on the other lane since the heartbeat began")
 	require.Equal(t, HealthDegraded, m.Health(), "the normal count goes on")
@@ -178,7 +178,7 @@ func TestHealthMonitor_AnAnswerFromBeforeTheHeartbeatIsNoProof(t *testing.T) {
 func TestHealthMonitor_AnAnswerDuringTheHeartbeatIsProof(t *testing.T) {
 	m, hb, _, _, fired := silentMonitor(t, true)
 	var lastAnswer atomic.Int64
-	m.OtherLaneAlive = func(since time.Time) bool { return lastAnswer.Load() > since.UnixNano() }
+	m.OtherLaneAlive = func(_ context.Context, since time.Time) bool { return lastAnswer.Load() > since.UnixNano() }
 	hb.during = func(context.Context) { lastAnswer.Store(time.Now().UnixNano()) }
 	m.tick()
 	require.Equal(t, 1, *fired)
@@ -191,6 +191,35 @@ func TestHealthMonitor_NoEarlyVerdictOnAnAnswerFromBefore(t *testing.T) {
 	m.Timeout = 400 * time.Millisecond
 	var lastAnswer atomic.Int64
 	lastAnswer.Store(time.Now().UnixNano())
-	m.OtherLaneAlive = func(since time.Time) bool { return lastAnswer.Load() > since.UnixNano() }
+	m.OtherLaneAlive = func(_ context.Context, since time.Time) bool { return lastAnswer.Load() > since.UnixNano() }
 	require.False(t, earlyRun(t, m, hb, fired, nil), "an early verdict on an answer from before the heartbeat")
+}
+
+// The early verdict asks the other lane while the heartbeat waits. A frozen
+// friend answers nothing there either: the question ends with the heartbeat,
+// the monitor never waits on it, and the count decides.
+func TestHealthMonitor_TheQuestionEndsWithTheHeartbeat(t *testing.T) {
+	m, hb, _, _, fired := silentMonitor(t, true)
+	m.Timeout = 300 * time.Millisecond
+	hb.during = func(ctx context.Context) { <-ctx.Done() } // no reply until the heartbeat times out
+	prev := tcpEarlyQuiet.Load()
+	tcpEarlyQuiet.Store(50 * time.Millisecond)
+	t.Cleanup(func() { tcpEarlyQuiet.Store(prev) })
+	ended := make(chan struct{}, 2)
+	m.OtherLaneAlive = func(ctx context.Context, _ time.Time) bool {
+		<-ctx.Done() // a frozen friend answers nothing
+		ended <- struct{}{}
+		return false
+	}
+	ticked := make(chan struct{})
+	go func() { m.tick(); close(ticked) }()
+	for _, waited := range []chan struct{}{ticked, ended, ended} {
+		select {
+		case <-waited:
+		case <-time.After(3 * time.Second):
+			t.Fatal("a question to the other lane outlived the heartbeat it judges")
+		}
+	}
+	require.Zero(t, *fired)
+	require.Equal(t, HealthDegraded, m.Health())
 }

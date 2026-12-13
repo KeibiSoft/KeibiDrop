@@ -22,6 +22,7 @@ import (
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	kbc "github.com/KeibiSoft/KeibiDrop/pkg/crypto"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
+	cpb "github.com/KeibiSoft/KeibiDrop/pkg/transport/proto/control"
 )
 
 // waitState connects cc and waits until it reaches want.
@@ -161,15 +162,55 @@ func TestTCPSilent_StartsTheReconnectThroughAFetch(t *testing.T) {
 
 // The QUIC lane counts as answering only for a Ping answered after the
 // heartbeat that judges the TCP leg went out: a friend that froze answered
-// on every lane until it froze.
+// on every lane until it froze. With no such answer yet, the lane is asked.
 func TestQUICLaneAnsweredSince(t *testing.T) {
-	kd := &KeibiDrop{}
 	heartbeat := time.Now()
-	require.False(t, kd.quicLaneAnsweredSince(heartbeat), "never answered")
-	kd.quicPingOK.Store(heartbeat.Add(-time.Millisecond).UnixNano())
-	require.False(t, kd.quicLaneAnsweredSince(heartbeat), "answered before the heartbeat went out")
-	kd.quicPingOK.Store(heartbeat.Add(time.Millisecond).UnixNano())
-	require.True(t, kd.quicLaneAnsweredSince(heartbeat), "answered while the heartbeat waited")
+	before, after := heartbeat.Add(-time.Millisecond).UnixNano(), heartbeat.Add(time.Millisecond).UnixNano()
+	bg := context.Background()
+
+	kd := &KeibiDrop{}
+	require.False(t, kd.quicLaneAnsweredSince(bg, heartbeat), "never answered, no lane to ask")
+	kd.quicPingOK.Store(before)
+	require.False(t, kd.quicLaneAnsweredSince(bg, heartbeat), "answered before the heartbeat went out, no lane to ask")
+	kd.quicPingOK.Store(after)
+	require.True(t, kd.quicLaneAnsweredSince(bg, heartbeat), "answered while the heartbeat waited")
+
+	kd = &KeibiDrop{}
+	kd.quicPingOK.Store(before)
+	kd.quicControlClient = controlLane(t, quicControlService{kd: kd})
+	require.True(t, kd.quicLaneAnsweredSince(bg, heartbeat), "the lane answered when asked")
+
+	kd = &KeibiDrop{}
+	kd.quicPingOK.Store(before)
+	kd.quicControlClient = controlLane(t, frozenControl{})
+	ctx, cancel := context.WithTimeout(bg, 200*time.Millisecond)
+	defer cancel()
+	require.False(t, kd.quicLaneAnsweredSince(ctx, heartbeat), "a frozen friend's lane answers nothing")
+}
+
+// controlLane is a QUIC control channel to srv, over an in-memory pipe.
+func controlLane(t *testing.T, srv cpb.ControlServer) *grpc.ClientConn {
+	t.Helper()
+	ln := bufconn.Listen(1 << 20)
+	s := grpc.NewServer()
+	cpb.RegisterControlServer(s, srv)
+	go func() { _ = s.Serve(ln) }()
+	t.Cleanup(s.Stop)
+	cc, err := grpc.NewClient("passthrough:///keibipipe",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return ln.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cc.Close() })
+	return cc
+}
+
+// frozenControl is the control service of a friend that froze: a Ping waits
+// until the caller gives up.
+type frozenControl struct{ cpb.UnimplementedControlServer }
+
+func (frozenControl) Ping(ctx context.Context, _ *cpb.PingRequest) (*cpb.PingReply, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
 }
 
 // Every monitor the engine builds carries the silent-leg verdict.

@@ -85,9 +85,10 @@ type HealthMonitor struct {
 	OnInboundGone func(leg *SecureConn)
 	inboundGone   atomic.Bool
 	// OtherLaneAlive reports that another lane to the friend (the QUIC lane)
-	// answered after since. Then a heartbeat that failed while its TCP leg
-	// received nothing is a dead path, not a busy one: OnTCPSilent.
-	OtherLaneAlive func(since time.Time) bool
+	// answered after since; with no such answer yet, it asks that lane once
+	// and waits while ctx lasts. Then a heartbeat that failed while its TCP
+	// leg received nothing is a dead path, not a busy one: OnTCPSilent.
+	OtherLaneAlive func(ctx context.Context, since time.Time) bool
 	OnTCPSilent    func()
 	tcpSilent      atomic.Bool
 	// OnSilentLost runs in place of OnDisconnect when the count is reached
@@ -360,6 +361,11 @@ func (m *HealthMonitor) tick() {
 	// when the heartbeat went out: only an answer on the other lane after it
 	// shows the friend is there now.
 	begun := time.Now()
+	// The early verdict may ask the other lane while the heartbeat waits. The
+	// question ends with the heartbeat, so the monitor never waits on it, and
+	// after that only an answer that came counts.
+	asking, stopAsking := context.WithCancel(context.Background())
+	defer stopAsking()
 	start := m.outboundRecv()
 	var late atomic.Uint64
 	late.Store(start)
@@ -370,11 +376,12 @@ func (m *HealthMonitor) tick() {
 	if wait := max(tcpEarlyQuiet.Load(), 4*m.AvgRTT()); wait < m.Timeout {
 		early = time.AfterFunc(wait, func() {
 			if m.outboundRecv() == start {
-				m.tcpSilentLost(begun)
+				m.tcpSilentLost(asking, begun)
 			}
 		})
 	}
 	err := m.sendHeartbeat()
+	stopAsking()
 	sample.Stop()
 	if early != nil {
 		early.Stop()
@@ -383,7 +390,7 @@ func (m *HealthMonitor) tick() {
 		return
 	}
 	// Nothing arrived on the leg in that last part, not even bulk bytes.
-	if m.outboundRecv() == late.Load() && m.tcpSilentLost(begun) {
+	if m.outboundRecv() == late.Load() && m.tcpSilentLost(asking, begun) {
 		return
 	}
 	m.handleFailure(err)
@@ -423,11 +430,12 @@ func (m *HealthMonitor) outboundRecv() uint64 {
 
 // tcpSilentLost gives, once, a certain verdict for a TCP leg that received
 // nothing while its heartbeat failed and another lane to the friend answered
-// after the heartbeat went out (since): the friend is there and the TCP path
-// is not. An earlier answer proves nothing: a friend that froze answered on
-// every lane until it froze. No transfer defers the verdict.
-func (m *HealthMonitor) tcpSilentLost(since time.Time) bool {
-	if m.OnTCPSilent == nil || m.OtherLaneAlive == nil || m.outbound == nil || !m.OtherLaneAlive(since) {
+// after the heartbeat went out (since), or answers when asked while ctx
+// lasts: the friend is there and the TCP path is not. An earlier answer
+// proves nothing: a friend that froze answered on every lane until it froze.
+// No transfer defers the verdict.
+func (m *HealthMonitor) tcpSilentLost(ctx context.Context, since time.Time) bool {
+	if m.OnTCPSilent == nil || m.OtherLaneAlive == nil || m.outbound == nil || !m.OtherLaneAlive(ctx, since) {
 		return false
 	}
 	if m.session != nil && m.session.OutboundConn() != m.outbound {
