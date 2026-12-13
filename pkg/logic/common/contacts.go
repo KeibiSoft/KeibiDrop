@@ -244,7 +244,9 @@ func (kd *KeibiDrop) contactTrust(fp string) string {
 
 // saveContact adds or updates a contact after a pairing or a handshake. A new
 // one gets trust, kind and name; an existing one keeps its label and trust. The
-// book is saved and presence posted at once.
+// book is saved and presence posted at once. A contact that is the person's own
+// device after the save arms auto-connect (armOwnDevice), so two own devices
+// paired by an invite come back by themselves after either one restarts.
 func (kd *KeibiDrop) saveContact(fp, label, theirName, kind, trust string) error {
 	if kd.AddressBook == nil {
 		return ErrNoIdentity
@@ -256,6 +258,12 @@ func (kd *KeibiDrop) saveContact(fp, label, theirName, kind, trust string) error
 	}
 	if kd.AddressBook.Lookup(fp) != nil {
 		err := kd.AddressBook.Update(fp, func(c *identity.Contact) {
+			// A name the person gives now (save-contact) names a device an
+			// invite saved without one; before, it was dropped, and the name
+			// then armed for auto-connect resolved to nothing (2026-12-13).
+			if label != "" {
+				c.Name = label
+			}
 			if theirName != "" {
 				c.TheirName = theirName
 			}
@@ -282,7 +290,23 @@ func (kd *KeibiDrop) saveContact(fp, label, theirName, kind, trust string) error
 		return err
 	}
 	kd.ContactAdded()
+	if c := kd.AddressBook.Lookup(fp); c != nil && c.Trust == identity.TrustMine {
+		kd.armOwnDevice(fp, "Paired with an own device")
+	}
 	return nil
+}
+
+// armOwnDevice makes fp, one of the person's own devices, the auto-connect peer
+// when no peer is chosen and no watchdog runs, and arms the watchdog. A choice
+// already made is kept. why starts the warning when the arm fails.
+func (kd *KeibiDrop) armOwnDevice(fp, why string) {
+	if kd.AutoConnectPeer != "" || kd.AutoConnectArmed() || kd.parentCtx == nil {
+		return
+	}
+	kd.AutoConnectPeer = fp
+	if err := kd.StartAutoConnect(kd.parentCtx); err != nil {
+		kd.logger.Warn(why+", but auto-connect could not be armed", "error", err)
+	}
 }
 
 // SetContactTrust sets a contact's trust (TrustMine or TrustFriend). TrustMine
@@ -301,11 +325,8 @@ func (kd *KeibiDrop) SetContactTrust(fp, level string) error {
 	if err := kd.AddressBook.Save(); err != nil {
 		return err
 	}
-	if level == identity.TrustMine && kd.AutoConnectPeer == "" && !kd.AutoConnectArmed() && kd.parentCtx != nil {
-		kd.AutoConnectPeer = fp
-		if err := kd.StartAutoConnect(kd.parentCtx); err != nil {
-			kd.logger.Warn("Trust set to mine, but auto-connect could not be armed", "error", err)
-		}
+	if level == identity.TrustMine {
+		kd.armOwnDevice(fp, "Trust set to mine")
 	}
 	return nil
 }

@@ -219,6 +219,13 @@ func runDaemon() {
 		}
 	}
 
+	// The daemon waits for the answers to its invites by itself, as the app
+	// does. An earlier run may have left invites open: a link lives seven days.
+	invites = newDaemonInvites(ctx, kd, logger)
+	if len(kd.OpenInvites()) > 0 {
+		invites.created()
+	}
+
 	kd.OnEvent = func(evt string) {
 		select {
 		case eventCh <- evt:
@@ -238,11 +245,9 @@ func runDaemon() {
 	go kd.Run()
 
 	kd.StartThroughputSampler(ctx)
-	if cfg.AutoConnectPeer != "" {
-		kd.AutoConnectPeer = cfg.AutoConnectPeer
-		if err := kd.StartAutoConnect(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, `{"ok":false,"warning":"auto_connect_peer: %s"}`+"\n", err)
-		}
+	// The configured peer, else the one own device saved (ArmAutoConnectAtStart).
+	if err := kd.ArmAutoConnectAtStart(ctx, cfg.AutoConnectPeer); err != nil {
+		fmt.Fprintf(os.Stderr, `{"ok":false,"warning":"auto_connect_peer: %s"}`+"\n", err)
 	}
 
 	ln, err := net.Listen("unix", sock)
@@ -374,6 +379,9 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 			if err != nil {
 				return errResponseFor(err)
 			}
+			if invites != nil {
+				invites.created()
+			}
 			if len(rest) > 0 && strings.TrimSpace(rest[0]) != "" && inv.Link != "" {
 				inv.Link = common.InviteLink("i="+inv.Secret, rest[0])
 				inv.QR = inv.Link
@@ -394,7 +402,18 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 	case "invite-wait":
 		ctx, cancel := context.WithTimeout(daemonCtxOrBackground(), timeoutOrDefault(req, 10*time.Minute))
 		defer cancel()
-		ans, err := kd.InviteAwait(ctx)
+		var ans *common.InviteAnswer
+		var err error
+		switch {
+		case invites == nil:
+			ans, err = kd.InviteAwait(ctx)
+		case len(kd.OpenInvites()) == 0 && !invites.pending():
+			return errResponse("no invite is waiting: call InviteCreate first")
+		default:
+			// The daemon's own wait took the answer and connected; this
+			// call reports it, also an answer that came before the call.
+			ans, err = invites.take(ctx)
+		}
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				return errCoded(codeTimeout, "nobody answered the invite in time")
@@ -408,6 +427,9 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 			if len(req.Args) == 0 || req.Args[0] == id {
 				kd.InviteCancel(id)
 			}
+		}
+		if invites != nil {
+			invites.cancelled()
 		}
 		return okResponse(map[string]any{"open": kd.OpenInvites()})
 
@@ -845,7 +867,12 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 			return errResponse(err.Error())
 		}
 		out := map[string]string{"saved": req.Args[0]}
-		if peer, err := armAutoConnect(kd, req.Args[0]); err != nil {
+		// Arm by fingerprint: it names the device whatever it is called.
+		armWith := req.Args[0]
+		if fp, err := kd.GetPeerFingerprint(); err == nil && fp != "" {
+			armWith = fp
+		}
+		if peer, err := armAutoConnect(kd, armWith); err != nil {
 			out["auto_connect_error"] = err.Error()
 		} else if peer != "" {
 			out["auto_connect"] = peer
@@ -1557,7 +1584,8 @@ USAGE:
   kd invite --link|--code|--qr [--mine]  A one-sided invite: the other person
                                  opens it and nobody pastes a second code.
                                  --mine: a device of yours, no prompt (links only).
-  kd invite-wait                 Wait for the next answer to an open invite (--timeout).
+  kd invite-wait                 Print the next answer to an open invite (--timeout). The
+                                 daemon waits for answers and connects without it.
   kd invites                     The invites still waiting, with their links and
                                  codes; they survive a restart of the daemon.
   kd join [--mine] <link-or-code>  Open an invite and connect. A full code works too.
@@ -1831,6 +1859,11 @@ func armAutoConnect(kd *common.KeibiDrop, name string) (string, error) {
 	if cfg.AutoConnectPeer != "" {
 		return cfg.AutoConnectPeer, nil
 	}
+	// Never save a peer that resolves to no contact: the next start could
+	// not arm it, and it would block every later choice (seen 2026-12-13).
+	if _, err := kd.ResolveContact(name); err != nil {
+		return "", err
+	}
 	cfg.AutoConnectPeer = name
 	if err := config.Save(cfg); err != nil {
 		return "", err
@@ -1929,6 +1962,10 @@ func cmdJoinInvite(kd *common.KeibiDrop, req Request) Response {
 	go func() {
 		err := kd.AcceptInvite(offer.Fingerprint, own)
 		kd.OpInProgress.Add(-1)
+		if err == nil {
+			// Also when the caller stopped waiting: the connect went on.
+			_ = armIfOwnDevice(kd, offer.Fingerprint, savedAs)
+		}
 		errCh <- err
 	}()
 	timer := time.NewTimer(timeoutOrDefault(req, defaultConnectTimeout))

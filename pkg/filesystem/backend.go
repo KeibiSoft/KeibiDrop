@@ -42,8 +42,10 @@ func MacFUSEInstalled(exists func(string) bool) bool {
 
 // PickMacBackend picks the backend on macOS; override is KD_FUSE_BACKEND
 // ("fskit" or "fuse"). From macOS 27 FSKit wins and its switch hint comes
-// first. macFUSE runs only when installed, and is never suggested.
-func PickMacBackend(osMajor int, module winfuse.ModuleState, macFUSE bool, override string) (Backend, Hint) {
+// first. On Apple Silicon (appleSilicon) without macFUSE, FSKit is the
+// default unless the module is switched off. macFUSE runs only when
+// installed, and is never suggested.
+func PickMacBackend(osMajor int, appleSilicon bool, module winfuse.ModuleState, macFUSE bool, override string) (Backend, Hint) {
 	switch override {
 	case string(BackendFSKit):
 		return BackendFSKit, HintNone
@@ -58,6 +60,15 @@ func PickMacBackend(osMajor int, module winfuse.ModuleState, macFUSE bool, overr
 			return BackendFUSE, HintNone
 		}
 		return BackendNone, HintInstallMacFUSE
+	}
+	// Apple Silicon without macFUSE: FSKit is the default unless FSKit reports
+	// the module switched off. Absent and Unknown can mean that this binary
+	// cannot see the module: FSClient lists it only to a caller signed by our
+	// team, and a build from source is ad-hoc signed. The mount then says
+	// whether the module is on. With macFUSE installed the rule below holds:
+	// a release without the module keeps its folder through macFUSE.
+	if appleSilicon && !macFUSE && module != winfuse.ModuleOff {
+		return BackendFSKit, HintNone
 	}
 	hint := HintEnableModule
 	switch module {

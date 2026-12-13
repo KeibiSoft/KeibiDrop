@@ -57,10 +57,14 @@ func (p *Peer) Send(to, subject, body string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	inbox := filepath.Join(p.Cfg.PeerBox(friend), mailbox.Inbox)
-	if err := os.MkdirAll(inbox, 0o700); err != nil {
-		return "", err
+	// The friend's inbox and read folders may not be here yet (isMailbox). The
+	// friend moves what it read from inbox/ to read/, so both must exist here.
+	for _, f := range mailbox.FriendFolders {
+		if err := os.MkdirAll(filepath.Join(p.Cfg.PeerBox(friend), f), 0o700); err != nil {
+			return "", err
+		}
 	}
+	inbox := filepath.Join(p.Cfg.PeerBox(friend), mailbox.Inbox)
 	now := p.now()
 	id := mailbox.NewID(now, p.Cfg.Me())
 	name := id + ".md"
@@ -165,13 +169,30 @@ func (p *Peer) Watch(ctx context.Context, out io.Writer) error {
 	}
 }
 
+// missingFolders names the friend folders (inbox/, read/) of peer name that
+// are not in the shared folder here.
+func (p *Peer) missingFolders(name string) []string {
+	var out []string
+	for _, f := range mailbox.FriendFolders {
+		if st, err := os.Stat(filepath.Join(p.Cfg.PeerBox(name), f)); err != nil || !st.IsDir() {
+			out = append(out, f+"/")
+		}
+	}
+	return out
+}
+
 // Check describes this peer and the others, then the warnings, one line each.
 func (p *Peer) Check() []string {
 	unread, _ := p.Box.Messages(mailbox.Inbox)
 	lines := []string{fmt.Sprintf("this peer (%s): mailbox %s; %d unread", p.Cfg.Me(), p.Box.Root, len(unread))}
 	for _, name := range p.Cfg.Peers() {
 		theirs, _ := mailbox.Box{Root: p.Cfg.PeerBox(name)}.Messages(mailbox.Inbox)
-		lines = append(lines, fmt.Sprintf("peer %s: %d unread in its inbox", name, len(theirs)))
+		line := fmt.Sprintf("peer %s: %d unread in its inbox", name, len(theirs))
+		if miss := p.missingFolders(name); len(miss) > 0 {
+			line += fmt.Sprintf("; its %s not here yet (the shared folder did not bring them): the next send makes them",
+				strings.Join(miss, " and "))
+		}
+		lines = append(lines, line)
 	}
 	for _, w := range p.Warnings() {
 		lines = append(lines, "WARNING: "+w)

@@ -119,6 +119,8 @@ static inline FSFileName *nameOf(kfs_slot *s, kfs_span sp) {
     FSVolumeSupportedCapabilities *_caps;
     FSStatFSResult *_stats;
     dispatch_semaphore_t _pollDone; // signalled when pollInvalidations returns
+    dispatch_queue_t _reads;        // concurrent: readFromFile answers here (F1)
+    dispatch_group_t _readsInFlight; // reads not answered yet, for deactivate
     BOOL _polling;                  // pollInvalidations runs (macOS 27)
     BOOL _accessCheck;              // the mount source asks for a per-call access check (+access)
 }
@@ -129,6 +131,9 @@ static inline FSFileName *nameOf(kfs_slot *s, kfs_span sp) {
     _lock = OS_UNFAIR_LOCK_INIT;
     _items = [NSMutableDictionary dictionary];
     _pollDone = dispatch_semaphore_create(0);
+    _reads = dispatch_queue_create("com.keibisoft.keibifs.reads",
+                                   dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0));
+    _readsInFlight = dispatch_group_create();
     _caps = [[FSVolumeSupportedCapabilities alloc] init];
     _caps.supportsPersistentObjectIDs = YES;
     _caps.supports64BitObjectIDs = YES;
@@ -268,6 +273,8 @@ static int errnoOfError(NSError *e) {
         dispatch_semaphore_wait(_pollDone, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
         _polling = NO;
     }
+    // Reads still waiting on Go end with it: give them a moment to answer.
+    dispatch_group_wait(_readsInFlight, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
     reply(err ? bposix(err) : nil);
 }
 
@@ -526,37 +533,44 @@ static int errnoOfError(NSError *e) {
               length:(size_t)length
           intoBuffer:(FSMutableFileDataBuffer *)buffer
         replyHandler:(void (^)(size_t, NSError *))reply {
-    int i = kfs_acquire(_m);
-    kfs_slot *s = kfs_slot_at(_m, i);
-    size_t done = 0;
-    int err = 0;
-    length = MIN(length, buffer.length);
-    while (done < length) {
-        kfs_read_in *in = (kfs_read_in *)s->req_area;
-        in->item = idOf(item);
-        in->offset = offset + (off_t)done;
-        in->length = MIN(length - done, (size_t)(1u << 20));
-        if ((err = kfs_call(_m, i, KFS_OP_READ, 0, kSpinNs))) break;
-        const kfs_read_out *o = (const kfs_read_out *)s->resp_area;
-        memcpy((char *)buffer.mutableBytes + done, s->var + o->data.off, o->data.len);
-        done += o->data.len;
-        if (o->data.len < in->length) break; // end of file
-    }
-    kfs_release(_m, i);
-    if (err) {
-        // A failed read gives nothing: a short reply would read as the end of
-        // the file.
-        reply(0, bposix(err));
-        return;
-    }
-    // Below the size the kernel holds, FSKit does not fill its page past the
-    // count we reply, so zero the rest and reply the full length: an app never
-    // gets bytes the file system did not give.
-    if (done < length) {
-        memset((char *)buffer.mutableBytes + done, 0, length - done);
-        done = length;
-    }
-    reply(done, nil);
+    // A read in KeibiDrop can wait on the network for seconds: a friend's file
+    // that is not here yet, or a friend that stopped answering. FSKit hands the
+    // volume its next call only after a method returns, so a read that waited
+    // here held every stat, listing and save on the volume (F1, 2026-12-13:
+    // 10 s for a stat behind one held read). The read answers from _reads.
+    dispatch_group_async(_readsInFlight, _reads, ^{
+        int i = kfs_acquire(_m);
+        kfs_slot *s = kfs_slot_at(_m, i);
+        size_t done = 0;
+        int err = 0;
+        size_t want = MIN(length, buffer.length); // the block's copy: length is read-only here
+        while (done < want) {
+            kfs_read_in *in = (kfs_read_in *)s->req_area;
+            in->item = idOf(item);
+            in->offset = offset + (off_t)done;
+            in->length = MIN(want - done, (size_t)(1u << 20));
+            if ((err = kfs_call(_m, i, KFS_OP_READ, 0, kSpinNs))) break;
+            const kfs_read_out *o = (const kfs_read_out *)s->resp_area;
+            memcpy((char *)buffer.mutableBytes + done, s->var + o->data.off, o->data.len);
+            done += o->data.len;
+            if (o->data.len < in->length) break; // end of file
+        }
+        kfs_release(_m, i);
+        if (err) {
+            // A failed read gives nothing: a short reply would read as the end of
+            // the file.
+            reply(0, bposix(err));
+            return;
+        }
+        // Below the size the kernel holds, FSKit does not fill its page past the
+        // count we reply, so zero the rest and reply the full length: an app never
+        // gets bytes the file system did not give.
+        if (done < want) {
+            memset((char *)buffer.mutableBytes + done, 0, want - done);
+            done = want;
+        }
+        reply(done, nil);
+    });
 }
 
 - (void)writeContents:(NSData *)contents

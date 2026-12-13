@@ -228,11 +228,9 @@ func KD_Initialize(relayURL *C.char, inbound, outbound C.int, toMount, toSave *C
 
 	go kd.Run()
 
-	if cfg.AutoConnectPeer != "" {
-		kd.AutoConnectPeer = cfg.AutoConnectPeer
-		if err := kd.StartAutoConnect(ctx); err != nil {
-			pushEvent("auto_connect_error:" + err.Error())
-		}
+	// The configured peer, else the one own device saved (ArmAutoConnectAtStart).
+	if err := kd.ArmAutoConnectAtStart(ctx, cfg.AutoConnectPeer); err != nil {
+		pushEvent("auto_connect_error:" + err.Error())
 	}
 	return 0
 }

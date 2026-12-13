@@ -101,12 +101,19 @@ func (c *Config) Peers() []string {
 	return out
 }
 
-// isMailbox reports whether dir is a peer's mailbox: `kdlink setup peer`
-// always makes its inbox. Any other folder in the shared folder (files people
-// leave there for each other) is not a peer.
+// isMailbox reports whether dir is a peer's mailbox: `kdlink setup peer` makes
+// its inbox, read and sent folders, and any one of them counts. A shared folder
+// that does not bring empty folders shows a peer's sent/ (it holds files) before
+// its empty inbox/: KeibiDrop 0.6.0 announces only files at a new session. Any
+// other folder in the shared folder (files people leave there for each other)
+// is not a peer.
 func isMailbox(dir string) bool {
-	st, err := os.Stat(filepath.Join(dir, mailbox.Inbox))
-	return err == nil && st.IsDir()
+	for _, f := range mailbox.PeerFolders {
+		if st, err := os.Stat(filepath.Join(dir, f)); err == nil && st.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 // Peer returns the peer named name. An empty name picks the only other peer.

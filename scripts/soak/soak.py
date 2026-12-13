@@ -129,7 +129,13 @@ def dbcheck(root):
             if n.endswith(".ledgerwal") and os.environ.get("SOAK_SKIP_WAL"): continue  # WAL on a FUSE mount can SIGBUS the reader
             p = os.path.join(dp, n)
             try:
-                c = sqlite3.connect("file:%s?mode=ro" % p, uri=True); ic = c.execute("pragma integrity_check").fetchone()[0]
+                # A WAL database closed cleanly has no -wal file, and read-only SQLite cannot make
+                # one: "unable to open database file" (2026-12-13, 3 of 20 here, the same on local
+                # disk). With no -wal there is nothing uncommitted, so immutable reads it exactly.
+                uri = "file:%s?mode=ro" % p
+                if n.endswith(".ledgerwal") and not os.path.exists(p + "-wal"):
+                    uri += "&immutable=1"
+                c = sqlite3.connect(uri, uri=True); ic = c.execute("pragma integrity_check").fetchone()[0]
                 bal = c.execute("select coalesce(sum(amount),0), count(*) from entries").fetchone() if "ledger" in n else None
                 c.close(); res.append({"file": rel(p, root), "integrity": ic, "balance_rows": bal})
             except Exception as e:

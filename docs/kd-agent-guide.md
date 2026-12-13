@@ -52,7 +52,7 @@ works for ten minutes and is single use.
 ```bash
 ./kd set-name "Alice's MacBook"               # once; friends see it next to your safety words
 ./kd invite --link --friend | jq -r .data.invite_link   # send the link in any chat
-./kd invite-wait                               # waits for the answer (--timeout)
+./kd invite-wait                               # prints the answer (--timeout); the daemon connects without it
 ./kd accept                                    # a friend's answer raises a request; a device of yours (--mine) connects by itself
 ```
 

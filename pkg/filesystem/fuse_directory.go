@@ -808,7 +808,7 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 			cacheMode = 0644
 		}
 	}
-	fd, err := platOpen(localPath, syscall.O_RDWR|syscall.O_CREAT, cacheMode)
+	fd, err := openCacheFile(localPath, cacheMode)
 	if err != nil {
 		logger.Error("Failed to create cache file", "error", err)
 		return int(convertOsErrToSyscallErrno("open", err))

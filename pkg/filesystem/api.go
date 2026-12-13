@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -300,7 +301,7 @@ func (fs *FS) Mount(mountPoint string, isSecond bool, downloadPath string) error
 	}
 	if !ok {
 		fs.logger.Error("FUSE Mount failed", "mountPoint", cleanMountPoint)
-		return fmt.Errorf("FUSE mount failed for %s: %s", cleanMountPoint, fuseMountHint())
+		return fmt.Errorf("FUSE mount failed for %s: %s", cleanMountPoint, fuseMountHint(runtime.GOOS, mountsThroughFSKit(opts)))
 	}
 	// The host returned: the volume is gone, whether by Unmount or from outside
 	// (a Finder eject, diskutil). Drop the root like Unmount does, so IsMounted
@@ -327,17 +328,32 @@ func hostMount(mount func() bool) (ok bool, err error) {
 
 // fuseMountHint tells a person what to do when the driver refused the mount.
 // The desktop shows it in a notification, so the macOS line is for someone
-// who has never heard of FUSE: the usual cause there is the macFUSE system
-// extension still blocked after the install (seen 2026-10-20).
-func fuseMountHint() string {
-	switch runtime.GOOS {
+// who has never heard of FUSE: with macFUSE the usual cause is its system
+// extension still blocked after the install (seen 2026-10-20); with FSKit it
+// is our module switched off or missing.
+func fuseMountHint(goos string, fskit bool) string {
+	switch goos {
 	case "darwin":
+		if fskit {
+			return "Switch KeibiDrop on in System Settings, General, Login Items & Extensions, File System Extensions. If KeibiDrop is not in that list, install it again"
+		}
 		return "macOS blocked the macFUSE driver. Open System Settings, Privacy & Security, click Allow next to macFUSE, then restart your Mac"
 	case "windows":
 		return "ensure WinFSP is installed and the mount point does not already exist, or run with KD_NO_FUSE=1"
 	default:
 		return "ensure user_allow_other is set in /etc/fuse.conf, or run with KD_NO_FUSE=1"
 	}
+}
+
+// mountsThroughFSKit reports whether the mount options select the FSKit
+// backend (backendMountOptions on macOS).
+func mountsThroughFSKit(opts []string) bool {
+	for _, o := range opts {
+		if strings.HasPrefix(o, "backend=fskit") {
+			return true
+		}
+	}
+	return false
 }
 
 // fuseInstallHint tells a person what to do when the FUSE library itself

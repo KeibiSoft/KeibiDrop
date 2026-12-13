@@ -33,6 +33,7 @@ type passthrough struct {
 	root     string
 	getattrs atomic.Int64 // Getattr calls that reached the file system
 	keepSize sync.Map     // path -> size Getattr keeps reporting after the file shrank behind the volume
+	gate     *gate        // -headofline: holds the Reads of slow* files; nil otherwise
 }
 
 func errno(err error) int {
@@ -64,7 +65,8 @@ func (p *passthrough) Getattr(path string, st *fuse.Stat_t, fh uint64) int {
 }
 
 func (p *passthrough) Open(path string, flags int) (int, uint64) {
-	fd, err := syscall.Open(filepath.Join(p.root, path), syscall.O_RDONLY, 0)
+	// The access mode the caller asked for: the proofs read, -headofline writes.
+	fd, err := syscall.Open(filepath.Join(p.root, path), flags&(syscall.O_ACCMODE|syscall.O_APPEND|syscall.O_TRUNC), 0)
 	if err != nil {
 		return errno(err), ^uint64(0)
 	}
@@ -72,6 +74,7 @@ func (p *passthrough) Open(path string, flags int) (int, uint64) {
 }
 
 func (p *passthrough) Read(path string, buff []byte, ofst int64, fh uint64) int {
+	p.gate.wait(path)
 	n, err := syscall.Pread(int(fh), buff, ofst)
 	if err != nil {
 		return errno(err)
@@ -154,6 +157,8 @@ func main() {
 	coherency := flag.Bool("coherency", false, "run the closed-file coherency test instead of the proof")
 	negative := flag.Bool("negative", false, "run the failed-lookup test instead of the proof")
 	stale := flag.Bool("estale", false, "run the stale-folder test (a push racing a lookup) instead of the proof")
+	headofline := flag.Bool("headofline", false, "run the head-of-line probe: do reads held on a gate stall a save elsewhere?")
+	hold := flag.Duration("hold", 10*time.Second, "-headofline: how long the gate stays shut")
 	short := flag.Bool("shortread", false, "run the short-read test (a read below the size the kernel holds) instead of the proof")
 	flag.Parse()
 	fmt.Printf("macOS %s, KEIBIFS_INVALIDATE=%q\n", strings.TrimSpace(run("sw_vers", "-productVersion")), os.Getenv("KEIBIFS_INVALIDATE"))
@@ -169,6 +174,9 @@ func main() {
 	must(os.WriteFile(filepath.Join(src, "B"), b, 0o644))
 
 	pt := &passthrough{root: src}
+	if *headofline {
+		pt.gate = &gate{open: make(chan struct{})}
+	}
 	host := fuse.NewFileSystemHost(pt)
 	done := make(chan bool, 1)
 	go func() { done <- host.Mount(*mnt, []string{"-o", "backend=fskit"}) }() // an FSKit-only proof
@@ -179,8 +187,10 @@ func main() {
 		must(fmt.Errorf("%s did not mount", *mnt))
 	}
 	mA, mB := filepath.Join(*mnt, "A"), filepath.Join(*mnt, "B")
-	if *matrix || *coherency || *negative || *stale || *short {
+	if *matrix || *coherency || *negative || *stale || *short || *headofline {
 		switch {
+		case *headofline:
+			runHeadOfLine(pt, src, *mnt, *hold)
 		case *short:
 			runShortRead(host, pt, src, *mnt)
 		case *stale:

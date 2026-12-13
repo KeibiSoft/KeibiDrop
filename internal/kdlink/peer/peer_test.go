@@ -169,3 +169,40 @@ func TestPeer_ReadReturnsTheMessageWhenTheMoveFails(t *testing.T) {
 		t.Fatalf("a message whose move failed must stay to be read again: %v", left)
 	}
 }
+
+// A friend whose inbox/ and read/ have not arrived (a shared folder that brings
+// only files): check names the gap, and a send makes both folders and lands
+// the message. 2026-12-13: kdlink said "no other peer" here.
+func TestPeer_SendMakesTheFriendsMissingFolders(t *testing.T) {
+	shared := t.TempDir()
+	a := newPeer(t, shared, "alice")
+	sent := filepath.Join(shared, "intel", mailbox.Sent)
+	if err := os.MkdirAll(sent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sent, "m.md"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check := strings.Join(a.Check(), "\n")
+	if !strings.Contains(check, "peer intel: 0 unread") || !strings.Contains(check, "inbox/ and read/ not here yet") {
+		t.Fatalf("check must name the missing folders:\n%s", check)
+	}
+	if strings.Contains(check, "no other peer") {
+		t.Fatalf("a peer with sent/ is a peer:\n%s", check)
+	}
+	id, err := a.Send("intel", "hello", "body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range mailbox.FriendFolders {
+		if st, err := os.Stat(filepath.Join(shared, "intel", f)); err != nil || !st.IsDir() {
+			t.Fatalf("%s/ not made: %v", f, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(shared, "intel", mailbox.Inbox, id+".md")); err != nil {
+		t.Fatalf("the message is not in the inbox: %v", err)
+	}
+	if check := strings.Join(a.Check(), "\n"); strings.Contains(check, "not here yet") {
+		t.Fatalf("the gap is closed after the send:\n%s", check)
+	}
+}

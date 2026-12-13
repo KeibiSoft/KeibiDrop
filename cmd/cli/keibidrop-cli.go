@@ -945,13 +945,11 @@ func main() {
 	kd.OnEvent = pushEvent
 	go kd.Run()
 
-	if cfg.AutoConnectPeer != "" {
-		kd.AutoConnectPeer = cfg.AutoConnectPeer
-		if err := kd.StartAutoConnect(kdctx); err != nil {
-			color.Red("auto_connect_peer: %v", err)
-		} else {
-			fmt.Printf("Auto-connect: %s\n", cfg.AutoConnectPeer)
-		}
+	// The configured peer, else the one own device saved (ArmAutoConnectAtStart).
+	if err := kd.ArmAutoConnectAtStart(kdctx, cfg.AutoConnectPeer); err != nil {
+		color.Red("auto_connect_peer: %v", err)
+	} else if kd.AutoConnectPeer != "" {
+		fmt.Printf("Auto-connect: %s\n", kd.AutoConnectPeer)
 	}
 
 	ctx := &cliContext{kd: kd}

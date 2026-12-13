@@ -38,6 +38,10 @@ func (b Box) Path(f, name string) string { return filepath.Join(b.Root, f, name)
 // PeerFolders are the folders of a peer's mailbox in the shared folder.
 var PeerFolders = []string{Inbox, Read, Sent}
 
+// FriendFolders are the folders of a peer's mailbox that the other peers use:
+// they write into inbox/, and see in read/ what the peer has read.
+var FriendFolders = []string{Inbox, Read}
+
 // SetupPeer creates a peer's folders. It is safe to run twice.
 func (b Box) SetupPeer() error {
 	for _, f := range PeerFolders {

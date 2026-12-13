@@ -7,6 +7,7 @@ package filesystem
 
 import (
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,7 +30,7 @@ func MacMountBackend() (Backend, Hint) {
 	if major >= 27 && override == "" {
 		module = winfuse.FSKitModuleState(fskitModuleID)
 	}
-	return PickMacBackend(major, module, MacFUSEInstalled(pathExists), override)
+	return PickMacBackend(major, runtime.GOARCH == "arm64", module, MacFUSEInstalled(pathExists), override)
 }
 
 // macOSMajor returns the major version of macOS ("27.0.1" gives 27), or 0.
