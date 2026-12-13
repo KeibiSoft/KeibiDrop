@@ -7,7 +7,7 @@ edition = "2021"
 env = "1.0.1"
 libc = "0.2"
 slint = { version = "~1.18.1", features = ["backend-winit", "unstable-winit-030"] }
-copypasta = "0.8"
+copypasta = "0.10"
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png"] }
 notify-rust = "4"
