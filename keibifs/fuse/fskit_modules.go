@@ -7,6 +7,12 @@
 
 package fuse
 
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
 // FSKitModule is one file system module kd can mount through.
 type FSKitModule struct {
 	ID   string // the module's bundle ID
@@ -36,4 +42,29 @@ func pickFSKitModule(state func(bundleID string) ModuleState) (FSKitModule, Modu
 		return DevModule, dev
 	}
 	return ProductModule, product
+}
+
+// mountTypes is the order a mount tries the modules' types in: the picked
+// module first, then the other. FSKit lists our modules only to a program
+// signed by our team, so to a build from source both look absent, the picker
+// names the product module, and only a mount can tell which one is there.
+func mountTypes(picked FSKitModule) []string {
+	if picked == DevModule {
+		return []string{DevModule.Type, ProductModule.Type}
+	}
+	return []string{ProductModule.Type, DevModule.Type}
+}
+
+// mountFirst runs mount with each type in turn and returns the type that
+// mounted. When none does, the error names every attempt.
+func mountFirst(types []string, mount func(fsType string) ([]byte, error)) (string, error) {
+	var tries []string
+	for _, t := range types {
+		out, err := mount(t)
+		if err == nil {
+			return t, nil
+		}
+		tries = append(tries, fmt.Sprintf("-t %s: %v: %s", t, err, strings.TrimSpace(string(out))))
+	}
+	return "", errors.New(strings.Join(tries, "; "))
 }

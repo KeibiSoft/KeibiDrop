@@ -7,7 +7,11 @@
 
 package fuse
 
-import "testing"
+import (
+	"errors"
+	"strings"
+	"testing"
+)
 
 // The product module wins when it is on; the developer's module serves a Mac
 // where only it is on or only it is installed; otherwise the person is asked
@@ -42,5 +46,39 @@ func TestPickFSKitModule(t *testing.T) {
 				t.Fatalf("got %v %v after %d asks, want %v %v after %d", got, st, asks, c.want, c.wantState, c.wantAsks)
 			}
 		})
+	}
+}
+
+// A build from source sees neither module (FSKit hides them from a program
+// another team signed), so the picker names the product module. On a Mac with
+// only the development module, the mount must fall back to its type: before,
+// mount -t keibidrop failed and nothing mounted (2026-12-13).
+func TestMountFirst_FallsBackToTheOtherModule(t *testing.T) {
+	if got := mountTypes(ProductModule); got[0] != "keibidrop" || got[1] != "kfsnull" {
+		t.Fatalf("product first: %v", got)
+	}
+	if got := mountTypes(DevModule); got[0] != "kfsnull" || got[1] != "keibidrop" {
+		t.Fatalf("the picked module first: %v", got)
+	}
+	var tried []string
+	onlyDev := func(fsType string) ([]byte, error) {
+		tried = append(tried, fsType)
+		if fsType == "kfsnull" {
+			return nil, nil
+		}
+		return []byte("mount: exec /Library/Filesystems/keibidrop.fs/Contents/Resources/mount_keibidrop"), errors.New("exit status 72")
+	}
+	got, err := mountFirst(mountTypes(ProductModule), onlyDev)
+	if err != nil || got != "kfsnull" || len(tried) != 2 {
+		t.Fatalf("got %q, %v after %v; want the development module after one failed try", got, err, tried)
+	}
+	tried = nil
+	if got, err := mountFirst(mountTypes(DevModule), onlyDev); err != nil || got != "kfsnull" || len(tried) != 1 {
+		t.Fatalf("a module that mounts is not tried again: got %q %v after %v", got, err, tried)
+	}
+	none := func(fsType string) ([]byte, error) { return []byte("no " + fsType), errors.New("exit status 72") }
+	if _, err := mountFirst(mountTypes(ProductModule), none); err == nil ||
+		!strings.Contains(err.Error(), "-t keibidrop") || !strings.Contains(err.Error(), "-t kfsnull") {
+		t.Fatalf("with neither module the error names both tries: %v", err)
 	}
 }
