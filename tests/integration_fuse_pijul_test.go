@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,19 +22,25 @@ import (
 // a single mmap'd Sanakirja B-tree (.pijul/pristine/db) rewritten in place, where git is mostly
 // immutable content-addressed objects. Two peers take turns recording in one shared repository,
 // so every handoff carries an in-place edit of that mmap'd store across the wire. Needs a pijul
-// identity, so the peers inherit HOME and SSH_AUTH_SOCK from the environment.
-// skipIfPijulCannotRecord skips when pijul is absent or cannot sign a record
-// in this environment. Pijul signs through the SSH agent, and a present but
-// broken agent (a reboot can clear its identities) fails record on plain
-// local disk too, so a red suite would blame the mount for an agent problem.
+// identity: the test makes its own (usePijulTestIdentity), and the peers inherit its HOME and
+// SSH_AUTH_SOCK from the environment.
+// skipIfPijulCannotRecord skips when pijul or the OpenSSH tools are absent, or
+// pijul cannot sign a record. pijul 1.0.0-beta.20 signs only through an SSH
+// agent that holds a key, so the user's agent (none on CI, or one pijul cannot
+// use: "Agent protocol error") skipped these tests everywhere. The test brings
+// its own instead (usePijulTestIdentity). The record probe on plain local disk
+// stays, so a red suite never blames the mount for a signing problem.
 func skipIfPijulCannotRecord(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("pijul"); err != nil {
 		t.Skip("pijul not installed")
 	}
-	if os.Getenv("SSH_AUTH_SOCK") == "" {
-		t.Skip("pijul needs an ssh agent to sign changes")
+	for _, tool := range []string{"ssh-agent", "ssh-add", "ssh-keygen"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("pijul signs through an ssh agent: %s not found", tool)
+		}
 	}
+	usePijulTestIdentity(t)
 	dir := t.TempDir()
 	run := func(args ...string) ([]byte, error) {
 		cmd := exec.Command("pijul", args...)
@@ -50,6 +58,53 @@ func skipIfPijulCannotRecord(t *testing.T) {
 	}
 	if out, err := run("record", "-a", "-m", "probe", "--author", "probe"); err != nil {
 		t.Skipf("pijul cannot record on local disk (broken ssh agent?): %v: %s", err, out)
+	}
+}
+
+// usePijulTestIdentity gives the test a HOME of its own with a pijul identity,
+// and a private ssh-agent that holds a throwaway ed25519 key for it. The peers
+// inherit both (spawnPeer passes os.Environ). Go's caches keep their real
+// places, so the peer binary still builds from the warm cache.
+func usePijulTestIdentity(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{"GOCACHE", "GOMODCACHE", "GOPATH"} {
+		if out, err := exec.Command("go", "env", k).Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+			t.Setenv(k, strings.TrimSpace(string(out)))
+		}
+	}
+	home := t.TempDir()
+	// A unix socket path must stay short (104 bytes on macOS), and t.TempDir
+	// can be longer: the agent's socket gets a short temporary folder.
+	sockDir, err := os.MkdirTemp("", "kdpj")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "agent.sock")
+	out, err := exec.Command("ssh-agent", "-a", sock, "-s").Output()
+	if err != nil {
+		t.Skipf("ssh-agent did not start: %v", err)
+	}
+	m := regexp.MustCompile(`SSH_AGENT_PID=(\d+)`).FindSubmatch(out)
+	if m == nil {
+		t.Skipf("ssh-agent printed no pid: %s", out)
+	}
+	pid, _ := strconv.Atoi(string(m[1]))
+	t.Cleanup(func() {
+		if p, err := os.FindProcess(pid); err == nil {
+			_ = p.Kill()
+		}
+	})
+	key := filepath.Join(home, "id_kdtest")
+	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "kd-test", "-f", key).CombinedOutput(); err != nil {
+		t.Skipf("ssh-keygen failed: %v: %s", err, out)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("SSH_AUTH_SOCK", sock)
+	if out, err := exec.Command("ssh-add", "-q", key).CombinedOutput(); err != nil {
+		t.Skipf("ssh-add failed: %v: %s", err, out)
+	}
+	if out, err := exec.Command("pijul", "identity", "new", "--no-link", "--display-name", "kd-test",
+		"--email", "kd-test@example.invalid", "--username", "kd-test").CombinedOutput(); err != nil {
+		t.Skipf("pijul identity new failed: %v: %s", err, out)
 	}
 }
 

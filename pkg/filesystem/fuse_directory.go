@@ -2340,6 +2340,28 @@ func rehashWritten(fd int, bm *ChunkBitmap, offset int64, n int) {
 	}
 }
 
+// truncateChangesNothing reports that a truncate to size leaves every byte as
+// it is: the size this file system records and the copy on disk both have that
+// size already. Some programs truncate a file to its own size at every open,
+// even to read it (pijul's store does). Both sizes count: a write that reached
+// the disk without a handle leaves the recorded size behind.
+func truncateChangesNothing(recorded, onDisk, size int64) bool {
+	return recorded == size && onDisk == size
+}
+
+// truncateIsNoop reads under the file's lock whether a truncate to size
+// changes nothing (truncateChangesNothing). Doing nothing needs no lock after
+// the check: a write that changes the size next comes after the truncate.
+func truncateIsNoop(f *File, cleanPath string, size int64) bool {
+	f.metaMu.Lock()
+	defer f.metaMu.Unlock()
+	if f.stat == nil {
+		return false
+	}
+	disk, err := platLstat(cleanPath)
+	return err == nil && truncateChangesNothing(f.stat.Size, disk.Size, size)
+}
+
 func (d *Dir) Truncate(path string, size int64, fh uint64) (errCode int) {
 	if fuseOpLog {
 		d.logger.Debug("oplog Truncate", "path", path, "size", size, "fh", fh)
@@ -2370,6 +2392,13 @@ func (d *Dir) Truncate(path string, size int64, fh uint64) (errCode int) {
 			logger.Error("Failed to truncate", "error", err)
 			return int(convertOsErrToSyscallErrno("truncate", err))
 		}
+		return 0
+	}
+	// No byte changes: the copy, its stamps and its flags stay as they are.
+	// Before, the call below moved the identity to the present, so a reader
+	// that polled made its copy newer than every edit the friend sent, and
+	// those edits never arrived.
+	if truncateIsNoop(f, cleanPath, size) {
 		return 0
 	}
 	f.metaMu.Lock()

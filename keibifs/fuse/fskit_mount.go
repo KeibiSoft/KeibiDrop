@@ -269,6 +269,10 @@ func (host *FileSystemHost) unmountFSKit() bool {
 		return false
 	}
 	return unmountForced(b.mountpoint, func(args ...string) error {
-		return exec.Command("/sbin/umount", args...).Run()
+		out, err := exec.Command("/sbin/umount", args...).CombinedOutput()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cgofuse: umount %s: %v: %s\n", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		}
+		return err
 	})
 }
