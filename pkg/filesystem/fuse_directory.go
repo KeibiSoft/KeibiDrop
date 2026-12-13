@@ -833,7 +833,7 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 		// chunk). Via platOpen for FILE_SHARE_DELETE: this handle lives for
 		// the whole download, and a rename-over-target on Windows is denied
 		// while any handle without delete sharing is open.
-		cfd, cfdErr := platOpen(localPath, syscall.O_CREAT|syscall.O_WRONLY, 0600)
+		cfd, cfdErr := openCacheFD(localPath, syscall.O_CREAT|syscall.O_WRONLY, 0600)
 		if cfdErr != nil {
 			cancel()
 			pool.Close()
@@ -3668,7 +3668,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 	// cost 176 MiB through the author's open handle (2026-10-01). Open the
 	// save-folder file as OpenEx does for a remote open, so misses land once.
 	if ok && notLocalSynced && pool != nil && cacheFD == nil && bitmap != nil && !bitmap.IsComplete() && f.RealPathOfFile != "" {
-		if cfd, cfdErr := platOpen(f.RealPathOfFile, syscall.O_CREAT|syscall.O_WRONLY, 0600); cfdErr == nil {
+		if cfd, cfdErr := openCacheFD(f.RealPathOfFile, syscall.O_CREAT|syscall.O_WRONLY, 0600); cfdErr == nil {
 			mine := os.NewFile(uintptr(cfd), f.RealPathOfFile)
 			d.OpenMapLock.Lock()
 			if f.CacheFD == nil {

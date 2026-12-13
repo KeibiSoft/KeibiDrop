@@ -780,6 +780,8 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 	fs.OnLocalChange = func(event types.FileEvent) {
 		// A local write/rename supersedes any buffered peer REMOVE for the path.
 		kd.cancelRemoveOnLocalContent(event.Action, event.Path)
+		// The tracker follows a rename or delete here, with or without a session.
+		kd.followLocalMove(event)
 
 		// Snapshot under kd.mu; teardown rewrites kd.session on another goroutine.
 		kd.mu.Lock()
