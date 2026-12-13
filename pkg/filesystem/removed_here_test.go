@@ -30,10 +30,10 @@ func remembered(root *Dir, path string) bool {
 func TestRemovedHere_WhatIsKept(t *testing.T) {
 	root := NewBareRoot(t.TempDir())
 	testkit.Run(t, func() error {
-		root.noteRemovedHere("/nostamp", [2]int64{}, 1)
-		root.noteRemovedHere("/failed", [2]int64{7, 7}, 1)
+		root.noteRemovedHere("/nostamp", [2]int64{}, 1, 0)
+		root.noteRemovedHere("/failed", [2]int64{7, 7}, 1, 0)
 		root.forgetRemovedHere("/failed")
-		root.noteRemovedHere("/kept", [2]int64{7, 0}, 5)
+		root.noteRemovedHere("/kept", [2]int64{7, 0}, 5, 0)
 		v, size, ok := root.RemovedHere("kept") // a path with no leading slash is the same name
 		return fp.All(
 			fp.False("a file with no stamp is not kept", remembered(root, "/nostamp")),
@@ -73,7 +73,7 @@ func TestRenamedAway_WhatIsKept(t *testing.T) {
 func TestRenamedAwayAndRemovedHere_OnlyInsideTheWindow(t *testing.T) {
 	root := NewBareRoot(t.TempDir())
 	root.noteRenamedAway("/old", "/new", [2]int64{3, 4})
-	root.noteRemovedHere("/gone", [2]int64{7, 7}, 1)
+	root.noteRemovedHere("/gone", [2]int64{7, 7}, 1, 0)
 	testkit.Run(t, func() error {
 		_, _, renamedInside := root.RenamedAway("/old")
 		inside := remembered(root, "/gone")

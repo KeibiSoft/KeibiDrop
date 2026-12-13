@@ -14,6 +14,7 @@ import (
 	"time"
 
 	keibidrop "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	synctracker "github.com/KeibiSoft/KeibiDrop/pkg/sync-tracker"
@@ -47,13 +48,15 @@ func exists(root *filesystem.Dir, p string) bool {
 	return root.Getattr(p, &st, ^uint64(0)) == 0
 }
 
-// Seen 13 Dec on the Silicon Mac: kdlink moved 12 of the friend's messages
+// Seen 2026-12-13: kdlink moved 12 of the friend's messages
 // from inbox/ to read/, and after the next reconnect and the next remount
 // they were back in inbox/ as empty files. The mount re-keyed its own maps on
 // the rename, the tracker kept the old names, and the refill put them back.
 func TestLocalMove_AFriendsFileRenamedHereStaysRenamed(t *testing.T) {
-	for _, key := range []string{"/kdlink/m1/inbox/m.md", "kdlink/m1/inbox/m.md"} {
-		t.Run(key, func(t *testing.T) {
+	// The friend's announce names the path with a leading slash or without.
+	keys := []string{"/kdlink/m1/inbox/m.md", "kdlink/m1/inbox/m.md"}
+	testkit.RunTable(t, keys, func(key string) string { return "key " + key },
+		func(t *testing.T, key string) error {
 			kd, _ := newWorkerKD(t)
 			friendsFile(kd, key)
 
@@ -65,8 +68,8 @@ func TestLocalMove_AFriendsFileRenamedHereStaysRenamed(t *testing.T) {
 			root := refill(t, kd)
 			require.False(t, exists(root, "/kdlink/m1/inbox/m.md"), "the old name must not come back")
 			require.True(t, exists(root, "/kdlink/m1/read/m.md"), "the file stays under its new name")
+			return nil
 		})
-	}
 }
 
 // The same for a folder of the friend's files renamed here: its files follow it.

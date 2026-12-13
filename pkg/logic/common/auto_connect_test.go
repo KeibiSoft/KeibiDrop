@@ -384,9 +384,9 @@ func TestAutoConnectLoop_PausedUntilASessionExists(t *testing.T) {
 // (an invite answered or joined as "mine") arms the auto-connect watchdog when
 // no peer is chosen and none is armed, as SetContactTrust does (the last three
 // cases). A friend never arms it, a chosen peer is kept, and a friend paired
-// again stays a friend. On
-// d42f060 two own devices paired by an invite did not come back after either
-// one restarted, until a person ran quick-connect (G3, 2026-12-13).
+// again stays a friend. Before
+// this, two own devices paired by an invite did not come back after either
+// one restarted, until a person ran quick-connect (2026-12-13).
 func TestSaveContact_OwnDeviceArmsAutoConnect(t *testing.T) {
 	type armCase struct {
 		name     string
@@ -447,7 +447,7 @@ func TestSaveContact_OwnDeviceArmsAutoConnect(t *testing.T) {
 
 // TestArmAutoConnectAtStart: at start, the configured peer wins; with none,
 // the one own device saved is the target, so own devices paired on a build
-// that never armed them come back after a restart (G3). Two own devices, a
+// that never armed them come back after a restart. Two own devices, a
 // blocked one, or only friends: nothing is guessed. A configured peer that is
 // not saved is an error, as before.
 func TestArmAutoConnectAtStart(t *testing.T) {

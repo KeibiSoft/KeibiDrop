@@ -40,7 +40,7 @@ func TestPeers_OnlyFoldersWithAMailbox(t *testing.T) {
 }
 
 // A peer whose empty inbox/ has not arrived is still a peer: a shared folder
-// that brings only files showed the Intel Mac's sent/ without its inbox/ on
+// that brings only files showed one peer's sent/ without its inbox/ on
 // 2026-12-13, and kdlink said "no other peer" for a peer that had written.
 func TestPeers_AMailboxWithOnlySentIsAPeer(t *testing.T) {
 	shared := t.TempDir()

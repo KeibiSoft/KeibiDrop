@@ -119,7 +119,7 @@ static inline FSFileName *nameOf(kfs_slot *s, kfs_span sp) {
     FSVolumeSupportedCapabilities *_caps;
     FSStatFSResult *_stats;
     dispatch_semaphore_t _pollDone; // signalled when pollInvalidations returns
-    dispatch_queue_t _reads;        // concurrent: readFromFile answers here (F1)
+    dispatch_queue_t _reads;        // concurrent: readFromFile answers here
     dispatch_group_t _readsInFlight; // reads not answered yet, for deactivate
     BOOL _polling;                  // pollInvalidations runs (macOS 27)
     BOOL _accessCheck;              // the mount source asks for a per-call access check (+access)
@@ -536,8 +536,8 @@ static int errnoOfError(NSError *e) {
     // A read in KeibiDrop can wait on the network for seconds: a friend's file
     // that is not here yet, or a friend that stopped answering. FSKit hands the
     // volume its next call only after a method returns, so a read that waited
-    // here held every stat, listing and save on the volume (F1, 2026-12-13:
-    // 10 s for a stat behind one held read). The read answers from _reads.
+    // here held every stat, listing and save on the volume (2026-12-13: 10 s
+    // for a stat behind one held read). The read answers from _reads.
     dispatch_group_async(_readsInFlight, _reads, ^{
         int i = kfs_acquire(_m);
         kfs_slot *s = kfs_slot_at(_m, i);

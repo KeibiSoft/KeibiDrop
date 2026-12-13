@@ -60,6 +60,7 @@ func (d *Dir) RenamedAway(path string) (to string, versions [2]int64, ok bool) {
 type removedFile struct {
 	versions [2]int64 // the file's stamps as it went: the friend's version and this side's identity
 	size     int64
+	base     int64 // the newest version whose bytes this side held, as swapStamps gives it
 	at       time.Time
 }
 
@@ -68,7 +69,7 @@ type removedFile struct {
 // version can arrive after the remove here: it is a late one (RemovedHere).
 // A late announce comes about a second after its remove, so the list keeps
 // the newest names and drops the oldest when it is full.
-func (d *Dir) noteRemovedHere(path string, versions [2]int64, size int64) {
+func (d *Dir) noteRemovedHere(path string, versions [2]int64, size, base int64) {
 	if versions == [2]int64{} {
 		return // no stamp to know a late announce by
 	}
@@ -78,7 +79,31 @@ func (d *Dir) noteRemovedHere(path string, versions [2]int64, size int64) {
 	}
 	r.renamedMu.Lock()
 	defer r.renamedMu.Unlock()
-	r.removedHere.note(path, removedFile{versions: versions, size: size, at: time.Now()})
+	r.removedHere.note(path, removedFile{versions: versions, size: size, base: base, at: time.Now()})
+}
+
+// replacedStamps returns the stamps a create of path starts from when this
+// side removed a file there: git checkout and a save by replace remove a file
+// and create it again. base is the newest version whose bytes this side held
+// (-1 when it held none), friendNs the friend's version it had seen. No clock
+// limits the record: a create needs the name absent here, so a version that
+// reached this side after the remove went again before the create, here
+// (a newer record) or on the friend's side (it holds no version to judge).
+func (d *Dir) replacedStamps(path string) (base, friendNs int64, ok bool) {
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	r := d.Root
+	if r == nil {
+		r = d
+	}
+	r.renamedMu.Lock()
+	defer r.renamedMu.Unlock()
+	v, found := r.removedHere.get(path)
+	if !found {
+		return 0, 0, false
+	}
+	return v.base, v.versions[0], true
 }
 
 // forgetRemovedHere takes the record of path back: the remove did not happen.

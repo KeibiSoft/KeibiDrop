@@ -120,6 +120,10 @@ func (kd *KeibiDrop) SessionState() SessionState {
 		case kd.IsFUSE && !st.MountReady:
 			st.State = StateMountGone
 			st.Text = "Connected, but the folder is not mounted. Remounting"
+		case kd.friendUnanswered():
+			// Until the verdict, about 20 s, the line said "slow link" here.
+			st.State = StateConnected
+			st.Text = notAnsweringText(connectedText(ConnMode(st.Mode), st.Paid, false, st.Throttled), peer)
 		default:
 			st.State = StateConnected
 			st.Text = connectedText(ConnMode(st.Mode), st.Paid, health == session.HealthDegraded.String(), st.Throttled)
@@ -180,6 +184,24 @@ func connectedText(mode ConnMode, paid, degraded, throttled bool) string {
 		text += ", slow link"
 	}
 	return text
+}
+
+// notAnsweringText names a friend that stopped answering on the connected line.
+func notAnsweringText(connected, peer string) string {
+	other := "the other side"
+	if peer != "" {
+		other = peer
+	}
+	return connected + ", but " + other + " is not answering"
+}
+
+// friendUnanswered reports that the friend left the last heartbeat unanswered
+// and sent nothing since (session.HealthMonitor.Unanswered).
+func (kd *KeibiDrop) friendUnanswered() bool {
+	kd.mu.Lock()
+	hm := kd.HealthMonitor
+	kd.mu.Unlock()
+	return hm != nil && hm.Unanswered()
 }
 
 func waitingText(status, peer string) string {

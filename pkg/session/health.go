@@ -561,6 +561,18 @@ func (m *HealthMonitor) handleFailure(err error) {
 	}
 }
 
+// Unanswered reports that the friend left the last heartbeat unanswered and
+// its leg received nothing since the failures began: it stopped answering. A
+// busy leg, where bulk data starves the heartbeats, receives all the time and
+// is not reported. The status line names the friend from the first such
+// heartbeat, not only at the verdict about 20 s later.
+func (m *HealthMonitor) Unanswered() bool {
+	if m.consecutiveFails.Load() == 0 || m.outbound == nil {
+		return false
+	}
+	return m.outboundRecv() == m.failRecv.Load()
+}
+
 // silentThroughTheCount reports that the outbound leg received nothing since
 // the failures began. A busy leg, where bulk data starves the heartbeats,
 // receives all the time, and keeps the verdict that waits on its transfers.

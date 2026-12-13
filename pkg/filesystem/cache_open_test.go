@@ -49,7 +49,7 @@ func TestOpenCacheFile_AReadOnlyCopyOpensAgainForFilling(t *testing.T) {
 // The second open of a download (the persistent cache FD, write-only) and the
 // read path's lazy cache fd open a copy that already has the friend's 0444
 // mode. A bare platOpen is refused there; openCacheFD opens it, the bytes land
-// and the copy keeps 0444 (2026-12-13, C7: EIO on the friend's packs after gc).
+// and the copy keeps 0444 (2026-12-13: EIO on the friend's packs after git gc).
 func TestOpenCacheFD_AWriteOnlyOpenOfAReadOnlyCopy(t *testing.T) {
 	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
 		t.Skip("root opens a 0444 file for writing anyway")
@@ -82,7 +82,7 @@ func TestOpenCacheFD_AWriteOnlyOpenOfAReadOnlyCopy(t *testing.T) {
 // Through OpenEx: the first open of a friend's 0444 file creates the cache
 // copy with that mode, then opens the copy again as the download's cache FD.
 // That second open was a bare platOpen and answered EIO, so git on this side
-// could read no object of the friend's pack (2026-12-13, C7 gc turn).
+// could read no object of the friend's pack (2026-12-13, after a git gc).
 func TestOpenEx_AFriendsReadOnlyFileOpens(t *testing.T) {
 	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
 		t.Skip("root opens a 0444 file for writing anyway")

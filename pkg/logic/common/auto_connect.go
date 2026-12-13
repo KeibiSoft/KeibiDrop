@@ -95,7 +95,7 @@ func (kd *KeibiDrop) StartAutoConnect(ctx context.Context) error {
 // configured peer (auto_connect_peer: a name or a code) wins. With none
 // configured, the one own device saved (trust mine, not blocked) is the
 // target, so own devices paired on a build that never armed them come back
-// after a restart (G3). With two or more own devices nothing is guessed. The
+// after a restart. With two or more own devices nothing is guessed. The
 // error is StartAutoConnect's, for a configured peer that is not saved.
 func (kd *KeibiDrop) ArmAutoConnectAtStart(ctx context.Context, configured string) error {
 	if configured == "" {

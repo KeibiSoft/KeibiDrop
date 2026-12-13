@@ -388,6 +388,20 @@ func (d *Dir) CreateEx(path string, mode uint32, fi *winfuse.FileInfo_t) (errCod
 	d.RemoteFilesLock.RUnlock()
 	createdHere := os.IsNotExist(lstatErr) && !friends
 
+	// A name this side removed a file from: the create replaces that file
+	// (git checkout, a save by replace). It starts from the removed file's
+	// stamps, as a swap-save does: the friend that holds the version this
+	// side held takes the new bytes as the next turn, not as a concurrent
+	// create, and the new stamp goes above the friend's version. A brand-new
+	// name keeps -1: no earlier version.
+	editBase, friendNs := int64(-1), int64(0)
+	if b, fv, replaced := d.replacedStamps(relativePath); replaced {
+		if b > 0 {
+			editBase = b
+		}
+		friendNs = fv
+	}
+
 	d.AfmLock.Lock()
 	defer d.AfmLock.Unlock()
 	d.OpenMapLock.Lock()
@@ -425,7 +439,9 @@ func (d *Dir) CreateEx(path string, mode uint32, fi *winfuse.FileInfo_t) (errCod
 		LocalNewer:      true,
 		// A fresh create has no prior peer version. -1 is a REAL base (unlike
 		// 0 = unknown): a concurrent same-name create on the peer is provable.
-		EditBaseMtimeNs: -1,
+		// A create that replaces a file removed here starts from it (above).
+		EditBaseMtimeNs: editBase,
+		RemoteMtimeNs:   friendNs,
 		CreatedHere:     createdHere,
 	}
 
@@ -2478,7 +2494,8 @@ func (d *Dir) unlinkInternal(path string, notifyPeer bool) (errCode int) {
 		// Before the entry leaves the maps: a friend's announce of this
 		// version that is on its way must find the record, not an empty name.
 		versions, size := d.versionsOf(path)
-		d.noteRemovedHere(path, versions, size)
+		base, _ := d.swapStamps(path)
+		d.noteRemovedHere(path, versions, size, base)
 	}
 
 	// Before the maps and the disk: a warm landing in flight must not write

@@ -25,7 +25,7 @@ const (
 // tracker. Every new session and every mount refill the tree from the tracker
 // (BackfillRemoteFilesIntoFS). The mount re-keys its own maps on a rename, but
 // an entry left in the tracker at the old name came back there after the next
-// reconnect as an empty file the friend no longer has (13 Dec, kdlink inbox).
+// reconnect as an empty file the friend no longer has (2026-12-13).
 // Other events return at the switch: no lock, no map access.
 func (kd *KeibiDrop) followLocalMove(event types.FileEvent) {
 	st := kd.SyncTracker

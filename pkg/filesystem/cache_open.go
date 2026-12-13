@@ -32,7 +32,7 @@ func openCacheFile(localPath string, mode uint32) (int, error) {
 // a new copy is created with. The persistent cache FD of a download and the
 // lazy one of a read opened the copy with a bare platOpen, so a friend's 0444
 // pack refused them: the open answered EIO and git called the repo broken
-// (2026-12-13, C7: "bad tree object" for 5 minutes after the friend's gc).
+// (2026-12-13: "bad tree object" for 5 minutes after the friend's git gc).
 func openCacheFD(localPath string, flags int, mode uint32) (int, error) {
 	fd, err := platOpen(localPath, flags, mode)
 	if err == nil || !errors.Is(err, fs.ErrPermission) {

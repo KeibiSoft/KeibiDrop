@@ -17,7 +17,7 @@ import (
 // system (in KeibiDrop, a friend's file on a slow link or a friend that stopped
 // answering) must not stall the rest of the volume. Measured on macOS 27.2.1
 // before the fix: one held read let no second read in, and a stat, a listing
-// and a save each waited the whole hold (F1, 2026-12-13). It mounts through
+// and a save each waited the whole hold (2026-12-13). It mounts through
 // FSKit, so it runs only with KEIBIFS_FSKIT_TESTS=1 on a Mac whose KeibiFS
 // module is registered.
 func TestHeadOfLine_HeldReadDoesNotStallTheVolume(t *testing.T) {
