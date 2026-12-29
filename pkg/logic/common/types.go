@@ -584,6 +584,18 @@ func (kd *KeibiDrop) EnablePersistentIdentity(configDir string, opts EnableOpts)
 	return nil
 }
 
+// SavedIdentityError returns what to tell the user when EnablePersistentIdentity
+// failed with err although configDir holds an identity: a program that goes on
+// has a temporary code and no contacts, and its friends cannot find it. It
+// returns nil when there is no saved identity to lose.
+func SavedIdentityError(configDir string, err error) error {
+	if err == nil || !identity.Saved(configDir) {
+		return nil
+	}
+	return fmt.Errorf("the identity saved in %s cannot be used: %w. Nothing in the folder was replaced. "+
+		"Fix the cause and start again, or set KD_INCOGNITO=1 to start with a temporary code and no contacts", configDir, err)
+}
+
 // EnablePersistentIdentityDefault calls EnablePersistentIdentity with zero-value
 // EnableOpts: keychain or file tier, no passphrase.
 func (kd *KeibiDrop) EnablePersistentIdentityDefault(configDir string) error {

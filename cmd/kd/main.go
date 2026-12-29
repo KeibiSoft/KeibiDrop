@@ -215,6 +215,12 @@ func runDaemon() {
 			opts.PassphraseProvider = promptPassphraseFromTTY
 		}
 		if err := kd.EnablePersistentIdentity(config.ConfigDir(), opts); err != nil {
+			if stop := common.SavedIdentityError(config.ConfigDir(), err); stop != nil {
+				logger.Error("Saved identity cannot be used, not starting", "error", err)
+				b, _ := json.Marshal(errResponse(stop.Error()))
+				fmt.Fprintln(os.Stderr, string(b))
+				os.Exit(1)
+			}
 			logger.Warn("Failed to enable persistent identity, using ephemeral", "error", err)
 		}
 	}

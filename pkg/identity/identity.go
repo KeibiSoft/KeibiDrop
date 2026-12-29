@@ -68,6 +68,12 @@ func LoadOrCreate(configDir string, src MasterKeySource) (*DeviceIdentity, error
 	return id, nil
 }
 
+// Saved reports whether configDir holds an identity file, readable or not.
+func Saved(configDir string) bool {
+	_, err := os.Lstat(filepath.Join(configDir, identityFile))
+	return !os.IsNotExist(err)
+}
+
 // Load reads and decrypts the identity file from configDir using src.
 func Load(configDir string, src MasterKeySource) (*DeviceIdentity, error) {
 	path := filepath.Join(configDir, identityFile)

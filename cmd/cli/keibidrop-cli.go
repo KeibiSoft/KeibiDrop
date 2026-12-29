@@ -938,6 +938,11 @@ func main() {
 			opts.PassphraseProvider = promptPassphraseFromTTY
 		}
 		if err := kd.EnablePersistentIdentity(config.ConfigDir(), opts); err != nil {
+			if stop := common.SavedIdentityError(config.ConfigDir(), err); stop != nil {
+				logger.Error("Saved identity cannot be used, not starting", "error", err)
+				color.Red("Fatal: %v", stop)
+				os.Exit(1)
+			}
 			logger.Warn("Failed to enable persistent identity, using ephemeral", "error", err)
 		}
 	}
