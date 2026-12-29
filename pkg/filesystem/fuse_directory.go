@@ -843,11 +843,19 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 		pool, err = NewStreamPool(fsp, streamCtx, uint64(fd), path, poolSizeForFile(int64(remoteTotalSize))) // On-demand jumps. Prefetch uses StreamFile separately.
 		if err != nil {
 			cancel()
-			_ = platClose(fd)
-			logger.Error("Failed to open stream pool", "error", err)
-			return -winfuse.EACCES
+			streamCancel = nil
+			// The connection is being replaced. A reader still gets the parts
+			// on this disk: Read opens a pool when it needs one, and fails for
+			// a missing part while there is none.
+			if flags&(winfuse.O_ACCMODE|syscall.O_TRUNC) != winfuse.O_RDONLY || !fh.holdsChunks() {
+				_ = platClose(fd)
+				logger.Error("Failed to open stream pool", "error", err)
+				return -winfuse.EIO
+			}
+			logger.Debug("No stream to the friend, opening with the parts on this disk", "error", err)
+		} else {
+			pool.gen.Store(gen)
 		}
-		pool.gen.Store(gen)
 		// Open persistent cache FD for on-demand writes (avoids open/close per
 		// chunk). Via platOpen for FILE_SHARE_DELETE: this handle lives for
 		// the whole download, and a rename-over-target on Windows is denied
@@ -855,7 +863,9 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 		cfd, cfdErr := openCacheFD(localPath, syscall.O_CREAT|syscall.O_WRONLY, 0600)
 		if cfdErr != nil {
 			cancel()
-			pool.Close()
+			if pool != nil {
+				pool.Close()
+			}
 			_ = platClose(fd)
 			logger.Error("Failed to open cache FD", "error", cfdErr)
 			return -winfuse.EIO
@@ -931,8 +941,12 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 	// sequential fill plus lag-free jumps; small files stay pure on-demand
 	// (instant open, fetch only what is read). The guard stops a second handle
 	// on the same file from starting a duplicate.
-	if remoteHasUpdate && shouldPrefetchOnOpen(d.PrefetchOnOpen, d.PrefetchAutoMB, remoteTotalSize) && !fh.fillActive.Load() {
-		d.startPrefetch(logger, fh, path)
+	if remoteHasUpdate {
+		fill := shouldPrefetchOnOpen(d.PrefetchOnOpen, d.PrefetchAutoMB, remoteTotalSize) && !fh.fillActive.Load()
+		fh.fillDue.Store(fill && pool == nil)
+		if fill && pool != nil {
+			d.startPrefetch(logger, fh, path)
+		}
 	}
 
 	fi.Fh = handleID
@@ -947,6 +961,13 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 	fi.KeepCache = false
 	// logger.Info("Opened for remote streaming", "fh", fd, "directIo", fi.DirectIo, "remoteHasUpdate", remoteHasUpdate, "fhNotLocalSynced", fh.NotLocalSynced, "poolNil", fh.StreamPool == nil)
 	return 0
+}
+
+// holdsChunks reports whether some of the friend's bytes are on this disk.
+func (f *File) holdsChunks() bool {
+	f.metaMu.RLock()
+	defer f.metaMu.RUnlock()
+	return f.Bitmap != nil && f.Bitmap.Have() > 0
 }
 
 // Destroy runs on unmount.
@@ -3725,14 +3746,25 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 		newPool, openErr := NewStreamPool(lazyProv, streamCtx, fh, path, poolSizeForFile(remoteFileSize))
 		if openErr != nil {
 			streamCancel()
-			logger().Warn("Failed to create on-demand stream pool", "error", openErr)
+			if !bitmap.HasRange(offset, len(buff)) {
+				logger().Warn("Failed to create on-demand stream pool", "error", openErr)
+			}
 		} else {
 			newPool.gen.Store(lazyGen)
 			d.OpenMapLock.Lock()
-			f.StreamPool = newPool
-			f.StreamCancel = streamCancel
-			d.OpenMapLock.Unlock()
-			pool = newPool
+			if pool = f.StreamPool; pool == nil {
+				f.StreamPool = newPool
+				f.StreamCancel = streamCancel
+				d.OpenMapLock.Unlock()
+				pool = newPool
+				if f.fillDue.Swap(false) && !f.fillActive.Load() {
+					d.startPrefetch(logger(), f, path)
+				}
+			} else { // another read opened one first
+				d.OpenMapLock.Unlock()
+				_ = newPool.Close()
+				streamCancel()
+			}
 		}
 	}
 	// The same for the cache copy: a handle opened while the file was local

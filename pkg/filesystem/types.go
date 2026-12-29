@@ -615,6 +615,9 @@ type File struct {
 	// that ended short of complete (the link dropped) can be started again:
 	// a cancel func left behind kept the deferred announce waiting for ever.
 	fillActive atomic.Bool
+	// fillDue: an open during a reconnect could not start the fill; the first
+	// read that opens a stream to the friend does.
+	fillDue atomic.Bool
 	// fillStreaming is set while a prefetchFile goroutine receives its push,
 	// and fillHead is how far it got, so read-ahead stands aside where the fill
 	// arrives first. A fill that waits for a slot is not streaming.
