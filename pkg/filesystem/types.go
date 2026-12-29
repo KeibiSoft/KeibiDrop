@@ -24,7 +24,13 @@ import (
 type HandleEntry struct {
 	FD   int // Kernel file descriptor for syscalls.
 	File *File
+	// more counts the opens that share this handle beyond the first, less the
+	// releases. File's counter covers every handle of the file, not this one.
+	more atomic.Int32
 }
+
+// opens is the number of opens of this handle not released yet.
+func (e *HandleEntry) opens() int32 { return 1 + e.more.Load() }
 
 var nextHandleID atomic.Uint64
 
@@ -163,6 +169,9 @@ type Dir struct {
 
 	OpenFileHandlers map[uint64]*HandleEntry
 	OpenMapLock      sync.RWMutex
+	// heldHandles are the handles ClearFiles dropped while programs had them
+	// open (held_handles.go). Guarded by OpenMapLock.
+	heldHandles map[uint64]*heldHandle
 
 	Adm       sync.RWMutex
 	AllDirMap map[string]*Dir

@@ -463,6 +463,9 @@ func (fs *FS) ClearFiles() {
 	root := fs.root.Load()
 	if root != nil {
 		fs.drainInFlightOperations()
+		// A stat or open before the friend's next announce knows a cache copy
+		// by its sidecar alone: without one it is a local file, holes included.
+		root.flushSidecarsBeforeClear()
 		root.AfmLock.Lock()
 		root.AllFileMap = make(map[string]*File)
 		root.AfmLock.Unlock()
@@ -473,6 +476,7 @@ func (fs *FS) ClearFiles() {
 		root.RemoteFiles = make(map[string]*File)
 		root.RemoteFilesLock.Unlock()
 		root.OpenMapLock.Lock()
+		root.holdHandlesLocked()
 		root.OpenFileHandlers = make(map[uint64]*HandleEntry)
 		root.OpenMapLock.Unlock()
 	}

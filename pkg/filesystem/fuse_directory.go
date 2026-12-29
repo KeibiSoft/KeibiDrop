@@ -582,7 +582,10 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 	if fh.openFileCounter.OpenIfActive() {
 		handleID := fh.CurrentHandleID
 		d.OpenMapLock.RLock()
-		_, live := d.OpenFileHandlers[handleID]
+		entry, live := d.OpenFileHandlers[handleID]
+		if live {
+			entry.more.Add(1)
+		}
 		d.OpenMapLock.RUnlock()
 		if live {
 			d.AfmLock.Unlock()
@@ -1552,6 +1555,9 @@ func (d *Dir) Release(path string, fh uint64) (errCode int) {
 		fh, entry, ok = d.resolveHandleByPath(path)
 	}
 	if !ok {
+		fh, entry, ok = d.releaseHeldLocked(fh)
+	}
+	if !ok {
 		// The handle is not in the map: already released, or a late fcopyfile handle.
 		// Do not close. Return success.
 		// logger.Warn("Release called for unknown fh (already released or fcopyfile race)")
@@ -1560,6 +1566,7 @@ func (d *Dir) Release(path string, fh uint64) (errCode int) {
 	f := entry.File
 
 	v := f.openFileCounter.Release()
+	entry.more.Add(-1)
 
 	if fuseOpLog {
 		f.metaMu.RLock()
@@ -2923,6 +2930,17 @@ func (f *File) noteHeld() {
 	f.metaMu.Unlock()
 }
 
+// gaveBytes reports that the friend's bytes for f arrived here before, in this
+// session or, by the sidecar, in an earlier one.
+func (f *File) gaveBytes(bitmap *ChunkBitmap) bool {
+	if bitmap != nil && bitmap.Have() > 0 {
+		return true
+	}
+	f.metaMu.RLock()
+	defer f.metaMu.RUnlock()
+	return f.HeldMtimeNs > 0
+}
+
 // finishFetch settles the fetch and drops its unit registrations. The deletes
 // are conditional so a late or backstop call cannot evict a newer leader's
 // entry, and settle is idempotent, so calling this more than once is safe.
@@ -3609,6 +3627,17 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 	// Get file info briefly, release lock before I/O (RWMutex is write-preferring)
 	d.OpenMapLock.RLock()
 	entry, ok := d.OpenFileHandlers[fh]
+	if !ok && d.heldHandles[fh] != nil {
+		// Open since before a disconnect that cleared the table.
+		d.OpenMapLock.RUnlock()
+		live, rc := d.reopenHeld(path, fh)
+		if rc != 0 {
+			return rc
+		}
+		fh = live
+		d.OpenMapLock.RLock()
+		entry, ok = d.OpenFileHandlers[fh]
+	}
 	if !ok && runtime.GOOS == "windows" {
 		// A stale-fh read falling to the raw cache pread serves bytes an
 		// accepted update already invalidated. Resolve by path so the
@@ -3680,8 +3709,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 
 	// If the file is remote and has no stream pool but has incomplete chunks,
 	// try to create a pool on-demand so we can fetch the missing data.
-	// f is nil without a handle (ClearFiles empties the map on disconnect
-	// while apps keep theirs open): such a read takes the fallback below.
+	// f is nil without a handle: such a read takes the fallback below.
 	// Ask for the provider only when a pool is due: the session's factory takes
 	// the engine lock and allocates.
 	needPool := ok && notLocalSynced && pool == nil && bitmap != nil && !bitmap.IsComplete()
@@ -3864,7 +3892,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 			}
 			settled, err := bf.wait(d.Ctx())
 			if !settled {
-				return 0 // Context cancelled while waiting.
+				return -winfuse.EIO // Context cancelled while waiting.
 			}
 			// Serve from cache only if the owner actually landed our span. A
 			// short range (remote truncation, EOF race, a failed owner) leaves
@@ -3913,7 +3941,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 		waitBegin := time.Now() // The reader is blocked here until the fetch lands.
 		for attempt := 0; attempt < 3; attempt++ {
 			if d.Ctx().Err() != nil {
-				return 0 // The deferred backstop releases any waiters.
+				return -winfuse.EIO // The deferred backstop releases any waiters.
 			}
 			// Read the aligned block from the stream pool with a timeout.
 			ctx, cancel := context.WithTimeout(d.Ctx(), 10*time.Second)
@@ -3982,14 +4010,23 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 		}
 
 		if readErr != nil {
-			// Shutting down (unmount/disconnect cancelled FsCtx): stop quietly,
-			// this is not a read error. The deferred backstop releases any waiters.
+			// Shutting down (unmount/disconnect cancelled FsCtx): stop without a
+			// warning, but with an error. 0 is the end of the file to a program,
+			// and macFUSE fills a short read with zeros. The deferred backstop
+			// releases any waiters.
 			if d.Ctx().Err() != nil {
-				return 0
+				return -winfuse.EIO
 			}
 			// The peer genuinely no longer has the file (e.g. git's transient
 			// .keep files): surface EOF so callers see an empty/absent file, as
 			// before. The proxy maps a gRPC NotFound status to this sentinel.
+			// A file that gave bytes before is not such a file: its friend
+			// removed it, or restarted and has not listed its files yet. An
+			// end in the middle would read as zeros on macFUSE.
+			if errors.Is(readErr, types.ErrRemoteFileNotFound) && f.gaveBytes(bitmap) {
+				logger().Warn("Remote file not found with a part of it here, returning EIO")
+				return -winfuse.EIO
+			}
 			if errors.Is(readErr, types.ErrRemoteFileNotFound) {
 				logger().Warn("Remote file not found, returning EOF", "error", readErr, "path", path)
 				return 0
@@ -4037,7 +4074,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 			for u := fetchEnd; u < reqEnd; u += unit {
 				if other := f.fetchAt(u); other != nil {
 					if settled, _ := other.wait(d.Ctx()); !settled {
-						return 0
+						return -winfuse.EIO
 					}
 				}
 			}
@@ -4052,7 +4089,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 				rcancel()
 				if rerr != nil || len(rest) == 0 {
 					if d.Ctx().Err() != nil {
-						return 0
+						return -winfuse.EIO
 					}
 					logger().Warn("Remote read stalled on the rest of the request, returning EIO", "error", rerr, "path", path)
 					return -winfuse.EIO
@@ -4128,6 +4165,10 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 	if ok {
 		n, err = platPread(fd, buff, offset)
 	} else {
+		if d.cacheLacks(path, offset, len(buff)) {
+			logger().Debug("Read without a handle hits a part never fetched, returning EIO")
+			return -winfuse.EIO
+		}
 		err = syscall.EBADF
 	}
 	if err != nil {

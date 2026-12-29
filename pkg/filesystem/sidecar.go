@@ -84,6 +84,33 @@ func (f *File) flushSidecar() {
 // may be removing, and one still pending when the process exits is lost. A
 // warmed sibling has no handle, so no Release flushes its sidecar.
 func (d *Dir) flushPendingSidecars() {
+	d.flushSidecars((*File).sidecarPending)
+}
+
+// flushSidecarsBeforeClear writes now the sidecar of every file ClearFiles is
+// about to forget that needs one: those still waiting on their timer, and
+// every opened copy with chunks missing. An open makes such a copy at full
+// size before the first chunk lands, and only a landing starts the timer.
+func (d *Dir) flushSidecarsBeforeClear() {
+	d.flushSidecars(func(f *File) bool {
+		if f.sidecarPending() {
+			return true
+		}
+		f.metaMu.RLock()
+		defer f.metaMu.RUnlock()
+		return f.IsLocalPresent && f.NotLocalSynced && f.Bitmap != nil && !f.Bitmap.IsComplete()
+	})
+}
+
+// sidecarPending reports that a sidecar write waits on its timer.
+func (f *File) sidecarPending() bool {
+	f.sidecarMu.Lock()
+	defer f.sidecarMu.Unlock()
+	return f.sidecarTimer != nil
+}
+
+// flushSidecars writes the sidecar of every known file that due selects.
+func (d *Dir) flushSidecars(due func(*File) bool) {
 	seen := make(map[*File]struct{})
 	var files []*File
 	collect := func(f *File) {
@@ -103,10 +130,7 @@ func (d *Dir) flushPendingSidecars() {
 	}
 	d.RemoteFilesLock.RUnlock()
 	for _, f := range files {
-		f.sidecarMu.Lock()
-		pending := f.sidecarTimer != nil
-		f.sidecarMu.Unlock()
-		if pending {
+		if due(f) {
 			f.flushSidecar()
 		}
 	}
