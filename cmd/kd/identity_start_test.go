@@ -30,13 +30,8 @@ func TestRunDaemonProcess(t *testing.T) {
 	runDaemon()
 }
 
-// startDaemon runs the daemon as its own process on dir, until it exits or
-// says that it is up, and returns what it printed and whether it exited by
-// itself with an error.
-func startDaemon(t *testing.T, dir string, extra ...string) (stdout, stderr string, failed bool) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+// daemonCommand is the daemon as its own process, on dir and nothing else.
+func daemonCommand(ctx context.Context, dir string, extra ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRunDaemonProcess$") //nolint:gosec // this test binary
 	cmd.Env = append(os.Environ(), append([]string{
 		runDaemonEnv + "=1",
@@ -51,6 +46,17 @@ func startDaemon(t *testing.T, dir string, extra ...string) (stdout, stderr stri
 		"KD_OUTBOUND_PORT=26938",
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent",
 	}, extra...)...)
+	return cmd
+}
+
+// startDaemon runs the daemon as its own process on dir, until it exits or
+// says that it is up, and returns what it printed and whether it exited by
+// itself with an error.
+func startDaemon(t *testing.T, dir string, extra ...string) (stdout, stderr string, failed bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := daemonCommand(ctx, dir, extra...)
 	var errBuf bytes.Buffer
 	cmd.Stderr = &errBuf
 	out, err := cmd.StdoutPipe()

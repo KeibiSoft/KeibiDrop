@@ -223,6 +223,8 @@ func runDaemon() {
 			}
 			logger.Warn("Failed to enable persistent identity, using ephemeral", "error", err)
 		}
+	} else {
+		kd.Incognito = true
 	}
 
 	// The daemon waits for the answers to its invites by itself, as the app
@@ -1169,10 +1171,12 @@ func cmdShow(kd *common.KeibiDrop, args []string) Response {
 		data["bridge_addr"] = cfg.BridgeAddr
 		data["no_fuse"] = fmt.Sprintf("%v", cfg.NoFUSE)
 		data["strict_mode"] = fmt.Sprintf("%v", cfg.StrictMode)
-		data["incognito"] = fmt.Sprintf("%v", cfg.Incognito)
+		// What runs now, as kd incognito says: a toggle does not change the file,
+		// and it keeps the saved identity loaded.
+		data["incognito"] = fmt.Sprintf("%v", kd.Incognito)
 		data["inbox_path"] = kd.Inbox
 		data["usage"] = kd.Usage
-		if kd.Identity != nil {
+		if kd.Identity != nil && !kd.Incognito {
 			data["identity_mode"] = "persistent"
 		} else {
 			data["identity_mode"] = "ephemeral"
