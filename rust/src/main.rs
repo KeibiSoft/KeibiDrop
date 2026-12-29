@@ -2119,6 +2119,13 @@ fn restart_with_software_renderer(err: slint::PlatformError) -> ! {
     std::process::exit(code);
 }
 
+/// Whether an on/off environment variable is on, by the rule the engine uses
+/// (envBool in pkg/config): 0, false, no and off in any case mean off.
+fn env_switch_on(value: &str) -> bool {
+    !value.is_empty()
+        && !["0", "false", "no", "off"].contains(&value.trim().to_lowercase().as_str())
+}
+
 fn main() {
     // "keibidrop --version" prints and exits; any other argument starts the window.
     if env::args().skip(1).any(|a| a == "--version" || a == "-V") {
@@ -2182,7 +2189,9 @@ fn main() {
 
     // Determine if FUSE should be used (mirrors Go CLI logic).
     // ON by default if FUSE is present, OFF if NO_FUSE env is set.
-    let no_fuse_env = env::var("NO_FUSE").map(|v| !v.is_empty()).unwrap_or(false);
+    let no_fuse_env = env::var("NO_FUSE")
+        .map(|v| env_switch_on(&v))
+        .unwrap_or(false);
     let fuse_present = is_fuse_present();
     // First run = no config file and no persisted identity. Use FUSE when
     // the driver is already installed, direct transfer when it is not, and
@@ -4998,6 +5007,21 @@ mod list_tests {
             )]
         );
         std::fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod env_switch_tests {
+    use super::env_switch_on;
+
+    #[test]
+    fn a_switch_reads_as_the_engine_reads_it() {
+        for off in ["", "0", "false", "False", "no", "off", "OFF", " 0 "] {
+            assert!(!env_switch_on(off), "{off:?} means off");
+        }
+        for on in ["1", "true", "yes", "on", "anything"] {
+            assert!(env_switch_on(on), "{on:?} means on");
+        }
     }
 }
 
