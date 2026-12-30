@@ -292,6 +292,10 @@ func (fs *FS) Mount(mountPoint string, isSecond bool, downloadPath string) error
 	setKernelTop("/" + ShareFolder)
 	defer setKernelTop("")
 
+	if runtime.GOOS == "darwin" && !mountsThroughFSKit(opts) {
+		root.mountedAt = SharePath(cleanMountPoint)
+	}
+
 	fs.logger.Warn("FUSE Mount calling host.Mount", "cleanMountPoint", cleanMountPoint, "opts", opts)
 	ok, err := hostMount(func() bool { return host.Mount(cleanMountPoint, opts) })
 	close(hostDone)

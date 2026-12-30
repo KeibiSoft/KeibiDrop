@@ -62,6 +62,9 @@ func (f *File) flushSidecar() {
 	if bm == nil || real == "" || gone {
 		return
 	}
+	if bm.IsComplete() {
+		f.resumeKernelAhead()
+	}
 	// A sidecar names bytes in its cache copy. With the copy gone (a delete
 	// here or by the friend) a write now leaves a sidecar the mount hides,
 	// and the folder cannot be removed.

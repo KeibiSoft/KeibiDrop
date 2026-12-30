@@ -249,6 +249,10 @@ type Dir struct {
 	// at least rateSampleMin has landed.
 	linkRate atomic.Uint64
 
+	// mountedAt, ROOT only: the shared folder on a volume whose kernel reads ahead
+	// without a useful limit (macFUSE), "" on every other. Set before the mount.
+	mountedAt string
+
 	RemoteFilesLock sync.RWMutex
 	RemoteFiles     map[string]*File
 
@@ -547,6 +551,7 @@ type File struct {
 	sidecarSave sync.Mutex
 
 	openFileCounter OpenFileCounter
+	kernelAhead     kernelAhead // kernel_ahead.go
 
 	StreamProvider types.FileStreamProvider
 	StreamPool     *StreamPool        // Pool of parallel gRPC streams for on-demand reads.

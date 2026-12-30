@@ -115,6 +115,24 @@ func syscallStatfs(path string, stat *syscall.Statfs_t) error {
 	return syscall.Statfs(path, stat)
 }
 
+// kernelReadAhead turns the kernel's read-ahead of one file on the volume on or
+// off, for every program that has it open, until the last of them closes it.
+// macFUSE has only a switch for the whole volume. This one also keeps the file's
+// pages out of the kernel's cache while it is off; a map of the file works as before.
+func kernelReadAhead(path string, on bool) error {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	noCache := 1
+	if on {
+		noCache = 0
+	}
+	_, err = unix.FcntlInt(uintptr(fd), unix.F_GLOBAL_NOCACHE, noCache) // #nosec G115 -- a descriptor is never negative here
+	return err
+}
+
 // getMountOptions returns macOS-specific FUSE mount options.
 // See: https://github.com/macfuse/macfuse/wiki/Mount-Options
 //
@@ -141,12 +159,6 @@ func getMountOptions(autoCache bool) []string {
 		// noappledouble removed: Finder needs .DS_Store writes to succeed
 		// for drag-and-drop. Peer sync filters .DS_Store out instead.
 		"-o", "iosize=524288", // 512KB: matches ChunkSize, best throughput in benchmarks.
-		// The kernel doubles its read-ahead up to 192 MB, and macFUSE fetches it
-		// inside the program's read: a film from a friend over 20 Mbit/s stood
-		// still for up to 28 s, now 2.5 s. Our own window (maybeReadAhead) reads
-		// ahead and holds no read up. The price: a program that reads 4 KB at a
-		// time gets 80 MB/s of a local file, not 880; 128 KB and up is the same.
-		"-o", "noreadahead",
 		// No call may freeze a program on this volume: past this many seconds
 		// macFUSE fails the call (ENOTCONN) and every later one, whatever this
 		// process does. A forced unmount from here does not free a stuck caller

@@ -1020,6 +1020,7 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 		}
 	}
 
+	d.paceKernel(fh, path)
 	fi.Fh = handleID
 	fi.DirectIo = shouldUseDirectIo(path, flags)
 	// Remote file: do not let the kernel keep the page cache across opens. A
@@ -1707,6 +1708,7 @@ func (d *Dir) Release(path string, fh uint64) (errCode int) {
 	// 	"LocalNewer", f.LocalNewer)
 
 	if v == 0 {
+		f.forgetKernelAhead()
 		err := platClose(entry.FD)
 		if err != nil {
 			logger.Error("Failed to close fd", "error", err)
@@ -4238,6 +4240,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 
 			if readErr == nil {
 				d.noteDelivery(len(data), fetchTook.Load()(attemptStart))
+				d.paceKernel(f, path)
 				break // Success.
 			}
 

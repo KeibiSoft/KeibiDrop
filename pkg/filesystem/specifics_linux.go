@@ -101,6 +101,9 @@ func syscallStatfs(path string, stat *syscall.Statfs_t) error {
 	return syscall.Statfs(path, stat)
 }
 
+// kernelReadAhead: only macFUSE needs it (paceKernel).
+func kernelReadAhead(string, bool) error { return nil }
+
 // getMountOptions returns Linux-specific FUSE mount options.
 // nonempty: allow mounts on directories that already contain files.
 // allow_other: let other users (e.g. postgres, mysql) access the mount.

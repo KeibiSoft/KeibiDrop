@@ -37,6 +37,9 @@ func copyFusestatFromFusestat(dst *winfuse.Stat_t, src *winfuse.Stat_t) {
 	dst.Blocks = (dst.Size + 511) / 512
 }
 
+// kernelReadAhead: only macFUSE needs it (paceKernel).
+func kernelReadAhead(string, bool) error { return nil }
+
 // The autoCache (live_collab) flag is ignored on Windows on purpose: WinFsp
 // manages its own cache coherence and invalidates on file-info change. A
 // peer's same-size in-place edit shows without an auto_cache equivalent and
