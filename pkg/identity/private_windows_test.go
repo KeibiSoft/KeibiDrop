@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/KeibiSoft/KeibiDrop/internal/atomicfile"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/windows"
 )
@@ -41,17 +42,17 @@ func requireOwnerOnly(t *testing.T, path string) {
 	}
 }
 
-func TestWriteFileAtomic_PrivateModeGivesAnOwnerOnlyACL(t *testing.T) {
+func TestWrite_PrivateModeGivesAnOwnerOnlyACL(t *testing.T) {
 	dir := t.TempDir()
 	openFolder(t, dir)
 	shared := filepath.Join(dir, "shared.txt")
-	require.NoError(t, WriteFileAtomic(shared, []byte("not secret"), 0o644))
+	require.NoError(t, atomicfile.Write(shared, []byte("not secret"), 0o644))
 	sd, err := windows.GetNamedSecurityInfo(shared, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	require.NoError(t, err)
 	require.Contains(t, sd.String(), ";;;WD)", "the test folder must let every user in")
 
 	secret := filepath.Join(dir, "secret.key")
-	require.NoError(t, WriteFileAtomic(secret, []byte("key"), 0o600))
+	require.NoError(t, atomicfile.Write(secret, []byte("key"), 0o600))
 	requireOwnerOnly(t, secret)
 	got, err := os.ReadFile(secret)
 	require.NoError(t, err, "the owner must still read its own file")

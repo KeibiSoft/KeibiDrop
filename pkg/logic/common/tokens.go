@@ -29,8 +29,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/internal/atomicfile"
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
-	"github.com/KeibiSoft/KeibiDrop/pkg/identity"
 	"github.com/KeibiSoft/KeibiDrop/pkg/tokens"
 )
 
@@ -134,7 +134,7 @@ func (w *TokenWallet) saveLocked() error {
 	if err := os.MkdirAll(filepath.Dir(w.path), 0750); err != nil {
 		return err
 	}
-	return identity.WriteFileAtomic(w.path, data, 0600)
+	return atomicfile.Write(w.path, data, 0600)
 }
 
 // Add validates a pasted code and stores its chain. Duplicate anchors merge.

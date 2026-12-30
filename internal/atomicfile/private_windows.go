@@ -6,7 +6,7 @@
 
 //go:build windows
 
-package identity
+package atomicfile
 
 import (
 	"errors"
@@ -16,10 +16,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// restrictToOwner gives a file with a private mode an ACL for this user, SYSTEM
+// MakePrivate gives a file with a private mode an ACL for this user, SYSTEM
 // and Administrators only, without inheritance: Windows ignores mode bits. A
 // file system without ACLs (FAT) has nothing to restrict.
-func restrictToOwner(path string, mode os.FileMode) error {
+func MakePrivate(path string, mode os.FileMode) error {
 	if mode&0o077 != 0 {
 		return nil
 	}

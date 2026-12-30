@@ -14,7 +14,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
-	"github.com/KeibiSoft/KeibiDrop/pkg/identity"
+	"github.com/KeibiSoft/KeibiDrop/internal/atomicfile"
 )
 
 // Config holds all user-configurable settings.
@@ -516,7 +516,7 @@ passphrase_protect = %v
 	if _, err := toml.Decode(content, &Config{}); err != nil {
 		return fmt.Errorf("a setting cannot be saved: %w", err)
 	}
-	return identity.WriteFileAtomic(path, []byte(content), 0600)
+	return atomicfile.Write(path, []byte(content), 0600)
 }
 
 func applyEnvOverrides(cfg *Config) {

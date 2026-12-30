@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/internal/atomicfile"
 	kbc "github.com/KeibiSoft/KeibiDrop/pkg/crypto"
 )
 
@@ -165,7 +166,7 @@ func (d *DeviceIdentity) Save(configDir string, src MasterKeySource) error {
 	ctAndTag := blob[kbc.NonceSize:]
 
 	path := filepath.Join(configDir, identityFile)
-	return WriteFileAtomic(path, MarshalEnvelope(header, ctAndTag), 0o600)
+	return atomicfile.Write(path, MarshalEnvelope(header, ctAndTag), 0o600)
 }
 
 func create() (*DeviceIdentity, error) {

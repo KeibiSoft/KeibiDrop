@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/KeibiSoft/KeibiDrop/internal/atomicfile"
 	kbc "github.com/KeibiSoft/KeibiDrop/pkg/crypto"
 )
 
@@ -242,7 +243,7 @@ func (s *fileSource) Master() ([]byte, error) {
 				"identity file source: generate master key: %w", genErr,
 			)
 		}
-		if writeErr := WriteFileAtomic(path, newKey, 0o600); writeErr != nil {
+		if writeErr := atomicfile.Write(path, newKey, 0o600); writeErr != nil {
 			return nil, fmt.Errorf(
 				"identity file source: write %q: %w", path, writeErr,
 			)
@@ -255,8 +256,8 @@ func (s *fileSource) Master() ([]byte, error) {
 		return nil, fmt.Errorf("master key %s: wrong length %d, want 32", path, len(data))
 	}
 	// A key that an older version wrote on Windows has the folder's ACL
-	// (restrictToOwner). It is written once, so make it private here.
-	if err := restrictToOwner(path, 0o600); err != nil {
+	// (atomicfile.MakePrivate). It is written once, so make it private here.
+	if err := atomicfile.MakePrivate(path, 0o600); err != nil {
 		return nil, fmt.Errorf("identity file source: %w", err)
 	}
 

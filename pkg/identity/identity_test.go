@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/KeibiSoft/KeibiDrop/internal/atomicfile"
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	kbc "github.com/KeibiSoft/KeibiDrop/pkg/crypto"
 	"github.com/stretchr/testify/require"
@@ -196,7 +197,7 @@ func TestFilePermissions(t *testing.T) {
 	_, err := LoadOrCreate(dir, src)
 	require.NoError(t, err)
 
-	requirePerm(t, filepath.Join(dir, identityFile), 0o600)
+	testkit.RequirePerm(t, filepath.Join(dir, identityFile), 0o600)
 }
 
 func TestSchemaVersionForwardCompat(t *testing.T) {
@@ -226,7 +227,7 @@ func TestSchemaVersionForwardCompat(t *testing.T) {
 		ctAndTag := blob[kbc.NonceSize:]
 
 		path := filepath.Join(dir, identityFile)
-		require.NoError(t, WriteFileAtomic(path, MarshalEnvelope(header, ctAndTag), 0o600))
+		require.NoError(t, atomicfile.Write(path, MarshalEnvelope(header, ctAndTag), 0o600))
 
 		_, err := Load(dir, src)
 		require.ErrorIs(t, err, ErrIdentityNewerSchema)
@@ -297,7 +298,7 @@ func TestIdentityV1EnvelopeReadsWithEmptyName(t *testing.T) {
 		blob := testkit.Must(kbc.EncryptWithAAD(perFileKey, jsonBytes, header.AAD()))
 		copy(header.Nonce[:], blob[:kbc.NonceSize])
 		path := filepath.Join(dir, identityFile)
-		require.NoError(t, WriteFileAtomic(path, MarshalEnvelope(header, blob[kbc.NonceSize:]), 0o600))
+		require.NoError(t, atomicfile.Write(path, MarshalEnvelope(header, blob[kbc.NonceSize:]), 0o600))
 
 		loaded := testkit.Must(Load(dir, src))
 		require.Equal(t, id.Fingerprint, loaded.Fingerprint, "the keys survive the schema step")
@@ -326,7 +327,7 @@ func TestIdentityV1EnvelopeReadsWithEmptyName(t *testing.T) {
 		on["schema_version"] = 2
 		blob = testkit.Must(kbc.EncryptWithAAD(key, testkit.Must(json.Marshal(on)), h.AAD()))
 		copy(h.Nonce[:], blob[:kbc.NonceSize])
-		require.NoError(t, WriteFileAtomic(path, MarshalEnvelope(h, blob[kbc.NonceSize:]), 0o600))
+		require.NoError(t, atomicfile.Write(path, MarshalEnvelope(h, blob[kbc.NonceSize:]), 0o600))
 		require.Equal(t, "Bob's laptop", testkit.Must(Load(dir, src)).Name)
 		return nil
 	})

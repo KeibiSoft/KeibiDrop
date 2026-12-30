@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/KeibiSoft/KeibiDrop/internal/atomicfile"
 	kbc "github.com/KeibiSoft/KeibiDrop/pkg/crypto"
 )
 
@@ -44,7 +45,7 @@ func WriteSealedFile(configDir, name, label string, src MasterKeySource, data []
 	ctAndTag := blob[kbc.NonceSize:]
 
 	path := filepath.Join(configDir, name)
-	return WriteFileAtomic(path, MarshalEnvelope(header, ctAndTag), 0o600)
+	return atomicfile.Write(path, MarshalEnvelope(header, ctAndTag), 0o600)
 }
 
 // ReadSealedFile reads configDir/name, written by WriteSealedFile under the

@@ -194,15 +194,16 @@ lint-actions:
 	actionlint
 
 # Security for every ecosystem the release ships, each read from its lockfile,
-# so nothing is built: gosec and govulncheck for the Go modules, cargo audit for
-# the two Rust lockfiles (a vulnerability fails, "unmaintained" is printed), npm
-# audit for the Raycast extension (high and critical fail).
+# so nothing is built: gosec and govulncheck for the three Go modules, cargo audit
+# for the two Rust lockfiles (a vulnerability fails, "unmaintained" is printed),
+# npm audit for the Raycast extension (high and critical fail).
 sec: sec-go sec-rust sec-js
 
 sec-go:
 	gosec -exclude-generated -exclude-dir=research_artefacts -conf .gosec.json ./...
 	govulncheck ./...
 	cd keibifs && govulncheck ./...
+	cd scripts/wan/netbench && GOWORK=off govulncheck ./... # by its own go.sum, as in CI
 
 sec-rust:
 	cd rust && cargo audit
