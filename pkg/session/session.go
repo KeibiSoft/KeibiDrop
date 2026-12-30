@@ -34,7 +34,8 @@ type Session struct {
 	ExpectedPeerFingerprint string
 	// peerFPMu guards ExpectedPeerFingerprint for the reconnect loop, which reads
 	// it from its own goroutine while a register or a TOFU handshake writes it.
-	// Writers go through SetExpectedPeerFingerprint; the loop reads PeerFingerprint.
+	// Writers go through SetExpectedPeerFingerprint, readers through PeerFingerprint:
+	// a new friend can displace the connect in flight at any moment.
 	peerFPMu sync.RWMutex
 
 	OwnKeys        *kbc.OwnKeys

@@ -781,7 +781,7 @@ func (kd *KeibiDrop) dialQUICControlWithRetry(ctx context.Context, gen uint64, p
 				continue
 			}
 			rtt := time.Since(t0)
-			kd.quicPingOK.Store(time.Now().UnixNano())
+			kd.quicPingOK.Store(t0.UnixNano())
 			kd.mu.Lock()
 			if kd.quicPeerAddr != peerAddr || kd.quicGen.Load() != gen { // Stopped or superseded during the dial.
 				kd.mu.Unlock()
@@ -1084,9 +1084,10 @@ func (kd *KeibiDrop) MigrateQUICControl(ctx context.Context) error {
 }
 
 // quicLaneAnsweredSince reports that the QUIC lane answered a control Ping
-// after since. With no such answer yet, it asks the lane once and waits for
-// the answer while ctx lasts. An answer from before since proves nothing
-// about now: a friend that froze answered on every lane until it froze.
+// that was asked after since. With no such answer yet, it asks the lane once
+// and waits for the answer while ctx lasts. A Ping asked before since proves
+// nothing about now: a friend that froze answered on every lane until it
+// froze, and on a full line the older question is always answered first.
 func (kd *KeibiDrop) quicLaneAnsweredSince(ctx context.Context, since time.Time) bool {
 	if t := kd.quicPingOK.Load(); t != 0 && t > since.UnixNano() {
 		return true
@@ -1356,7 +1357,6 @@ const quicHeartbeatInterval = 5 * time.Second
 func (kd *KeibiDrop) quicControlHeartbeat(ctx context.Context, cc *grpc.ClientConn) {
 	t := time.NewTicker(quicHeartbeatInterval)
 	defer t.Stop()
-	client := cpb.NewControlClient(cc)
 	for {
 		select {
 		case <-ctx.Done():
@@ -1369,13 +1369,12 @@ func (kd *KeibiDrop) quicControlHeartbeat(ctx context.Context, cc *grpc.ClientCo
 				return // A newer generation has its own heartbeat.
 			}
 			pctx, cancel := context.WithTimeout(ctx, quicMetaTimeout)
-			_, err := client.Ping(pctx, &cpb.PingRequest{})
+			err := kd.pingLane(pctx, cc)
 			cancel()
 			if err != nil {
 				kd.demoteQUICControl(cc, err) // Closes cc and kicks the self-heal maintainer.
 				return
 			}
-			kd.quicPingOK.Store(time.Now().UnixNano())
 		}
 	}
 }
@@ -1388,8 +1387,18 @@ func (kd *KeibiDrop) PingQUICControl(ctx context.Context) error {
 	if cc == nil {
 		return fmt.Errorf("quic control channel not connected")
 	}
-	_, err := cpb.NewControlClient(cc).Ping(ctx, &cpb.PingRequest{})
-	return err
+	return kd.pingLane(ctx, cc)
+}
+
+// pingLane sends one control Ping on cc. An answer counts from the moment it
+// was asked for (quicLaneAnsweredSince).
+func (kd *KeibiDrop) pingLane(ctx context.Context, cc *grpc.ClientConn) error {
+	asked := time.Now()
+	if _, err := cpb.NewControlClient(cc).Ping(ctx, &cpb.PingRequest{}); err != nil {
+		return err
+	}
+	kd.quicPingOK.Store(asked.UnixNano())
+	return nil
 }
 
 // quicControlService answers the control channel's own RPCs: Ping and Announce.

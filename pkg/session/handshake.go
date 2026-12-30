@@ -418,15 +418,16 @@ func PerformInboundHandshakeWait(session *Session, conn net.Conn, firstByte time
 		return fmt.Errorf("fingerprint computation failed: %w", err)
 	}
 
-	if session.ExpectedPeerFingerprint == "TOFU" {
+	expected := session.PeerFingerprint()
+	if expected == "TOFU" {
 		// Local mode pins the code at the gated key exchange, before this
 		// handshake. A marker still here means no gate ran: refuse.
 		logger.Error("Fingerprint mismatch: no code pinned before the handshake")
 		return fmt.Errorf("fingerprint mismatch: got %s, no code pinned before the handshake", computed)
 	}
-	if subtle.ConstantTimeCompare([]byte(computed), []byte(session.ExpectedPeerFingerprint)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(computed), []byte(expected)) != 1 {
 		logger.Error("Fingerprint mismatch")
-		return fmt.Errorf("fingerprint mismatch: got %s, expected %s", computed, session.ExpectedPeerFingerprint)
+		return fmt.Errorf("fingerprint mismatch: got %s, expected %s", computed, expected)
 	}
 
 	// OutboundPort carries the sender's listen port (see DefaultInboundPort where
@@ -914,7 +915,7 @@ func storePeerKeysFromExchange(session *Session, logger *slog.Logger, msg keyExc
 	// token hashes ExpectedPeerFingerprint, and while it still read "TOFU" each
 	// side hashed its own fingerprint with that word: two rooms, never paired
 	// (2026-09-15, all three logged tokens reproduce from that input).
-	if session.ExpectedPeerFingerprint == "TOFU" {
+	if session.PeerFingerprint() == "TOFU" {
 		fp, err := peerKeys.Fingerprint()
 		if err != nil {
 			return fmt.Errorf("fingerprint computation failed: %w", err)
@@ -1020,7 +1021,7 @@ func performOutboundHandshake(session *Session, conn net.Conn, directLeg bool) e
 	}
 
 	msg := PeerHandshakeMessage{
-		Fingerprint:      session.ExpectedPeerFingerprint,
+		Fingerprint:      session.PeerFingerprint(),
 		PublicKeys:       pubKeys,
 		EncSeeds:         encSeeds,
 		OutboundPort:     session.DefaultInboundPort,

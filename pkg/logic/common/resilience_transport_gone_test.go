@@ -188,6 +188,48 @@ func TestQUICLaneAnsweredSince(t *testing.T) {
 	require.False(t, kd.quicLaneAnsweredSince(ctx, heartbeat), "a frozen friend's lane answers nothing")
 }
 
+// On a full line every question waits in one queue, so a Ping asked before the
+// heartbeat is always answered first. That says nothing about the TCP leg. A
+// node that sent a film over a 20 Mbit/s line took it for proof and dropped the
+// session (Singapore, 2026-12-30).
+func TestQUICLaneAnsweredSince_AnOlderQuestionIsNoProof(t *testing.T) {
+	slow := &slowControl{asked: make(chan struct{}, 4), answer: make(chan struct{}, 4)}
+	kd := &KeibiDrop{}
+	kd.quicControlClient = controlLane(t, slow)
+	older := testkit.Go(func() error { return kd.PingQUICControl(context.Background()) })
+	<-slow.asked
+	heartbeat := time.Now()
+	slow.answer <- struct{}{}
+	require.NoError(t, older(), "the older question is answered while the heartbeat waits")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	require.False(t, kd.quicLaneAnsweredSince(ctx, heartbeat), "asked before the heartbeat went out")
+	<-slow.asked // and the lane was asked again
+
+	close(slow.answer) // the question that was given up can take an answer too
+	require.True(t, kd.quicLaneAnsweredSince(t.Context(), heartbeat), "asked and answered while the heartbeat waited")
+	kd.quicControlClient = nil
+	require.True(t, kd.quicLaneAnsweredSince(t.Context(), heartbeat), "and the answer is kept")
+}
+
+// slowControl is the control service behind a slow line: a Ping is answered
+// when the test says so, or not at all.
+type slowControl struct {
+	cpb.UnimplementedControlServer
+	asked, answer chan struct{}
+}
+
+func (s *slowControl) Ping(ctx context.Context, _ *cpb.PingRequest) (*cpb.PingReply, error) {
+	s.asked <- struct{}{}
+	select {
+	case <-s.answer:
+		return &cpb.PingReply{}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // controlLane is a QUIC control channel to srv, over an in-memory pipe.
 func controlLane(t *testing.T, srv cpb.ControlServer) *grpc.ClientConn {
 	t.Helper()

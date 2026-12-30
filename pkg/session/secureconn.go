@@ -539,6 +539,12 @@ type SecureConn struct {
 	foldInitiator    bool
 	lastRatchetNano  atomic.Int64
 
+	// heard is what came in on the socket, counted as it arrives. bytesRecv moves
+	// when a whole frame is open, and one frame can be 4 MiB: on a line of
+	// 20 Mbit/s a busy leg looked silent for 1.7 s, and the health monitor ended
+	// a healthy session (2026-12-28).
+	heard atomic.Uint64
+
 	// Re-keying support: track bytes/messages for forward secrecy.
 	bytesSent    atomic.Uint64
 	bytesRecv    atomic.Uint64
@@ -589,8 +595,21 @@ func newSecureConnParts(conn net.Conn, suite kbc.CipherSuite, writerPrefix uint3
 		w:            w,
 		closed:       make(chan struct{}),
 	}
+	r.r = arrivals{r.r, &sc.heard}
 	sc.lastRatchetNano.Store(nowNano())
 	return sc
+}
+
+// arrivals counts the bytes of a socket as they come in.
+type arrivals struct {
+	io.Reader
+	heard *atomic.Uint64
+}
+
+func (a arrivals) Read(p []byte) (int, error) {
+	n, err := a.Reader.Read(p)
+	a.heard.Add(uint64(n)) //nolint:gosec // G115: a read count is never negative
+	return n, err
 }
 
 // oppositePrefix returns the peer writer's direction prefix for a local writer prefix,
@@ -903,7 +922,7 @@ func (s *SecureConn) UpdateKey(newKek []byte) {
 
 	zeroize(s.r.ck)
 	zeroize(s.w.ck)
-	s.r = NewSecureReader(s.conn, newKek, s.suite, s.readerPrefix)
+	s.r = NewSecureReader(arrivals{s.conn, &s.heard}, newKek, s.suite, s.readerPrefix)
 	s.r.keyUpdate.Store(s.useKeyUpdate.Load())
 	s.w = NewSecureWriterWithPrefix(s.conn, newKek, s.suite, s.writerPrefix)
 	s.ResetStats()
@@ -933,6 +952,11 @@ func (s *SecureConn) ResetStats() {
 func (s *SecureConn) GetEpoch() uint64 {
 	return s.currentEpoch.Load()
 }
+
+// Heard returns the bytes that arrived on the socket, sealed and with their
+// headers, also those of a frame that is still coming in. It is the measure for
+// whether the friend's end is silent.
+func (s *SecureConn) Heard() uint64 { return s.heard.Load() }
 
 // GetStats returns current byte/message counts for monitoring.
 func (s *SecureConn) GetStats() (bytesSent, bytesRecv, msgsSent, msgsRecv uint64) {
