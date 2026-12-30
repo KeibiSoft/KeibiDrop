@@ -9,9 +9,7 @@ package common
 
 import (
 	"context"
-	"log/slog"
-	"net/url"
-	"os"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,18 +22,9 @@ import (
 // #122: cancelling earlier races the in-flight DISCONNECT RPC response write
 // and either crashes the gRPC server or leaks Serve()/ClientConn goroutines.
 func TestHandleNotifyDisconnectHonorsGraceDelay(t *testing.T) {
-	origDelay := grpcDisconnectGraceDelay
-	grpcDisconnectGraceDelay = 50 * time.Millisecond
-	t.Cleanup(func() { grpcDisconnectGraceDelay = origDelay })
+	testkit.Swap(t, grpcDisconnectGraceDelay, 50*time.Millisecond)
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	relayURL, _ := url.Parse("https://localhost:9999")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	kd, err := NewKeibiDropWithIP(ctx, logger, false, relayURL, 26720, 26721, "", t.TempDir(), false, false, "::1")
-	require.NoError(t, err, "NewKeibiDropWithIP failed")
-
+	kd := newBareKD()
 	var cancelAt atomic.Int64
 	kd.Cancel = func() { cancelAt.Store(time.Now().UnixNano()) }
 
@@ -46,6 +35,27 @@ func TestHandleNotifyDisconnectHonorsGraceDelay(t *testing.T) {
 	require.NotZero(t, got, "Cancel was never invoked by handleNotifyDisconnect")
 
 	elapsed := time.Unix(0, got).Sub(start)
-	require.GreaterOrEqual(t, elapsed, grpcDisconnectGraceDelay,
+	require.GreaterOrEqual(t, elapsed, grpcDisconnectGraceDelay.Load(),
 		"Cancel fired too early (in-flight RPC response would race teardown)")
+}
+
+// The front end ends the session as well when the friend says goodbye, and the
+// next one can start before the grace is over. The late cancel met that one: it
+// stayed connected, and nothing this side changed went out (2026-12-30).
+func TestHandleNotifyDisconnect_EndsOnlyItsOwnSession(t *testing.T) {
+	testkit.Swap(t, grpcDisconnectGraceDelay, 50*time.Millisecond)
+	first, endFirst := context.WithCancel(t.Context())
+	next, endNext := context.WithCancel(t.Context())
+	defer endNext()
+	kd := newBareKD()
+	kd.ctx, kd.Cancel = first, endFirst
+
+	goodbye := testkit.Go(func() error { kd.handleNotifyDisconnect(); return nil })
+	testkit.Eventually(t, 5*time.Second, time.Millisecond, kd.peerLeaving.Load, "the goodbye")
+	kd.mu.Lock()
+	kd.ctx, kd.Cancel = next, endNext
+	kd.mu.Unlock()
+	require.NoError(t, goodbye())
+	require.Error(t, first.Err(), "its own session ends")
+	require.NoError(t, next.Err(), "the next one goes on")
 }

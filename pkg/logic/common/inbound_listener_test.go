@@ -22,10 +22,7 @@ var handshakeHello = []byte{0, 0, 0x10, 0, '{'}
 
 func newTestInbound(t *testing.T, sniff, parkAge time.Duration) (*inboundListener, string) {
 	t.Helper()
-	oldSniff, oldAge := sniffWait, maxParkAge
-	sniffWait, maxParkAge = sniff, parkAge
-	ln, err := listenInbound("tcp", "127.0.0.1:0")
-	sniffWait, maxParkAge = oldSniff, oldAge
+	ln, err := listenInboundFor("tcp", "127.0.0.1:0", sniff, parkAge)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
 	return ln.(*inboundListener), ln.Addr().String()
@@ -155,10 +152,15 @@ func TestInbound_ParkIsBoundedOldestFirst(t *testing.T) {
 	var peers []net.Conn
 	for i := 0; i < maxParked+2; i++ {
 		peers = append(peers, dialAndWrite(t, addr, handshakeHello))
-		waitParked(t, l, min(i+1, maxParked))
+		if i < maxParked {
+			waitParked(t, l, i+1)
+			continue
+		}
+		// The park is full: wait for this arrival's eviction of the oldest
+		// before the next dial, as two arrivals in flight could park in either
+		// order.
+		require.True(t, closedByPeer(peers[i-maxParked], 2*time.Second), "the oldest parked connection is closed first")
 	}
-	require.True(t, closedByPeer(peers[0], 2*time.Second), "the oldest parked connection is closed first")
-	require.True(t, closedByPeer(peers[1], 2*time.Second))
 	for _, want := range peers[2:] {
 		c, err := acceptWithin(l, time.Second)
 		require.NoError(t, err)

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 // downloadRegistry maps partial downloads (.kdbitmap) to their peer. Entries hold an
@@ -21,6 +22,7 @@ import (
 type downloadRegistry struct {
 	mu      sync.Mutex
 	entries map[string][16]byte
+	paused  map[string]bool // Partial downloads the person paused; the reconnect auto-resume skips them.
 	path    string
 	key     []byte
 }
@@ -28,6 +30,7 @@ type downloadRegistry struct {
 func newDownloadRegistry(configDir string, masterKey []byte) *downloadRegistry {
 	r := &downloadRegistry{
 		entries: make(map[string][16]byte),
+		paused:  make(map[string]bool),
 	}
 	if len(masterKey) > 0 && configDir != "" {
 		h := sha256.Sum256(append(masterKey, []byte("download-registry")...))
@@ -47,18 +50,48 @@ func (r *downloadRegistry) peerTag(peerFingerprint string, masterKey []byte) [16
 	return tag
 }
 
+// Register records a running pull. A pull the person starts again is no longer
+// paused, so Register also clears the paused mark.
 func (r *downloadRegistry) Register(bitmapPath string, tag [16]byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.entries[filepath.Clean(bitmapPath)] = tag
+	p := filepath.Clean(bitmapPath)
+	r.entries[p] = tag
+	delete(r.paused, p)
 	r.save()
 }
 
 func (r *downloadRegistry) Unregister(bitmapPath string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.entries, filepath.Clean(bitmapPath))
+	p := filepath.Clean(bitmapPath)
+	delete(r.entries, p)
+	delete(r.paused, p)
 	r.save()
+}
+
+// SetPaused marks a registered partial download as paused by the person, or
+// clears the mark. An unregistered path is ignored.
+func (r *downloadRegistry) SetPaused(bitmapPath string, paused bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p := filepath.Clean(bitmapPath)
+	if _, ok := r.entries[p]; !ok {
+		return
+	}
+	if paused {
+		r.paused[p] = true
+	} else {
+		delete(r.paused, p)
+	}
+	r.save()
+}
+
+// Paused reports whether the person paused this partial download.
+func (r *downloadRegistry) Paused(bitmapPath string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.paused[filepath.Clean(bitmapPath)]
 }
 
 // Has reports whether bitmapPath is still registered. A pull that finished has
@@ -96,7 +129,7 @@ func (r *downloadRegistry) save() {
 		_ = os.Remove(r.path)
 		return
 	}
-	plaintext, _ := json.Marshal(r.entries)
+	plaintext, _ := json.Marshal(r.encodeEntries())
 	ct, err := encryptAESGCM(r.key, plaintext)
 	if err != nil {
 		return
@@ -117,13 +150,51 @@ func (r *downloadRegistry) load() {
 		_ = os.Remove(r.path)
 		return
 	}
-	if err := json.Unmarshal(plaintext, &r.entries); err != nil {
-		r.entries = make(map[string][16]byte)
-		return
+	r.entries, r.paused = decodeEntries(plaintext)
+}
+
+// pausedEntry is the stored form of a paused entry. An entry that is not paused
+// keeps the bare tag (a JSON array), the form 0.5.x reads.
+type pausedEntry struct {
+	Tag    [16]byte `json:"t"`
+	Paused bool     `json:"p"`
+}
+
+func (r *downloadRegistry) encodeEntries() map[string]any {
+	out := make(map[string]any, len(r.entries))
+	for p, tag := range r.entries {
+		if r.paused[p] {
+			out[p] = pausedEntry{Tag: tag, Paused: true}
+		} else {
+			out[p] = tag
+		}
 	}
-	if r.entries == nil {
-		r.entries = make(map[string][16]byte)
+	return out
+}
+
+// decodeEntries reads both stored forms. A file it cannot read gives an empty
+// registry, as before.
+func decodeEntries(plaintext []byte) (map[string][16]byte, map[string]bool) {
+	entries, paused := make(map[string][16]byte), make(map[string]bool)
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(plaintext, &raw) != nil {
+		return entries, paused
 	}
+	for p, v := range raw {
+		var tag [16]byte
+		if json.Unmarshal(v, &tag) == nil {
+			entries[p] = tag
+			continue
+		}
+		var e pausedEntry
+		if json.Unmarshal(v, &e) == nil {
+			entries[p] = e.Tag
+			if e.Paused {
+				paused[p] = true
+			}
+		}
+	}
+	return entries, paused
 }
 
 // sharedFilesStore persists which files went to which peer. It lives encrypted at
@@ -228,4 +299,98 @@ func decryptAESGCM(key, ciphertext []byte) ([]byte, error) {
 	nonce := ciphertext[:gcm.NonceSize()]
 	ct := ciphertext[gcm.NonceSize():]
 	return gcm.Open(nil, nonce, ct, nil)
+}
+
+// completedStore remembers the files this install finished downloading, with
+// their size and mtime at the end of the pull. A file at the announced size
+// counts as saved only while it still matches.
+type completedStore struct {
+	mu      sync.Mutex
+	entries map[string]completedEntry
+	path    string
+	key     []byte
+}
+
+type completedEntry struct {
+	Size    uint64 `json:"s"`
+	MtimeNs int64  `json:"m"`
+	At      int64  `json:"a"` // unix seconds of the completion; the cap drops the oldest
+}
+
+// completedCap bounds the store. A file past it is pulled again, never trusted.
+const completedCap = 4096
+
+func newCompletedStore(configDir string, masterKey []byte) *completedStore {
+	s := &completedStore{entries: make(map[string]completedEntry)}
+	if len(masterKey) > 0 && configDir != "" {
+		h := sha256.Sum256(append(masterKey, []byte("completed-downloads")...))
+		s.key = h[:]
+		s.path = filepath.Clean(filepath.Join(configDir, ".kd_completed"))
+		s.load()
+	}
+	return s
+}
+
+// Mark records a finished download as it is on disk now.
+func (s *completedStore) Mark(localPath string, info os.FileInfo) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries[filepath.Clean(localPath)] = completedEntry{Size: uint64(info.Size()), MtimeNs: info.ModTime().UnixNano(), At: time.Now().Unix()}
+	if len(s.entries) > completedCap {
+		oldest, at := "", int64(0)
+		for p, e := range s.entries {
+			if oldest == "" || e.At < at {
+				oldest, at = p, e.At
+			}
+		}
+		delete(s.entries, oldest)
+	}
+	s.save()
+}
+
+// Forget drops the record: a new pull of the path is about to write it.
+func (s *completedStore) Forget(localPath string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := filepath.Clean(localPath)
+	if _, ok := s.entries[p]; ok {
+		delete(s.entries, p)
+		s.save()
+	}
+}
+
+// Matches reports whether localPath is a download this install finished and
+// nothing changed since: the same size and the same modification time.
+func (s *completedStore) Matches(localPath string, info os.FileInfo) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.entries[filepath.Clean(localPath)]
+	return ok && e.Size == uint64(info.Size()) && e.MtimeNs == info.ModTime().UnixNano()
+}
+
+func (s *completedStore) save() {
+	if s.path == "" || s.key == nil {
+		return
+	}
+	if len(s.entries) == 0 {
+		_ = os.Remove(s.path)
+		return
+	}
+	plaintext, _ := json.Marshal(s.entries)
+	ct, err := encryptAESGCM(s.key, plaintext)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(s.path, ct, 0600) // #nosec G306
+}
+
+func (s *completedStore) load() {
+	data, err := os.ReadFile(s.path) // #nosec G304
+	if err != nil {
+		return
+	}
+	plaintext, err := decryptAESGCM(s.key, data)
+	if err != nil || json.Unmarshal(plaintext, &s.entries) != nil || s.entries == nil {
+		s.entries = make(map[string]completedEntry)
+	}
 }

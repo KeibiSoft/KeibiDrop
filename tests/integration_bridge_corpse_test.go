@@ -118,8 +118,8 @@ func TestConnect_JoinerAfterCreatorsEmptyBridgeRound(t *testing.T) {
 		)
 	})
 	t.Logf("Bob connected in %s (mode: %s)", time.Since(bobStart).Round(time.Millisecond), kdBob.ConnectionMode)
-	require.Equal("bridge", kdAlice.ConnectionMode)
-	require.Equal("bridge", kdBob.ConnectionMode)
+	require.Equal(common.ModeBridge, kdAlice.ConnectionMode)
+	require.Equal(common.ModeBridge, kdBob.ConnectionMode)
 
 	kdAlice.StopConnectionResilience()
 	kdBob.StopConnectionResilience()

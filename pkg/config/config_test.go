@@ -7,8 +7,10 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/KeibiSoft/KeibiDrop/internal/fp"
@@ -56,7 +58,7 @@ func TestSaveLoad_PrefetchOnOpenPersists(t *testing.T) {
 	cfg.PrefetchOnOpen = true
 	cfg.LiveCollab = true
 	cfg.PrefetchAutoMB = 250
-	require.NoError(t, Save(cfg))
+	require.NoError(t, save(cfg))
 
 	// A fresh Load proves Save wrote all three, not just read them.
 	testkit.Run(t, func() error {
@@ -99,12 +101,108 @@ func TestSaveLoad_ReadAheadWindowPersists(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.ReadAheadWindowMB = 96
-	require.NoError(t, Save(cfg))
+	require.NoError(t, save(cfg))
 
 	testkit.Run(t, func() error {
 		got := testkit.Must(Load())
 		return fp.Equal("read_ahead_window_mb persisted", got.ReadAheadWindowMB, 96)
 	})
+}
+
+// What the environment says holds for one run. The settings used to be saved as
+// Load gave them, so any change in the app wrote KD_INCOGNITO=1, KD_NO_FUSE=1 and
+// a test relay into the file for good.
+func TestUpdate_SavesOneSettingAndNothingOfThisRun(t *testing.T) {
+	t.Setenv("KEIBIDROP_CONFIG_DIR", t.TempDir())
+	require.NoError(t, Update(func(c *Config) error { c.SavePath = "relative/folder"; return nil }))
+	for k, v := range map[string]string{
+		"KD_INCOGNITO": "1", "KD_NO_FUSE": "1", "KD_RELAY": "http://127.0.0.1:9", "KD_SAVE_PATH": t.TempDir(), "KD_LOCAL": "1",
+		"KD_AUTO_CONNECT_PEER": "Bob", "KD_INBOUND_PORT": "26123",
+	} {
+		t.Setenv(k, v)
+	}
+	before, err := fromFile()
+	require.NoError(t, err)
+	require.NoError(t, Update(func(c *Config) error { c.Usage = "mine"; return nil }))
+
+	after, err := fromFile()
+	require.NoError(t, err)
+	before.Usage = "mine"
+	require.Equal(t, before, after)
+	thisRun, err := Load()
+	require.NoError(t, err)
+	require.True(t, thisRun.Incognito && thisRun.NoFUSE && thisRun.Local, "this run still has them")
+}
+
+// A line with one wrong character used to cost the whole file: the app ran on
+// the defaults, and the next change of a setting wrote those over it.
+func TestUpdate_LeavesAFileItCannotRead(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("KEIBIDROP_CONFIG_DIR", dir)
+	path := filepath.Join(dir, "config.toml")
+	handEdited := []byte("incognito = true\nsave_path = \"C:\\Users\\Kai\"\n")
+	require.NoError(t, os.WriteFile(path, handEdited, 0o600))
+	err := Update(func(c *Config) error { c.Usage = "mine"; return nil })
+	require.ErrorContains(t, err, path)
+	refused := errors.New("not this value")
+	require.NoError(t, os.WriteFile(path, []byte("incognito = true\n"), 0o600))
+	require.ErrorIs(t, Update(func(c *Config) error { c.Incognito = false; return refused }), refused)
+	left, err := fromFile()
+	require.NoError(t, err)
+	require.True(t, left.Incognito, "a refused change saves nothing")
+
+	require.NoError(t, os.WriteFile(path, handEdited, 0o600))
+	_ = Update(func(c *Config) error { c.Usage = "mine"; return nil })
+	got, err := os.ReadFile(path) //nolint:gosec // a test's own file
+	require.NoError(t, err)
+	require.Equal(t, string(handEdited), string(got))
+}
+
+// Every setting survives a change of another one. push_on_write and
+// passphrase_protect did not: the file was written without them.
+func TestUpdate_KeepsEverySetting(t *testing.T) {
+	t.Setenv("KEIBIDROP_CONFIG_DIR", t.TempDir())
+	want := DefaultConfig()
+	v := reflect.ValueOf(&want).Elem()
+	for i := range v.NumField() {
+		if v.Type().Field(i).Tag.Get("toml") == "-" {
+			continue
+		}
+		switch f := v.Field(i); f.Kind() { //nolint:exhaustive // the kinds a setting has
+		case reflect.Bool:
+			f.SetBool(!f.Bool())
+		case reflect.Int:
+			f.SetInt(f.Int() + 7)
+		case reflect.String:
+			f.SetString("text \"quoted\" \\ in " + v.Type().Field(i).Name)
+		default:
+			t.Fatalf("%s: a kind this test does not know", v.Type().Field(i).Name)
+		}
+	}
+	require.NoError(t, Update(func(c *Config) error { *c = want; return nil }))
+	require.NoError(t, Update(func(*Config) error { return nil }))
+	got, err := fromFile()
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+// A config file that is a link, as people with dotfiles have it, stays one.
+func TestUpdate_FollowsALink(t *testing.T) {
+	dir, elsewhere := t.TempDir(), filepath.Join(t.TempDir(), "keibidrop.toml")
+	t.Setenv("KEIBIDROP_CONFIG_DIR", dir)
+	require.NoError(t, os.WriteFile(elsewhere, []byte("usage = \"work\"\n"), 0o600))
+	link := filepath.Join(dir, "config.toml")
+	if err := os.Symlink(elsewhere, link); err != nil {
+		t.Skip("no links here:", err)
+	}
+	require.NoError(t, Update(func(c *Config) error { c.NoFUSE = true; return nil }))
+	info, err := os.Lstat(link)
+	require.NoError(t, err)
+	require.NotZero(t, info.Mode()&os.ModeSymlink)
+	got, err := fromFile()
+	require.NoError(t, err)
+	require.True(t, got.NoFUSE)
+	require.Equal(t, "work", got.Usage)
 }
 
 // An empty save_path or mount_path in the file used to resolve to the working
@@ -200,4 +298,107 @@ func TestUseAgentPorts_EnvironmentWins(t *testing.T) {
 
 	require.Equal(t, InboundPort, cfg.InboundPort)
 	require.Equal(t, OutboundPort, cfg.OutboundPort)
+}
+
+// The WebRTC lane's two knobs (0.6.0): on by default with the built-in STUN
+// server, off with KD_RTC=0, another server list or none with KD_STUN.
+func TestApplyEnvOverrides_RTCAndSTUN(t *testing.T) {
+	cfg := DefaultConfig()
+	require.True(t, cfg.RTC, "the WebRTC lane is on by default")
+	require.Empty(t, cfg.STUN, "an empty stun means the built-in server")
+
+	t.Setenv("KD_RTC", "0")
+	t.Setenv("KD_STUN", "off")
+	applyEnvOverrides(&cfg)
+	require.False(t, cfg.RTC, "KD_RTC=0 must turn the lane off")
+	require.Equal(t, "off", cfg.STUN)
+
+	t.Setenv("KD_RTC", "")
+	t.Setenv("KD_STUN", "")
+	t.Setenv("KEIBIDROP_RTC", "false")
+	t.Setenv("KEIBIDROP_STUN", "stun:a.example:3478,stun:b.example:3478")
+	cfg = DefaultConfig()
+	applyEnvOverrides(&cfg)
+	require.False(t, cfg.RTC, "KEIBIDROP_RTC=false must turn the lane off")
+	require.Equal(t, "stun:a.example:3478,stun:b.example:3478", cfg.STUN)
+}
+
+// Save must write rtc and stun, not only Load read them, or a choice made in
+// the file is lost the next time the app saves another setting.
+func TestSaveLoad_RTCAndSTUNPersist(t *testing.T) {
+	t.Setenv("KEIBIDROP_CONFIG_DIR", t.TempDir())
+	t.Setenv("KD_RTC", "")
+	t.Setenv("KD_STUN", "")
+
+	cfg := DefaultConfig()
+	cfg.RTC = false
+	cfg.STUN = "stun:a.example:3478"
+	require.NoError(t, save(cfg))
+
+	loaded, err := Load()
+	require.NoError(t, err)
+	require.False(t, loaded.RTC, "rtc = false must survive Save and Load")
+	require.Equal(t, "stun:a.example:3478", loaded.STUN)
+}
+
+// The compression switch: on by default, off with KD_COMPRESSION=off or
+// KEIBIDROP_COMPRESSION=off, the same words as rtc.
+func TestApplyEnvOverrides_Compression(t *testing.T) {
+	t.Setenv("KD_COMPRESSION", "")
+	t.Setenv("KEIBIDROP_COMPRESSION", "")
+	cfg := DefaultConfig()
+	require.True(t, cfg.Compression, "compression is on by default")
+	applyEnvOverrides(&cfg)
+	require.True(t, cfg.Compression, "no variable keeps the default")
+
+	t.Setenv("KD_COMPRESSION", "off")
+	applyEnvOverrides(&cfg)
+	require.False(t, cfg.Compression, "KD_COMPRESSION=off must turn it off")
+
+	t.Setenv("KD_COMPRESSION", "")
+	t.Setenv("KEIBIDROP_COMPRESSION", "on")
+	applyEnvOverrides(&cfg)
+	require.True(t, cfg.Compression, "KEIBIDROP_COMPRESSION=on must turn it on")
+}
+
+// With no variable set, the file decides: a file without the line (every
+// file 0.5.x wrote) gets the default, compression = false stays off.
+func TestLoad_CompressionFromTheFile(t *testing.T) {
+	t.Setenv("KD_COMPRESSION", "")
+	t.Setenv("KEIBIDROP_COMPRESSION", "")
+	for _, c := range []struct {
+		name, line string
+		want       bool
+	}{
+		{"no line", "", true},
+		{"false", "compression = false\n", false},
+		{"true", "compression = true\n", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("KEIBIDROP_CONFIG_DIR", dir)
+			body := "relay = \"https://relay.example\"\n" + c.line
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "config.toml"), []byte(body), 0o600))
+			cfg, err := Load()
+			require.NoError(t, err)
+			require.Equal(t, c.want, cfg.Compression)
+		})
+	}
+}
+
+// Save must write compression, not only Load read it: the override survives.
+func TestSaveLoad_CompressionPersists(t *testing.T) {
+	t.Setenv("KEIBIDROP_CONFIG_DIR", t.TempDir())
+	t.Setenv("KD_COMPRESSION", "")
+	t.Setenv("KEIBIDROP_COMPRESSION", "")
+
+	for _, on := range []bool{false, true} {
+		cfg := DefaultConfig()
+		cfg.Compression = on
+		require.NoError(t, save(cfg))
+
+		loaded, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, on, loaded.Compression, "compression = %v must survive Save and Load", on)
+	}
 }

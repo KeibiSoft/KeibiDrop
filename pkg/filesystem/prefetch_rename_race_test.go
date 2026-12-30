@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
 	"github.com/stretchr/testify/assert"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 // nopLogger returns a slog.Logger that discards all output, used in unit tests.

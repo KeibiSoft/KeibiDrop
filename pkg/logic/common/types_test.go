@@ -13,22 +13,55 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 )
 
 // newTestKD returns a minimal KeibiDrop instance for testing.
 // Port 0 lets the OS assign a free port, avoiding conflicts between parallel tests.
 func newTestKD(t *testing.T) *KeibiDrop {
 	t.Helper()
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	relay, _ := url.Parse("http://127.0.0.1:54321")
 	ctx := context.Background()
-	kd, err := NewKeibiDrop(ctx, logger, false, relay, 0, 0, t.TempDir(), t.TempDir(), false, false)
+	kd, err := NewKeibiDrop(ctx, testkit.TestLogger(t), false, relay, 0, 0, t.TempDir(), t.TempDir(), false, false)
 	require.NoError(t, err, "NewKeibiDrop")
 	t.Cleanup(func() { kd.Shutdown() })
 	return kd
+}
+
+// lockedBuffer is a log sink that engine goroutines write while a test reads.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// The key source logs its tier through the engine's logger, not through the
+// process default logger that every test in the binary shares.
+func TestEnablePersistentIdentity_LogsTheTierThroughTheEngine(t *testing.T) {
+	var logs lockedBuffer
+	relay, _ := url.Parse("http://127.0.0.1:54321")
+	kd, err := NewKeibiDrop(t.Context(), testkit.Logger(&logs, slog.LevelInfo), false, relay, 0, 0, t.TempDir(), t.TempDir(), false, false)
+	require.NoError(t, err, "NewKeibiDrop")
+	t.Cleanup(func() { kd.Shutdown() })
+
+	require.NoError(t, kd.EnablePersistentIdentity(t.TempDir(), EnableOpts{ExternalMaster: testkit.RandBytes(t, 32)}))
+	require.Contains(t, logs.String(), `msg="Tier selected"`)
 }
 
 func TestEnablePersistentIdentity_DefaultOpts(t *testing.T) {

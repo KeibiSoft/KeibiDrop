@@ -16,11 +16,11 @@ import (
 
 	bindings "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	synctracker "github.com/KeibiSoft/KeibiDrop/pkg/sync-tracker"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
 	"github.com/stretchr/testify/require"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 func newFuseServiceForRemoveTests(t *testing.T) (*KeibidropServiceImpl, *filesystem.Dir, string) {

@@ -15,7 +15,7 @@ import (
 	"path/filepath"
 	"syscall"
 
-	winfuse "github.com/winfsp/cgofuse/fuse"
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"golang.org/x/sys/unix"
 )
 
@@ -100,6 +100,9 @@ func copyFusestatFromFusestat(dst *winfuse.Stat_t, src *winfuse.Stat_t) {
 func syscallStatfs(path string, stat *syscall.Statfs_t) error {
 	return syscall.Statfs(path, stat)
 }
+
+// kernelReadAhead: only macFUSE needs it (paceKernel).
+func kernelReadAhead(string, bool) error { return nil }
 
 // getMountOptions returns Linux-specific FUSE mount options.
 // nonempty: allow mounts on directories that already contain files.

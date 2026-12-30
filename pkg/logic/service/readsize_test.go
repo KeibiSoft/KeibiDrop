@@ -9,6 +9,8 @@ package service
 import (
 	"math"
 	"testing"
+
+	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 )
 
 func TestClampReadSize(t *testing.T) {
@@ -43,6 +45,32 @@ func TestSafeReadOffset(t *testing.T) {
 		got, ok := safeReadOffset(c.in)
 		if ok != c.ok || got != c.want {
 			t.Errorf("safeReadOffset(%d) = (%d, %v), want (%d, %v)", c.in, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+// streamBufSize gives StreamFile one block, or less when the file holds less.
+func TestStreamBufSize(t *testing.T) {
+	const block = config.BlockSize
+	cases := []struct {
+		name            string
+		fileSize, start uint64
+		want            int
+	}{
+		{"an empty file", 0, 0, 0},
+		{"a small file", 64 << 10, 0, 64 << 10},
+		{"a small file resumed in the middle", 64 << 10, 60 << 10, 4 << 10},
+		{"one byte under a block", block - 1, 0, block - 1},
+		{"exactly one block", block, 0, block},
+		{"a large file", 10 * block, 0, block},
+		{"a large file near its end", 10 * block, 10*block - 7, 7},
+		{"a start at the end", 100, 100, 0},
+		{"a start past the end", 100, 101, 0},
+		{"a start far past the end", 100, math.MaxUint64, 0},
+	}
+	for _, c := range cases {
+		if got := streamBufSize(c.fileSize, c.start); got != c.want {
+			t.Errorf("%s: streamBufSize(%d, %d) = %d, want %d", c.name, c.fileSize, c.start, got, c.want)
 		}
 	}
 }

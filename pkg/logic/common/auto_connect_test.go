@@ -9,7 +9,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -35,11 +39,21 @@ func newBareKD(opts ...func(*KeibiDrop)) *KeibiDrop {
 	return kd
 }
 
+// relayedBy gives an engine a relay that answer speaks for.
+func relayedBy(t *testing.T, answer http.HandlerFunc) func(*KeibiDrop) {
+	t.Helper()
+	srv := httptest.NewServer(answer)
+	t.Cleanup(srv.Close)
+	relay, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	return func(kd *KeibiDrop) { kd.RelayEndoint, kd.relayClient = relay, srv.Client() }
+}
+
 func newAutoConnectTestKD(t *testing.T) *KeibiDrop {
 	t.Helper()
 	ab, err := identity.LoadAddressBook(t.TempDir(), nil) // no file yet: empty book
 	require.NoError(t, err)
-	require.NoError(t, ab.Add("dataset-box", "FP-AAAA-BBBB"))
+	require.NoError(t, ab.Add("dataset-box", peerCodeN(1)))
 	kd := newBareKD()
 	kd.AddressBook = ab
 	return kd
@@ -50,15 +64,15 @@ func TestResolveContact_ByNameAndFingerprint(t *testing.T) {
 
 	fp, err := kd.ResolveContact("dataset-box")
 	require.NoError(t, err)
-	require.Equal(t, "FP-AAAA-BBBB", fp)
+	require.Equal(t, peerCodeN(1), fp)
 
 	fp, err = kd.ResolveContact("DATASET-BOX") // case-insensitive name
 	require.NoError(t, err)
-	require.Equal(t, "FP-AAAA-BBBB", fp)
+	require.Equal(t, peerCodeN(1), fp)
 
-	fp, err = kd.ResolveContact("FP-AAAA-BBBB") // fingerprint form
+	fp, err = kd.ResolveContact(peerCodeN(1)) // fingerprint form
 	require.NoError(t, err)
-	require.Equal(t, "FP-AAAA-BBBB", fp)
+	require.Equal(t, peerCodeN(1), fp)
 }
 
 func TestResolveContact_RejectsUnknown(t *testing.T) {
@@ -131,6 +145,49 @@ func TestAutoConnectLoop_RetriesUntilPeerAppears(t *testing.T) {
 
 	cancel()
 	<-done
+}
+
+// A friend that is online but connected with someone else can be free at any
+// moment: the pause between dials stays at its first value. For any other
+// failure it doubles.
+func TestAutoConnectLoop_ABusyFriendIsAskedAgainSoon(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		soon bool
+	}{{"online, with no room", fmt.Errorf("dial: %w", errOnlineNoRoom), true}, {"offline", ErrPeerNotOnRelay, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			tun := fastTuning
+			tun.initialBackoff, tun.maxBackoff = time.Millisecond, time.Hour
+			var dials atomic.Int32
+			dial := func() error { dials.Add(1); return tc.err }
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				newBareKD().autoConnectLoop(ctx, tun, dial, func() bool { return false }, func() bool { return false })
+			}()
+			// Doubled from 1 ms, the twelfth dial comes after 2 s.
+			err := testkit.Poll(time.Second, time.Millisecond, func() bool { return dials.Load() >= 12 }, "twelve dials")
+			require.Equal(t, tc.soon, err == nil, "%d dials in a second", dials.Load())
+			cancel()
+			<-done
+		})
+	}
+}
+
+func TestNoRoomYet_OnlyWhenTheRelaySeesTheFriend(t *testing.T) {
+	kd, rel := newPresenceKD(t)
+	noRoom := fmt.Errorf("%w after 34 attempts", ErrPeerNotOnRelay)
+	require.Equal(t, noRoom, kd.noRoomYet(gatePeerFP, noRoom), "away: the pause may grow")
+	rel.present.Store(true)
+	err := kd.noRoomYet(gatePeerFP, noRoom)
+	require.ErrorIs(t, err, errOnlineNoRoom)
+	require.ErrorIs(t, err, ErrPeerNotOnRelay)
+	busy := fmt.Errorf("call: %w", ErrFriendBusy)
+	require.Equal(t, busy, kd.noRoomYet(gatePeerFP, busy), "an own device that says busy knocks when it is free")
+	require.NoError(t, kd.noRoomYet(gatePeerFP, nil))
 }
 
 // TestAutoConnectLoop_RearmsAfterTeardown: after a session existed and went
@@ -377,4 +434,120 @@ func TestAutoConnectLoop_PausedUntilASessionExists(t *testing.T) {
 
 	cancel()
 	<-done
+}
+
+// TestSaveContact_OwnDeviceArmsAutoConnect: a device saved as the person's own
+// (an invite answered or joined as "mine") arms the auto-connect watchdog when
+// no peer is chosen and none is armed, as SetContactTrust does (the last three
+// cases). A friend never arms it, a chosen peer is kept, and a friend paired
+// again stays a friend. Before
+// this, two own devices paired by an invite did not come back after either
+// one restarted, until a person ran quick-connect (2026-12-13).
+func TestSaveContact_OwnDeviceArmsAutoConnect(t *testing.T) {
+	type armCase struct {
+		name     string
+		existing string // the trust of a contact saved before; "" for none
+		trust    string // the trust the pairing saves
+		chosen   string // AutoConnectPeer before the save
+		wantPeer string // AutoConnectPeer after the save; "fp" is the paired device
+		armed    bool
+		viaTrust bool // a friend set to trust instead of a pairing (SetContactTrust)
+	}
+	cases := []armCase{
+		{"own device paired by invite", "", identity.TrustMine, "", "fp", true, false},
+		{"a friend never arms", "", identity.TrustFriend, "", "", false, false},
+		{"a chosen peer is kept", "", identity.TrustMine, "dataset-box", "dataset-box", false, false},
+		{"own device paired again", identity.TrustMine, identity.TrustMine, "", "fp", true, false},
+		{"a friend paired as mine stays a friend", identity.TrustFriend, identity.TrustMine, "", "", false, false},
+		{"a friend set to mine arms", "", identity.TrustMine, "", "fp", true, true},
+		{"a contact set to friend does not arm", "", identity.TrustFriend, "", "", false, true},
+		{"set to mine keeps a chosen peer", "", identity.TrustMine, "dataset-box", "dataset-box", false, true},
+	}
+	testkit.RunTable(t, cases, func(c armCase) string { return c.name }, func(t *testing.T, c armCase) error {
+		// saveContact saves the book, so it needs a sealing key.
+		dir := t.TempDir()
+		key, err := identity.GenerateMasterKey()
+		require.NoError(t, err)
+		src, err := identity.NewMasterKeySource(identity.KeySourceOpts{ConfigDir: dir, ExternalMaster: key})
+		require.NoError(t, err)
+		ab, err := identity.LoadAddressBook(dir, src)
+		require.NoError(t, err)
+		require.NoError(t, ab.Add("dataset-box", peerCodeN(1)))
+		kd := newBareKD()
+		kd.AddressBook = ab
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		kd.parentCtx = ctx
+		kd.AutoConnectPeer = c.chosen
+		fp := peerCodeN(7)
+		if c.existing != "" {
+			require.NoError(t, kd.AddressBook.AddContact(identity.Contact{Fingerprint: fp, Trust: c.existing}))
+		}
+		if c.viaTrust {
+			require.NoError(t, kd.AddressBook.AddContact(identity.Contact{Fingerprint: fp, Trust: identity.TrustFriend}))
+			require.NoError(t, kd.SetContactTrust(fp, c.trust))
+		} else {
+			require.NoError(t, kd.saveContact(fp, "", "laptop", "", c.trust))
+		}
+		want := c.wantPeer
+		if want == "fp" {
+			want = fp
+		}
+		require.Equal(t, want, kd.AutoConnectPeer)
+		require.Equal(t, c.armed, kd.AutoConnectArmed())
+		cancel()
+		waitFor(t, 2*time.Second, func() bool { return !kd.AutoConnectArmed() }, "the loop ends with its context")
+		return nil
+	})
+}
+
+// TestArmAutoConnectAtStart: at start, the configured peer wins; with none,
+// the one own device saved is the target, so own devices paired on a build
+// that never armed them come back after a restart. Two own devices, a
+// blocked one, or only friends: nothing is guessed. A configured peer that is
+// not saved is an error, as before.
+func TestArmAutoConnectAtStart(t *testing.T) {
+	mine := func(n byte) identity.Contact {
+		return identity.Contact{Name: fmt.Sprintf("own-%d", n), Fingerprint: peerCodeN(n), Trust: identity.TrustMine}
+	}
+	friend := func(n byte) identity.Contact {
+		return identity.Contact{Name: fmt.Sprintf("friend-%d", n), Fingerprint: peerCodeN(n), Trust: identity.TrustFriend}
+	}
+	blocked := mine(3)
+	blocked.BlockedAt = time.Now()
+	type startCase struct {
+		name       string
+		configured string
+		contacts   []identity.Contact
+		wantPeer   string
+		armed      bool
+		wantErr    bool
+	}
+	cases := []startCase{
+		{"the configured peer wins", "friend-2", []identity.Contact{mine(1), friend(2)}, "friend-2", true, false},
+		{"none configured: the one own device", "", []identity.Contact{mine(1), friend(2)}, peerCodeN(1), true, false},
+		{"two own devices: no guess", "", []identity.Contact{mine(1), mine(4)}, "", false, false},
+		{"a blocked own device does not count", "", []identity.Contact{blocked}, "", false, false},
+		{"one own device next to a blocked one", "", []identity.Contact{mine(1), blocked}, peerCodeN(1), true, false},
+		{"only friends: nothing", "", []identity.Contact{friend(2)}, "", false, false},
+		{"a configured peer that is not saved", "nobody", []identity.Contact{mine(1)}, "nobody", false, true},
+	}
+	testkit.RunTable(t, cases, func(c startCase) string { return c.name }, func(t *testing.T, c startCase) error {
+		ab, err := identity.LoadAddressBook(t.TempDir(), nil)
+		require.NoError(t, err)
+		for _, ct := range c.contacts {
+			require.NoError(t, ab.AddContact(ct))
+		}
+		kd := newBareKD()
+		kd.AddressBook = ab
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		err = kd.ArmAutoConnectAtStart(ctx, c.configured)
+		require.Equal(t, c.wantErr, err != nil, "error: %v", err)
+		require.Equal(t, c.wantPeer, kd.AutoConnectPeer)
+		require.Equal(t, c.armed, kd.AutoConnectArmed())
+		cancel()
+		waitFor(t, 2*time.Second, func() bool { return !kd.AutoConnectArmed() }, "the loop ends with its context")
+		return nil
+	})
 }

@@ -43,6 +43,10 @@ type fakeWaiter struct {
 	created time.Time
 }
 
+// loopbackUDP binds test sockets next to the fake relay on ::1. A wildcard
+// bind raises a firewall prompt on Windows for every new test binary.
+var loopbackUDP = &net.UDPAddr{IP: net.IPv6loopback}
+
 func startFakeRelay(t *testing.T) *fakeRelay {
 	t.Helper()
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv6loopback})
@@ -145,10 +149,10 @@ func TestUDPRelay_RegisterPairsOnMatchingToken(t *testing.T) {
 	relayAddr, err := net.ResolveUDPAddr("udp", relay.addr())
 	require.NoError(t, err)
 
-	a, err := net.ListenUDP("udp", nil)
+	a, err := net.ListenUDP("udp", loopbackUDP)
 	require.NoError(t, err)
 	defer a.Close()
-	b, err := net.ListenUDP("udp", nil)
+	b, err := net.ListenUDP("udp", loopbackUDP)
 	require.NoError(t, err)
 	defer b.Close()
 
@@ -176,10 +180,10 @@ func TestUDPRelay_MismatchedTokenNeverPairs(t *testing.T) {
 	relayAddr, err := net.ResolveUDPAddr("udp", relay.addr())
 	require.NoError(t, err)
 
-	a, err := net.ListenUDP("udp", nil)
+	a, err := net.ListenUDP("udp", loopbackUDP)
 	require.NoError(t, err)
 	defer a.Close()
-	b, err := net.ListenUDP("udp", nil)
+	b, err := net.ListenUDP("udp", loopbackUDP)
 	require.NoError(t, err)
 	defer b.Close()
 
@@ -198,9 +202,9 @@ func TestUDPRelay_QUICRunsOverPairedSockets(t *testing.T) {
 	relayAddr, err := net.ResolveUDPAddr("udp", relay.addr())
 	require.NoError(t, err)
 
-	server, err := net.ListenUDP("udp", nil)
+	server, err := net.ListenUDP("udp", loopbackUDP)
 	require.NoError(t, err)
-	client, err := net.ListenUDP("udp", nil)
+	client, err := net.ListenUDP("udp", loopbackUDP)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -279,7 +283,7 @@ func TestUDPRelay_SerializedHalvesDeadlockConcurrentHalvesPair(t *testing.T) {
 	require.NoError(t, err)
 
 	reg := func(ctx context.Context, room string) error {
-		udp, uErr := net.ListenUDP("udp", nil)
+		udp, uErr := net.ListenUDP("udp", loopbackUDP)
 		require.NoError(t, uErr)
 		t.Cleanup(func() { _ = udp.Close() })
 		return registerUDPRelay(ctx, udp, relayAddr, regDatagram(t, room))

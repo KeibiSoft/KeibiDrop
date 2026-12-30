@@ -8,7 +8,7 @@ package filesystem
 import (
 	"path/filepath"
 
-	winfuse "github.com/winfsp/cgofuse/fuse"
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"golang.org/x/sys/windows"
 )
 
@@ -37,6 +37,9 @@ func copyFusestatFromFusestat(dst *winfuse.Stat_t, src *winfuse.Stat_t) {
 	dst.Blocks = (dst.Size + 511) / 512
 }
 
+// kernelReadAhead: only macFUSE needs it (paceKernel).
+func kernelReadAhead(string, bool) error { return nil }
+
 // The autoCache (live_collab) flag is ignored on Windows on purpose: WinFsp
 // manages its own cache coherence and invalidates on file-info change. A
 // peer's same-size in-place edit shows without an auto_cache equivalent and
@@ -47,5 +50,6 @@ func getMountOptions(_ bool) []string {
 	// "allow_other,defer_permissions". Without it, WinFSP treats the current
 	// user as "other" (mode 0755: no write), and every Create/Write call
 	// returns ERROR_ACCESS_DENIED.
-	return []string{"-o", "uid=-1,gid=-1"}
+	// volname: the name Explorer shows for the drive, "KeibiDrop (T:)".
+	return []string{"-o", "uid=-1,gid=-1,volname=KeibiDrop"}
 }

@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.12.0.schema.json
+# Template: scripts/update-packages.sh fills VERSION, SHA256_UPPER and
+# RELEASE_DATE into dist/winget/ for a winget-pkgs branch. Since 0.6.0 the
+# package is the Inno Setup installer, which carries WinFsp.
+
+PackageIdentifier: KeibiSoft.KeibiDrop
+PackageVersion: ${VERSION}
+InstallerType: inno
+Scope: machine
+InstallModes:
+- interactive
+- silent
+- silentWithProgress
+UpgradeBehavior: install
+# Inno Setup registers the uninstall entry as <AppId>_is1.
+ProductCode: '{B9C762B8-9B5A-4A50-8DD7-EC42FA2E3F0D}_is1'
+ReleaseDate: ${RELEASE_DATE}
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/KeibiSoft/KeibiDrop/releases/download/v${VERSION}/keibidrop-${VERSION}-windows-amd64-setup.exe
+  InstallerSha256: ${SHA256_UPPER}
+ManifestType: installer
+ManifestVersion: 1.12.0

@@ -64,6 +64,15 @@ func WaitForFileContent(t *testing.T, path string, expected []byte, timeout time
 // waitForFUSEMount polls until the directory appears as a FUSE mount point.
 func waitForFUSEMount(t *testing.T, dir string, timeout time.Duration) {
 	t.Helper()
+	if vol := volumeOf(dir); vol != dir {
+		// A share folder: the volume must be mounted, then the folder serve.
+		waitForFUSEMount(t, vol, timeout)
+		WaitForCondition(t, timeout, 200*time.Millisecond, func() bool {
+			_, err := os.Stat(dir)
+			return err == nil
+		}, "waiting for the share folder at: "+dir)
+		return
+	}
 	if runtime.GOOS == "windows" {
 		// On Windows, WinFSP mounts don't appear in `mount` output.
 		// Check accessibility by stat-ing the root of the mount point instead.

@@ -1,0 +1,13 @@
+# Send with KeibiDrop, a Dolphin service menu (KDE Frameworks 5.85 and later).
+# The app opens its Send dialog with the selected files (%F) and sends nothing
+# before Send. application/octet-stream matches every file and no folder.
+[Desktop Entry]
+Type=Service
+MimeType=application/octet-stream;
+Actions=sendWithKeibiDrop;
+X-KDE-Priority=TopLevel
+
+[Desktop Action sendWithKeibiDrop]
+Name=Send with KeibiDrop
+Icon=keibidrop
+Exec=keibidrop --send %F

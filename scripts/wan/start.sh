@@ -4,10 +4,10 @@ set -e
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 KD="$ROOT/kd"
-SSH_KEY="${WAN_SSH_KEY:-$HOME/.ssh/id_rsa_rent}"
-SERVER="${WAN_SERVER:-root@185.104.181.40}"
+SSH_KEY="${WAN_SSH_KEY:?set WAN_SSH_KEY to the SSH key file for the WAN server}"
+SERVER="${WAN_SERVER:?set WAN_SERVER to user@host of the WAN server}"
 RELAY="${WAN_RELAY:-https://keibidroprelay.keibisoft.com/}"
-BRIDGE="${WAN_BRIDGE:-185.104.181.40:26600}"
+BRIDGE="${WAN_BRIDGE:?set WAN_BRIDGE to host:port of the bridge}"
 
 ssh_cmd() { ssh -i "$SSH_KEY" -o ConnectTimeout=10 "$SERVER" "$@"; }
 alice() { KD_SOCKET=/tmp/kd-alice.sock "$KD" "$@"; }

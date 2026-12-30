@@ -1,5 +1,5 @@
 import { ScrollView, TextEdit, LineEdit } from "std-widgets.slint";
-import { Theme, Backdrop, Background, Box, BoxKind, Rule, Icons, Label, Glass, GlassKind, GlassButton, Icon, IconButton, ProgressRing, Spinner, TextStyle } from "theme.slint";
+import { Theme, Backdrop, Background, Box, BoxKind, Rule, Icons, Label, SelectableLabel, Glass, GlassKind, GlassButton, Icon, IconButton, ProgressRing, Spinner, TextStyle } from "theme.slint";
 
 // Rust fills it with the blurred window behind an overlay.
 export { Backdrop, Theme } from "theme.slint";
@@ -95,6 +95,7 @@ component Field inherits Box {
     in property <bool> read-only;
     in property <length> button-width: 195.35px;
     callback accepted;
+    callback edited;
 
     kind: BoxKind.field;
     height: Theme.field-height;
@@ -123,6 +124,7 @@ component Field inherits Box {
             single-line: true;
             text <=> root.text;
             accepted => { root.accepted(); }
+            edited => { root.edited(); }
         }
     }
     Rectangle {
@@ -130,6 +132,56 @@ component Field inherits Box {
         width: root.button-width;
         height: root.height;
         @children
+    }
+}
+
+// A field that carries its name: "Your name | Kai's laptop". hint stands where
+// the text goes while there is none.
+component NamedField inherits Box {
+    in property <string> name;
+    in property <string> hint;
+    in-out property <string> text;
+    callback accepted;
+    callback edited;
+
+    kind: BoxKind.field;
+    height: Theme.field-height;
+
+    name-label := Label {
+        x: 14px;
+        height: root.height;
+        silent: true;
+        style: Theme.card-line;
+        color: Theme.muted;
+        text: root.name;
+    }
+    Rectangle {
+        x: name-label.x + name-label.preferred-width + 10px;
+        width: root.width - self.x - 12px;
+        height: root.height;
+        clip: true;
+        if root.text == "" && !input.has-focus: Label {
+            width: parent.width;
+            height: parent.height;
+            silent: true;
+            style: Theme.card-line;
+            color: Theme.fainter;
+            overflow: elide;
+            text: root.hint;
+        }
+        input := TextInput {
+            width: parent.width;
+            height: parent.height;
+            accessible-label: root.name;
+            font-size: Theme.field-text.size;
+            font-weight: Theme.field-text.weight;
+            color: Theme.text;
+            vertical-alignment: center;
+            single-line: true;
+            text <=> root.text;
+            accepted => { root.accepted(); }
+            edited => { root.edited(); }
+        }
     }
 }
 
@@ -1404,9 +1456,42 @@ export component MainWindow inherits Window {
     in property<string> connection_mode: ""; // "lan", "direct", "bridge", "direct-out" (our reads direct), "direct-in" (the peer's reads direct)
     // Toast message (brief feedback shown at bottom-center, auto-hides)
     in-out property<string> toast_message: "";
+    // A click on the toast: Rust copies its text (main.rs toast_copy_text).
+    callback toast_clicked();
+    // A tray icon exists: the header X hides the window instead of quitting.
+    in property<bool> tray_present: false;
     // Peer code feedback: set by Rust after KD_AddPeerFingerprint
     in-out property<bool> peer_code_added: false;
     in-out property<bool> peer_code_error: false;
+    // The line under Friend's Code when the engine said something specific:
+    // its own sentence for a code it refused, the name and the safety words
+    // for an invite. Empty keeps the stock lines.
+    in-out property<string> peer_code_hint: "";
+    // The inviter behind the code in the field when it is an invite link or
+    // a typed code: Connect then answers the invite instead of dialing.
+    in-out property<string> join_fp: "";
+    // The code came from a link the OS opened; the app never connects by
+    // itself.
+    in-out property<bool> join_from_link: false;
+    // A link that arrived during a session, applied after the disconnect.
+    in-out property<string> join_pending_link: "";
+    // The request card's Accept or Decline: the kind ("request" or "offer"),
+    // the key (a device's code or an offer id), yes or no (main.rs answer).
+    callback answer_request(string, string, bool);
+    // The request card: the oldest request or file offer that waits for an
+    // answer (lib.rs show_request); kind "" hides it.
+    in property<string> request_kind: "";
+    in property<string> request_key: "";
+    in property<string> request_title: "";
+    in property<string> request_body: "";
+    // Why an accept did not go through, such as another friend's session.
+    in-out property<string> request_note: "";
+    // An answer is on its way: the buttons wait for its result.
+    in-out property<bool> request_busy: false;
+    // The header X hides the card until that request no longer waits.
+    callback request_set_aside(string, string);
+    // Quit: the tray menu, or the header X when there is no tray icon.
+    callback quit_app();
     in property<string> connect_status: "";
     // Live session state from the engine, polled every second: the state for
     // logic, the sentence for people, the rate. Same words as kd status.
@@ -1422,6 +1507,24 @@ export component MainWindow inherits Window {
     // Newer released version, set by Rust when the update check finds one
     in property<string> update_available: "";
     callback open_update_page();
+    // When the release has no download for this platform, the one-line hint
+    // (brew, apt, snap, winget) shown on the chip's click.
+    in property<string> update_hint: "";
+    // "Check now" in Settings: the check runs again, ignoring the day's cache.
+    callback check_update_now();
+    // True on Windows: the WinFsp notice line on the Settings card (its
+    // licence asks for it) and its link.
+    in property<bool> windows: false;
+    callback open_winfsp_page();
+    // "Send with KeibiDrop": the queued names and the friend to pick, behind
+    // send_enabled. The dialog never sends by itself; Send calls the engine
+    // with the picked friend.
+    in property<bool> send_enabled: true;
+    in-out property<bool> send_visible: false;
+    in-out property<[string]> send_names: [];
+    in-out property<int> send_selected: -1;
+    callback send_confirm(string); // the friend's name
+    callback send_cancel();
     // FUSE mode toggle (can be changed before connecting)
     // The browser build (KeibiDropWeb web/slint-ui) sets it: no Local mode,
     // Teleport, auto-connect, log files or desktop settings there.
@@ -1457,6 +1560,26 @@ export component MainWindow inherits Window {
     callback add_peer_code();
     callback copy_my_code();
     callback copy_invite_link(); // one page that carries the download and this code
+    // The new view connects with one code: a plain layout until the 0.6.0
+    // frames exist. The engine makes the invite, keeps the one that is open and
+    // waits for the answer; the screen only shows it. The old view has the 0.5
+    // screens only. The chip by the version line switches them, to compare.
+    in-out property<bool> new_view: true;
+    in property<bool> view_switch: false;
+    in-out property<string> your_name: "";
+    in-out property<bool> add_own_device: false;
+    in-out property<string> add_for: ""; // who the invite is for, kept on this device
+    in property<string> add_id: "";      // the open invite, "" for none
+    in property<string> add_form: "";    // "link" or "code"
+    in property<string> add_text: "";    // the code or the link itself
+    in property<string> add_expires: "";
+    in property<bool> add_busy: false;
+    callback your_name_accepted();
+    callback add_make(string, bool); // form "link" or "code", own device
+    callback add_for_edited();
+    callback add_copy();
+    callback add_cancel();
+    callback peer_code_edited();
     callback create_room_pressed();
     callback join_room_pressed();
     callback connect_pressed();
@@ -1521,6 +1644,9 @@ export component MainWindow inherits Window {
     // the config key; KD_ResetSettings puts them back to their defaults).
     in-out property<bool> cfg_strict_mode: false;
     in-out property<bool> cfg_update_check: true;
+    // Start at login: the OS entry is the state (main.rs login_item).
+    in-out property<bool> cfg_login_item: false;
+    callback login_item_toggled(bool);
     in-out property<string> cfg_read_ahead_window_mb: "64";
     in-out property<string> cfg_prefetch_auto_mb: "0";
     in-out property<bool> cfg_prefetch_on_open: false;
@@ -1603,7 +1729,7 @@ export component MainWindow inherits Window {
     // capturing is true, with the header and the overlay hidden, and blurs
     // it off the UI thread (lib.rs install_backdrop).
     out property<bool> overlay_open: root.help_visible || root.settings_visible || root.feedback_visible
-        || root.save_contact_visible || root.fuse_offer_visible;
+        || root.save_contact_visible || root.fuse_offer_visible || root.request_kind != "";
     in-out property<bool> capturing: false;
     callback capture_backdrop();
     changed overlay_open => {
@@ -1661,6 +1787,9 @@ export component MainWindow inherits Window {
         }
         if (root.fuse_offer_visible) {
             root.fuse_offer_declined();
+        }
+        if (root.request_kind != "") {
+            root.request_set_aside(root.request_kind, root.request_key);
         }
     }
     function menu_pick(id: string) {
@@ -1743,12 +1872,16 @@ export component MainWindow inherits Window {
         // connecting, the last nearby device (four show), the hint, or Connect.
         property <length> devices-end: root.discovered_peers.length == 0 ? 412px
             : 420px + min(4, root.discovered_peers.length) * 50px - 11px;
-        property <length> notes-y: self.connecting ? self.cancel-y + Theme.button-height + 8px
+        property <length> notes-y: self.one-code ? 381px : self.connecting ? self.cancel-y + Theme.button-height + 8px
             : root.local_mode ? self.devices-end + 8px
             : root.peer_code_added ? 448px : 428px;
         opacity: alpha;
         animate opacity { duration: 300ms; easing: ease-out; }
         init => { alpha = 1.0; }
+        // One code connects both: not on the local network, and not with the
+        // temporary code of incognito, which no invite can carry.
+        property <bool> one-code: root.new_view && !root.web && !root.local_mode && !root.incognito_mode
+            && root.engine_error == "";
 
         // An open overlay shows its own title over the blur.
         if !root.overlay_open: Label {
@@ -1767,15 +1900,195 @@ export component MainWindow inherits Window {
             height: 30px;
             horizontal-alignment: center;
             style: Theme.subtitle;
-            text: "Exchange fingerprints to establish a secure connection";
+            text: parent.one-code ? "One of you sends a code or a link, the other one enters it"
+                : "Exchange fingerprints to establish a secure connection";
         }
 
-        Badge { x: 175px; y: 201px; number: 1; }
-        Badge { x: 175px; y: 352px; number: 2; }
+        // The new view's first card: the invite, to make or to send again.
+        if self.one-code: Box {
+            x: 240.03px;
+            y: 200.89px;
+            width: 528.12px;
+            height: 158px;
+            property <length> left: 26.95px;
+            property <bool> open: root.add_id != "";
+
+            Label {
+                x: parent.left;
+                y: 16px;
+                height: 19px;
+                style: Theme.card-heading;
+                color: Theme.text-strong;
+                text: "Invite someone";
+            }
+            NamedField {
+                x: parent.left;
+                y: 44px;
+                width: 232.7px;
+                name: "Your name";
+                hint: "Your friend sees it";
+                text <=> root.your_name;
+                accepted => { root.your_name_accepted(); }
+            }
+            NamedField {
+                x: parent.left + 244.67px;
+                y: 44px;
+                width: 232.7px;
+                name: "For whom?";
+                hint: "Only you see it";
+                text <=> root.add_for;
+                edited => { root.add_for_edited(); }
+            }
+
+            if !self.open: PillButton {
+                x: parent.left;
+                y: 91px;
+                text: "Show code";
+                enabled: !root.add_busy && root.room_action == 0;
+                clicked => { root.add_make("code", root.add_own_device); }
+            }
+            if !self.open: PillButton {
+                x: parent.left + 173px;
+                y: 91px;
+                text: "Copy link";
+                enabled: !root.add_busy && root.room_action == 0;
+                clicked => { root.add_make("link", root.add_own_device); }
+            }
+            if !self.open: ToggleRow {
+                x: parent.left + 352px;
+                y: 101px;
+                width: 125px;
+                text: "Own device";
+                checked <=> root.add_own_device;
+            }
+
+            if self.open: Label {
+                x: parent.left;
+                y: 91px;
+                width: 230px;
+                height: Theme.button-height;
+                overflow: elide;
+                accessible-role: text;
+                accessible-label: root.add_form == "code" ? "Your invite code" : "Your invite link";
+                accessible-value: root.add_text;
+                style: root.add_form == "code" ? Theme.title-wide : Theme.field-text;
+                color: Theme.text-strong;
+                text: root.add_text;
+            }
+            if self.open: PillButton {
+                x: parent.left + 239px;
+                y: 91px;
+                width: 113px;
+                text: root.add_form == "code" ? "Copy code" : "Copy link";
+                clicked => { root.add_copy(); }
+            }
+            if self.open: PillButton {
+                x: parent.left + 364px;
+                y: 91px;
+                width: 113px;
+                plain: true;
+                text: "Cancel invite";
+                clicked => { root.add_cancel(); }
+            }
+            Label {
+                x: parent.left;
+                y: 136px;
+                width: 477.37px;
+                height: 13px;
+                overflow: elide;
+                style: Theme.card-note;
+                color: Theme.faint;
+                text: parent.open ? "Open until " + root.add_expires + ", for one person. Cancel it to invite somebody else."
+                    : root.add_own_device ? "Both devices are yours: they find each other from then on."
+                    : "A code lasts ten minutes, a link seven days. Each works once.";
+            }
+        }
+
+        // Its second card: what the friend sent, then Connect in the same place.
+        if self.one-code: Box {
+            x: 240.03px;
+            y: 370.89px;
+            width: 528.12px;
+            height: 116px;
+            property <length> left: 26.95px;
+            property <bool> connecting: root.room_action != 0;
+            // An invite connects by one answer. A long code needs the friend too.
+            property <bool> long-code: root.peer_code_added && root.join_fp == "";
+
+            Label {
+                x: parent.left;
+                y: 16px;
+                height: 19px;
+                style: Theme.card-heading;
+                color: Theme.text-strong;
+                text: "Join with a code or a link";
+            }
+            join-text := Field {
+                x: parent.left;
+                y: 44px;
+                width: 352px;
+                button-width: 0px;
+                read-only: parent.connecting;
+                text <=> root.peer_code;
+                edited => { root.peer_code_edited(); }
+                accepted => { root.connect_pressed(); }
+            }
+            PillButton {
+                x: parent.left + 364px;
+                y: 43px;
+                width: 113px;
+                plain: parent.connecting;
+                enabled: parent.connecting ? root.room_action != 3 : root.next_enabled && root.peer_code != "";
+                text: parent.connecting ? "Cancel" : root.peer_code_added ? "Connect" : "Join";
+                clicked => {
+                    if (root.room_action != 0) {
+                        root.cancel_connect_pressed();
+                    } else {
+                        root.connect_pressed();
+                    }
+                }
+            }
+            // Two lines: who it is, the safety words, or what went wrong. The
+            // friend accepts only if this screen shows their words.
+            Label {
+                x: parent.left;
+                y: 85px;
+                width: 477.37px;
+                height: 29px;
+                wrap: word-wrap;
+                overflow: elide;
+                vertical-alignment: top;
+                style: Theme.card-line;
+                color: root.peer_code_error ? Theme.error : root.peer_code_added ? Theme.accent : Theme.muted;
+                text: root.room_action == 3 ? "Disconnecting..."
+                    : parent.connecting && root.join_fp != "" ? "Waiting for your friend to press Accept.\n" + root.peer_code_hint
+                    : parent.connecting ? (root.connect_status != "" ? root.connect_status : "Connecting...")
+                    : root.peer_code_hint + (parent.long-code ? " You both press Connect." : "");
+            }
+        }
+
+        // 0.5 knows only the long codes, and both people need the other's.
+        if self.one-code: Label {
+            x: 267px;
+            y: 494px;
+            height: 20px;
+            style: Theme.card-note;
+            color: Theme.faint;
+            text: "Friend on KeibiDrop 0.5? Send your long code and enter theirs above.";
+        }
+        if self.one-code: LinkChip {
+            x: 768.15px - 24px - self.width;
+            y: 494px;
+            text: "Copy my long code";
+            clicked => { root.copy_my_code(); }
+        }
+
+        if !self.one-code: Badge { x: 175px; y: 201px; number: 1; }
+        if !self.one-code: Badge { x: 175px; y: 352px; number: 2; }
 
         // Card 1: the friend's code. Its second line is the hint, or what
         // became of the code.
-        Box {
+        if !self.one-code: Box {
             x: 240.03px;
             y: 200.89px;
             width: 528.12px;
@@ -1794,8 +2107,14 @@ export component MainWindow inherits Window {
                 y: 43.61px;
                 height: 13px;
                 style: Theme.card-line;
+                width: 477.37px;
+                overflow: elide;
                 color: root.peer_code_error ? Theme.error : root.peer_code_added ? Theme.accent : Theme.muted;
-                text: root.peer_code_error ? "Invalid code. Check that you copied the full code from your friend."
+                // In Local mode the field takes an address, not a code.
+                text: root.peer_code_hint != "" ? root.peer_code_hint
+                    : root.peer_code_error && root.local_mode ? "Invalid address. Check the address shown on your friend's screen."
+                    : root.peer_code_error ? "Invalid code. Check that you copied the full code from your friend."
+                    : root.peer_code_added && root.local_mode ? "Friend's address added"
                     : root.peer_code_added ? "Friend's code added"
                     : root.local_mode ? "" : "Paste the code your friend sent you";
             }
@@ -1814,7 +2133,7 @@ export component MainWindow inherits Window {
         }
 
         // Card 2: Your Code, or what stopped the engine, in its place
-        if root.engine_error == "": Box {
+        if root.engine_error == "" && !self.one-code: Box {
             x: 240.03px;
             y: 351.55px;
             width: 528.12px;
@@ -1842,7 +2161,7 @@ export component MainWindow inherits Window {
                 width: 477.37px;
                 read-only: true;
                 text: root.local_mode
-                    ? (root.local_address != "" ? root.local_address : "No link-local address")
+                    ? (root.local_address != "" ? root.local_address : "No local network address found")
                     : root.my_code;
                 FieldAction {
                     width: root.local_mode ? code-field.button-width : 98px;
@@ -1852,7 +2171,7 @@ export component MainWindow inherits Window {
                     accessible-label: "Copy my code";
                     clicked => { root.copy_my_code(); }
                 }
-                // The invite link carries this code to the other person.
+                // Copies a link that carries this code.
                 if !root.local_mode: FieldAction {
                     x: 100px;
                     width: code-field.button-width - 100px;
@@ -1990,8 +2309,9 @@ export component MainWindow inherits Window {
             }
         }
 
-        // Connect button (role determined by fingerprint tiebreaker)
-        if !root.local_mode: PillButton {
+        // Connect button (role determined by fingerprint tiebreaker). The new
+        // view has it, the countdown and Cancel in its second card.
+        if !root.local_mode && !self.one-code: PillButton {
             x: parent.right-x;
             y: 381px;
             width: 201px;
@@ -2001,7 +2321,7 @@ export component MainWindow inherits Window {
             enabled: root.room_action == 0 && root.next_enabled && (root.peer_code_added || root.peer_code != "");
             clicked => { root.connect_pressed() }
         }
-        if !root.local_mode && root.room_action == 0 && root.peer_code_added: Label {
+        if !root.local_mode && !self.one-code && root.room_action == 0 && root.peer_code_added && root.join_fp == "": Label {
             x: parent.right-x;
             y: 428px;
             height: 12px;
@@ -2011,7 +2331,7 @@ export component MainWindow inherits Window {
         }
 
         // While connecting: the countdown, what is missing, and Cancel.
-        if root.room_action != 0: Label {
+        if root.room_action != 0 && !self.one-code: Label {
             x: root.local_mode ? 829px : parent.right-x;
             y: root.local_mode ? 399.5px : 428px;
             width: 201px;
@@ -2021,7 +2341,7 @@ export component MainWindow inherits Window {
             text: root.connect_status != "" ? root.connect_status : "Connecting...";
         }
         // Waiting for the other side: name what is missing rather than spinning.
-        if !root.local_mode && root.room_action != 0: Label {
+        if !root.local_mode && root.room_action != 0 && !self.one-code: Label {
             x: parent.right-x;
             y: 446px;
             width: 201px;
@@ -2031,7 +2351,7 @@ export component MainWindow inherits Window {
             color: Theme.faint;
             text: "Waiting for the other side. They need your code too.";
         }
-        if root.room_action != 0: PillButton {
+        if root.room_action != 0 && !self.one-code: PillButton {
             x: parent.right-x;
             y: parent.cancel-y;
             width: 201px;
@@ -2095,7 +2415,8 @@ export component MainWindow inherits Window {
         }
 
         // Status and errors, under the right column.
-        if root.error_message != "": Label {
+        // The new view's second card says what is wrong with a code itself.
+        if root.error_message != "" && !(self.one-code && root.error_message == root.peer_code_hint): SelectableLabel {
             x: parent.right-x;
             y: parent.notes-y;
             width: 201px;
@@ -2499,7 +2820,7 @@ export component MainWindow inherits Window {
             y: 0;
             width: settings.card-width;
             height: settings.card-height;
-            content-height: settings.advanced ? 1160px : 740px;
+            content-height: (settings.advanced ? 1160px : 740px) + (root.windows ? 30px : 0px);
 
         Label { x: 20px; y: 16px; height: 20px; style: Theme.heading-medium; text: "Settings"; }
 
@@ -2543,6 +2864,15 @@ export component MainWindow inherits Window {
                 }
             }
             Label { x: 48px; height: 24px; style: Theme.switch-label; color: Theme.switch-ink; text: "Encrypt identity with a passphrase"; }
+            // Start at login shares the row; it is off until turned on.
+            ToggleSwitch {
+                x: 290px;
+                y: 2px;
+                accessible-label: "Start at login";
+                checked <=> root.cfg_login_item;
+                toggled(val) => { root.login_item_toggled(val); }
+            }
+            Label { x: 338px; height: 24px; style: Theme.switch-label; color: Theme.switch-ink; text: "Start at login"; }
         }
 
         // Share read only
@@ -2669,6 +2999,24 @@ export component MainWindow inherits Window {
             }
             Label { x: 160px; height: 26px; style: Theme.small; color: Theme.faint; text: "The defaults suit most people."; }
         }
+
+        // Windows only: WinFsp's licence (its FLOSS exception) asks for this
+        // notice in the user interface; the line sits after the last row.
+        if root.windows: Rectangle {
+            x: 20px;
+            y: settings.advanced ? 1160px : 740px;
+            width: parent.width - 40px;
+            height: 26px;
+            Label { x: 0; height: 26px; style: Theme.small; color: Theme.faint; silent: true; text: "Teleport uses WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos"; }
+            SmallOutlineButton {
+                x: parent.width - 70px;
+                y: 0;
+                width: 70px;
+                text: "WinFsp";
+                accessible-label: "WinFsp notice";
+                clicked => { root.open_winfsp_page(); }
+            }
+        }
         if settings.advanced: Rectangle {
             x: 20px;
             y: 742px;
@@ -2697,10 +3045,17 @@ export component MainWindow inherits Window {
                 checked <=> root.cfg_strict_mode;
                 toggled(v) => { root.setting_changed("strict_mode", v ? "true" : "false"); }
             }
+            SmallOutlineButton {
+                x: parent.width - 96px;
+                y: 92px;
+                width: 96px;
+                text: "Check now";
+                clicked => { root.check_update_now(); }
+            }
             SettingSwitch {
                 x: 0;
                 y: 92px;
-                width: parent.width;
+                width: parent.width - 104px;
                 text: "Check for updates";
                 tip: "At start, ask keibidrop.com for the newest version number and show a notice when this one is older. One small request that carries nothing about you, and no effect on transfers. Turn it off on a computer that must not call out. Default: on. Takes effect at the next start.";
                 checked <=> root.cfg_update_check;
@@ -3123,6 +3478,72 @@ export component MainWindow inherits Window {
         }
     }
 
+    // A request or a file offer that waits for an answer. A click outside
+    // leaves it: only Accept or Decline answers.
+    if root.request_kind != "": request-card := Overlay {
+        visible: !root.capturing;
+        card-width: 380px;
+        card-height: 190px;
+        card-x: (root.width - 380px) / 2;
+        card-y: (root.height - 190px) / 2;
+        dismiss => { }
+
+        Label {
+            x: 20px;
+            y: 16px;
+            width: request-card.card-width - 40px;
+            height: 20px;
+            overflow: elide;
+            style: Theme.heading-medium;
+            text: root.request_title;
+        }
+        Label {
+            x: 20px;
+            y: 50px;
+            width: request-card.card-width - 40px;
+            wrap: word-wrap;
+            vertical-alignment: top;
+            style: Theme.label;
+            color: Theme.text-soft;
+            text: root.request_body;
+        }
+        if root.request_note != "": Label {
+            x: 20px;
+            y: 116px;
+            width: request-card.card-width - 40px;
+            height: 14px;
+            overflow: elide;
+            style: Theme.small;
+            color: Theme.error;
+            text: root.request_note;
+        }
+
+        PillButton {
+            x: 20px;
+            y: 138px;
+            width: Theme.dialog-button-width;
+            text: "Accept";
+            enabled: !root.request_busy;
+            clicked => {
+                root.request_busy = true;
+                root.request_note = "";
+                root.answer_request(root.request_kind, root.request_key, true);
+            }
+        }
+        PillButton {
+            x: 30px + self.width;
+            y: 138px;
+            width: Theme.dialog-button-width;
+            plain: true;
+            text: "Decline";
+            enabled: !root.request_busy;
+            clicked => {
+                root.request_busy = true;
+                root.answer_request(root.request_kind, root.request_key, false);
+            }
+        }
+    }
+
     // ============ GLOBAL: header, drawn above the overlays ============
 
     KeibiDropLogo {
@@ -3194,7 +3615,8 @@ export component MainWindow inherits Window {
             line: 1px;
             rest-ink: Theme.text;
             hover-ink: Theme.link;
-            accessible-label: root.overlay_open ? "Close" : "Quit";
+            // With a tray icon the X hides the window and KeibiDrop goes on.
+            accessible-label: root.overlay_open ? "Close" : root.tray_present ? "Close window" : "Quit";
             clicked => { root.close_or_quit(); }
         }
     }
@@ -3223,6 +3645,85 @@ export component MainWindow inherits Window {
 
     // Toast notification (bottom-center, all screens)
     // At least 280 wide, wider when the message needs it.
+    // Send with KeibiDrop: the queued names, the friends, Send and Cancel.
+    // Children measure from send-dialog.card-width and card-height: `parent` of
+    // an Overlay child is the whole window.
+    if root.send_visible && root.send_enabled: send-dialog := Overlay {
+        heading: "Send with KeibiDrop";
+        subheading: root.send_names.length == 1 ? "1 file queued" : root.send_names.length + " files queued";
+        card-x: (root.width - self.card-width) / 2;
+        dismiss => { root.send_cancel(); }
+
+        Label { x: 24px; y: 20px; height: 20px; style: Theme.small; color: Theme.muted; silent: true; text: "Files"; }
+        for name[i] in root.send_names: Label {
+            x: 24px;
+            y: 44px + i * 20px;
+            width: send-dialog.card-width - 48px;
+            height: 20px;
+            visible: i < 5;
+            overflow: elide;
+            style: Theme.caption;
+            color: Theme.text-strong;
+            accessible-role: text;
+            accessible-label: name;
+            text: name;
+        }
+        if root.send_names.length > 5: Label {
+            x: 24px; y: 144px; height: 20px; style: Theme.small; color: Theme.muted; silent: true;
+            text: "and " + (root.send_names.length - 5) + " more";
+        }
+
+        Label { x: 24px; y: 174px; height: 20px; style: Theme.small; color: Theme.muted; silent: true; text: root.contacts.length == 0 ? "No friends saved yet. Add a friend first, then send." : "Send to"; }
+        for c[i] in root.contacts: Rectangle {
+            x: 24px;
+            y: 198px + i * 32px;
+            width: send-dialog.card-width - 48px;
+            height: 28px;
+            visible: i < 4;
+            border-radius: Theme.radius;
+            background: root.send_selected == i ? Theme.accent : (row-touch.has-hover ? #ffffff14 : transparent);
+            accessible-role: button;
+            accessible-label: "Send to " + c.name;
+            accessible-action-default => { root.send_selected = i; }
+            Label {
+                x: 12px;
+                height: parent.height;
+                width: parent.width - 24px;
+                overflow: elide;
+                silent: true;
+                style: Theme.caption;
+                color: root.send_selected == i ? Theme.text : Theme.text-strong;
+                text: c.name;
+            }
+            row-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.send_selected = i; }
+            }
+        }
+
+        PillButton {
+            x: send-dialog.card-width - 24px - 161px;
+            y: send-dialog.card-height - 24px - self.height;
+            text: "Send";
+            accessible-label: "Send files";
+            enabled: root.send_selected >= 0 && root.send_selected < root.contacts.length;
+            clicked => {
+                if (root.send_selected >= 0 && root.send_selected < root.contacts.length) {
+                    root.send_confirm(root.contacts[root.send_selected].name);
+                }
+            }
+        }
+        OutlineButton {
+            x: 24px;
+            y: send-dialog.card-height - 24px - self.height;
+            text: "Cancel";
+            accessible-role: button;
+            accessible-label: "Cancel send";
+            accessible-action-default => { root.send_cancel(); }
+            clicked => { root.send_cancel(); }
+        }
+    }
+
     if root.toast_message != "": Box {
         kind: BoxKind.panel;
         x: (parent.width - self.width) / 2;
@@ -3239,6 +3740,15 @@ export component MainWindow inherits Window {
             color: Theme.text;
             text: root.toast_message;
         }
+
+        // A click copies the toast's text, so a long error can be pasted into
+        // a report. No look of its own.
+        TouchArea {
+            accessible-role: button;
+            accessible-label: "Copy this message";
+            accessible-action-default => { root.toast_clicked(); }
+            clicked => { root.toast_clicked(); }
+        }
     }
 
     // Version text, bottom right inside the box (all screens)
@@ -3248,6 +3758,19 @@ export component MainWindow inherits Window {
         style: Theme.chip;
         color: Theme.fainter;
         text: root.version_text;
+    }
+
+    // Old view or new view, left of the version text (all screens). Only when
+    // KEIBIDROP_VIEW is set: a release has one view.
+    if root.view_switch: Chip {
+        x: version-line.x - self.width - 10px;
+        y: version-line.y + (version-line.height - self.height) / 2;
+        clickable: true;
+        text: root.new_view ? "Show the old view" : "Show the new view";
+        accessible-role: button;
+        accessible-label: "Switch between the old view and the new view";
+        accessible-action-default => { self.clicked(); }
+        clicked => { root.new_view = !root.new_view; }
     }
 
     // Update offer, bottom left inside the box (all screens), set when a newer

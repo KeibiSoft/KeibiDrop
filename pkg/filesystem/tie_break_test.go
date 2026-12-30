@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	winfuse "github.com/winfsp/cgofuse/fuse"
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 
 	"github.com/stretchr/testify/require"
 )

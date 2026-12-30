@@ -39,6 +39,10 @@ service KeibiService {
 
   // Connection health monitoring for auto-reconnection.
   rpc Heartbeat (HeartbeatRequest) returns (HeartbeatResponse);
+
+  // Since 0.6.0: one card for the files a friend just announced, pulled into
+  // the inbox on accept. A receiver without this RPC answers Unimplemented.
+  rpc TransferOffer (TransferOfferRequest) returns (TransferOfferResponse);
 }
 
 // ========== MESSAGE DEFINITIONS ==========
@@ -84,6 +88,15 @@ message ReadResponse {
   uint64 offset = 2;           // For delta sync: offset where this chunk applies.
   bool is_delta = 3;           // True if this is a delta chunk (not full file).
   uint64 total_size = 4;       // Total file size (for prefetch completion).
+  repeated Frame frames = 5;   // Packed form of data, one frame per 512 KiB chunk. Unused until both peers advertise a codec.
+}
+
+// Frame is one 512 KiB chunk packed for the wire. codec: 0 raw, 1 zstd level 1,
+// 2 deflate level 1, 3 zero run (no data). raw_size is at most one chunk.
+message Frame {
+  uint32 codec = 1;
+  uint32 raw_size = 2;
+  bytes data = 3;
 }
 
 message StreamFileRequest {
@@ -95,6 +108,7 @@ message StreamFileResponse {
   bytes data = 1;
   uint64 offset = 2;      // Byte offset where this chunk belongs.
   uint64 total_size = 3;  // Total file size (sent with every chunk for progress).
+  repeated Frame frames = 4;  // Packed form of data; see Frame.
 }
 
 message GetChunkHashesRequest {
@@ -112,6 +126,10 @@ message GetChunkHashesResponse {
 message ReadBatchRequest {
   repeated string paths = 1;  // Ordered; the server streams in this order.
   uint64 max_bytes = 2;       // Soft budget: the current file finishes, no new file starts past it.
+  // Per file: at most this many bytes from offset 0 (a head), and file_done on
+  // the last of them. 0 sends whole files. A peer that predates it sends whole
+  // files; the caller keeps what it asked for.
+  uint64 max_file_bytes = 3;
 }
 
 message ReadBatchResponse {
@@ -121,6 +139,7 @@ message ReadBatchResponse {
   uint64 total_size = 4;  // Size of this file, sent with every frame.
   bool file_done = 5;     // Last frame for this path.
   uint32 err_code = 6;    // Nonzero: skip this file (1 = not found, 2 = read error).
+  repeated Frame frames = 7;  // Packed form of data; see Frame.
 }
 
 message FsyncRequest {
@@ -192,6 +211,20 @@ message Attr {
   uint64 birthTime = 8;
   uint32 flags = 9;
 }
+
+// ========== TRANSFER OFFER (0.6.0) ==========
+
+// TransferOfferRequest follows the ADD_FILE notifies of a send: one card for
+// the whole set instead of one per file.
+message TransferOfferRequest {
+  string id = 1;              // the sender's id for this offer
+  uint32 count = 2;           // entries announced
+  uint64 bytes = 3;           // their total size
+  string note = 4;            // a line from the sender, optional
+  repeated string names = 5;  // the remote names, as announced
+}
+
+message TransferOfferResponse {}
 
 // ========== RE-KEYING ==========
 

@@ -34,7 +34,9 @@ jobs:
   snap:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check that the snap version matches the tag
         env:
@@ -46,17 +48,19 @@ jobs:
             exit 1
           fi
 
-      - uses: snapcore/action-build@v1
+      - uses: snapcore/action-build@3bdaa03e1ba6bf59a65f84a751d943d549a54e79 # v1.3.0
         id: build
 
       - name: Install the snap and run it
+        env:
+          SNAP_FILE: ${{ steps.build.outputs.snap }}
         run: |
-          sudo snap install --dangerous --classic "${{ steps.build.outputs.snap }}"
+          sudo snap install --dangerous --classic "$SNAP_FILE"
           keibidrop.kd version
           keibidrop.kdmcp version
           test -f /var/lib/snapd/desktop/applications/keibidrop_keibidrop.desktop
 
-      - uses: snapcore/action-publish@v1
+      - uses: snapcore/action-publish@214b86e5ca036ead1668c79afb81e550e6c54d40 # v1.2.0
         env:
           SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
         with:

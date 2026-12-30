@@ -250,9 +250,7 @@ func TestQUICControlChannelRatchetsAcrossEpochs(t *testing.T) {
 
 	// Drop the byte threshold so a 2 MiB stream crosses ~32 epochs per direction. Direct
 	// assignment bypasses the env floor; restored after the test (no parallel tests touch these vars).
-	origBytes := session.RekeyBytesThreshold
-	session.RekeyBytesThreshold = 64 << 10
-	t.Cleanup(func() { session.RekeyBytesThreshold = origBytes })
+	testkit.Swap(t, session.RekeyBytesThreshold, 64<<10)
 
 	conn, accepted := quicEchoPair(t, alice, bob)
 	maxRTT := echoStream(t, conn, 2<<20, 16<<10)
@@ -291,9 +289,7 @@ func TestQUICControlChannelStaysEpochZeroWithoutNegotiation(t *testing.T) {
 	require.False(t, bob.UseKeyUpdate())
 
 	// Tiny threshold that WOULD force ratchets if the gate failed open.
-	origBytes := session.RekeyBytesThreshold
-	session.RekeyBytesThreshold = 64 << 10
-	t.Cleanup(func() { session.RekeyBytesThreshold = origBytes })
+	testkit.Swap(t, session.RekeyBytesThreshold, 64<<10)
 
 	conn, accepted := quicEchoPair(t, alice, bob)
 	_ = echoStream(t, conn, 512<<10, 16<<10)
@@ -325,9 +321,7 @@ func (c foldRelayClient) Rekey(_ context.Context, req *bindings.RekeyRequest, _ 
 // out of reach, a plain ratchet is impossible, so an epoch advance proves the fold applied.
 func TestQUICControlChannelFoldCoversQUICLane(t *testing.T) {
 	alice, bob := handshakenSessionPair(t)
-	origBytes := session.RekeyBytesThreshold
-	session.RekeyBytesThreshold = 1 << 62
-	t.Cleanup(func() { session.RekeyBytesThreshold = origBytes })
+	testkit.Swap(t, session.RekeyBytesThreshold, 1<<62)
 
 	conn, accepted := quicEchoPair(t, alice, bob)
 	_ = echoStream(t, conn, 16<<10, 16<<10) // force the accept; epoch-0 baseline
@@ -369,11 +363,9 @@ func TestQUICListenerAcceptHookFires(t *testing.T) {
 	defer c2.Close()
 	fired := 0
 	l := &quicControlListener{
-		Listener:  NewSingleConnListener(c1),
-		key:       make([]byte, 32),
-		suite:     kbc.CipherChaCha20,
-		keyUpdate: true,
-		onAccept:  func() { fired++ },
+		Listener: NewSingleConnListener(c1),
+		keying:   laneKeying{key: make([]byte, 32), suite: kbc.CipherChaCha20, keyUpdate: true},
+		onAccept: func() { fired++ },
 	}
 	got, err := l.Accept()
 	require.NoError(t, err)

@@ -7,7 +7,9 @@
 package tests
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"testing"
@@ -23,6 +25,17 @@ func makeTestPattern(n int) []byte {
 	for i := range b {
 		b[i] = byte(i*7 + i/251)
 	}
+	return b
+}
+
+// incompressibleBytes returns n bytes no codec can shrink, from a seeded
+// stream. A test that compares wire bytes or counts ratchet rotations uses it,
+// as a patterned payload packs small with compression on.
+func incompressibleBytes(seed uint64, n int) []byte {
+	var key [32]byte
+	binary.LittleEndian.PutUint64(key[:], seed)
+	b := make([]byte, n)
+	_, _ = rand.NewChaCha8(key).Read(b)
 	return b
 }
 
@@ -44,7 +57,7 @@ func TestSmallFileWarm_OneReadWarmsDirectory(t *testing.T) {
 	for i := range smallCount {
 		name := fmt.Sprintf("prefetch_%02d.pf", i)
 		names = append(names, name)
-		content[name] = makeTestPattern(smallSize + i)
+		content[name] = incompressibleBytes(uint64(i), smallSize+i)
 	}
 	largeContent := makeTestPattern(2 * 1024 * 1024)
 

@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"runtime"
 	"testing"
 )
 
@@ -44,4 +45,17 @@ func RandBytes(t testing.TB, n int) []byte {
 	_, err := rand.Read(buf)
 	require.NoError(t, err)
 	return buf
+}
+
+// RequirePerm checks the Unix permission bits of path. Windows has none: Go
+// reports 0666 for a file and 0777 for a directory, and the ACL decides access.
+func RequirePerm(t testing.TB, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	if runtime.GOOS == "windows" {
+		t.Log("Windows: permission bits not checked, the ACL decides access")
+		return
+	}
+	require.Equal(t, want, info.Mode().Perm())
 }

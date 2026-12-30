@@ -8,6 +8,7 @@ package common
 
 import (
 	"errors"
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 	"log/slog"
 	"net"
 	"os"
@@ -22,7 +23,7 @@ var errNoDirectAddress = errors.New("peer advertises no reachable direct address
 
 // preferIPv4 puts the peer's IPv4 first, for a network whose IPv6 is present
 // but broken, where every IPv6 dial waits out DirectDialTimeout first.
-var preferIPv4 = os.Getenv("KEIBIDROP_PREFER_IPV4") == "1"
+var preferIPv4 = seam.New(os.Getenv("KEIBIDROP_PREFER_IPV4") == "1")
 
 // listen4Hint is the IPv4 half of the registration: the address the relay saw
 // this host on and its verdict on the listener there. Nil before a probe
@@ -52,7 +53,7 @@ func (kd *KeibiDrop) peerDialAddrs(port int) []string {
 	if kd.PeerIPv4IP != "" && !kd.peerInbound4Blocked.Load() {
 		v4 = append(v4, net.JoinHostPort(kd.PeerIPv4IP, strconv.Itoa(port)))
 	}
-	if preferIPv4 {
+	if preferIPv4.Load() {
 		return append(v4, v6...)
 	}
 	return append(v6, v4...)
@@ -67,7 +68,7 @@ func (kd *KeibiDrop) peerDialAddrs(port int) []string {
 // tests can shrink them.
 var (
 	directDialAttempts  = 3
-	directDialRetryWait = 500 * time.Millisecond
+	directDialRetryWait = seam.New(500 * time.Millisecond)
 	directDialFastFail  = 2 * time.Second
 )
 
@@ -77,6 +78,11 @@ var (
 // bail-out paths do; after the last failure it is left as it was for the
 // fallback that follows.
 func (kd *KeibiDrop) dialPeerDirect(logger *slog.Logger, addrs []string) error {
+	return kd.dialPeerDirectWithin(logger, addrs, session.DirectDialTimeout)
+}
+
+// dialPeerDirectWithin is dialPeerDirect with each dial bounded by timeout.
+func (kd *KeibiDrop) dialPeerDirectWithin(logger *slog.Logger, addrs []string, timeout time.Duration) error {
 	if len(addrs) == 0 {
 		return errNoDirectAddress
 	}
@@ -90,7 +96,7 @@ func (kd *KeibiDrop) dialPeerDirect(logger *slog.Logger, addrs []string) error {
 			}
 			first = false
 			began := time.Now()
-			if err = session.PerformOutboundHandshake(kd.session, addr); err == nil {
+			if err = session.PerformOutboundHandshakeWithin(kd.session, addr, timeout); err == nil {
 				host, _, _ := net.SplitHostPort(addr)
 				kd.peerDialedIP.Store(host)
 				return nil
@@ -98,7 +104,7 @@ func (kd *KeibiDrop) dialPeerDirect(logger *slog.Logger, addrs []string) error {
 			if time.Since(began) >= directDialFastFail || attempt == directDialAttempts {
 				break // A blocked path, or out of attempts: the next address, if any.
 			}
-			wait := time.Duration(attempt) * directDialRetryWait
+			wait := time.Duration(attempt) * directDialRetryWait.Load()
 			logger.Info("Direct dial failed fast, dialing again", "addr", addr, "attempt", attempt, "in", wait, "error", err)
 			time.Sleep(wait)
 		}

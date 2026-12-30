@@ -27,7 +27,7 @@ import (
 )
 
 // newTestSvc builds a KeibidropServiceImpl backed by AllFileMap and LocalFiles.
-func newTestSvc(t *testing.T, localPath string, trackerKey string) *KeibidropServiceImpl {
+func newTestSvc(t testing.TB, localPath string, trackerKey string) *KeibidropServiceImpl {
 	t.Helper()
 	svc := &KeibidropServiceImpl{
 		Logger:      testkit.DiscardLogger(),

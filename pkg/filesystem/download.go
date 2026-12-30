@@ -76,6 +76,11 @@ const ReadAheadBlock = config.GRPCStreamBuffer // 16 MiB
 // blocks. Read-ahead off (window 0) keeps the plain block fetch.
 const ProbeFetch = 2 * 1024 * 1024
 
+// fillSkipMin is the run of present chunks past which a whole-file fill
+// restarts its push at the next hole. A stopped push can have a stream window
+// in flight and a restart costs a round trip, so a shorter run is received.
+const fillSkipMin = int64(config.GRPCWindowSize)
+
 // SlowFetchNotice is how long one demand fetch may hold a reader before the
 // filesystem reports it through FS.OnSlowFetch. A probe unit lands in well
 // under a second on a lane that is not shared; a wait this long is what the
@@ -113,6 +118,7 @@ type ChunkBitmap struct {
 	mu        sync.RWMutex
 	bits      []uint64
 	hashes    []uint64 // Per-chunk xxh3-64 fingerprints. nil means no fingerprints.
+	stale     []uint64 // Chunks a local write changed: their fingerprint no longer describes the disk. nil until MarkStale.
 	total     int
 	have      int
 	fileSize  int64
@@ -208,11 +214,53 @@ func (b *ChunkBitmap) SetHash(chunkIdx int, h uint64) {
 		b.hashes = make([]uint64, b.total)
 	}
 	b.hashes[chunkIdx] = h
+	if b.stale != nil {
+		b.stale[chunkIdx/64] &^= 1 << uint(chunkIdx%64) // #nosec G115 -- a new fingerprint describes the disk again
+	}
 	b.mu.Unlock()
 }
 
+// MarkStale records that a local write changed the cached chunks covering
+// [offset, offset+size). They stay present, but Hash has no fingerprint for
+// them until SetHash, so no reconcile proves them with the old one.
+func (b *ChunkBitmap) MarkStale(offset int64, size int) {
+	if size <= 0 || offset < 0 {
+		return
+	}
+	cs := int64(b.chunkSize)
+	first, last := int(offset/cs), int((offset+int64(size)-1)/cs)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.hashes == nil {
+		return
+	}
+	if b.stale == nil {
+		b.stale = make([]uint64, len(b.bits))
+	}
+	for c := first; c <= last && c < b.total; c++ {
+		b.stale[c/64] |= 1 << uint(c%64) // #nosec G115
+	}
+}
+
+// staleLocked reports whether chunk c lost its fingerprint to a local write.
+// The caller holds b.mu.
+func (b *ChunkBitmap) staleLocked(c int) bool {
+	return b.stale != nil && b.stale[c/64]&(1<<uint(c%64)) != 0 // #nosec G115
+}
+
+// Stale reports whether chunk c lost its fingerprint to a local write.
+func (b *ChunkBitmap) Stale(c int) bool {
+	if c < 0 || c >= b.total {
+		return false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.staleLocked(c)
+}
+
 // Hash returns the stored fingerprint for a chunk. It returns (0, false) when
-// hashes is nil, the chunk index is out of range, or the chunk is absent.
+// hashes is nil, the chunk index is out of range, the chunk is absent, or a
+// local write left its fingerprint stale (MarkStale).
 // A zero hash value does not mean absent; only the bit and the alloc matter.
 func (b *ChunkBitmap) Hash(chunkIdx int) (uint64, bool) {
 	if chunkIdx < 0 || chunkIdx >= b.total {
@@ -225,7 +273,7 @@ func (b *ChunkBitmap) Hash(chunkIdx int) (uint64, bool) {
 	if b.hashes == nil {
 		return 0, false
 	}
-	if b.bits[word]&(1<<bit) == 0 {
+	if b.bits[word]&(1<<bit) == 0 || b.staleLocked(chunkIdx) {
 		return 0, false
 	}
 	return b.hashes[chunkIdx], true
@@ -246,6 +294,9 @@ func (b *ChunkBitmap) Clear(chunkIdx int) {
 	}
 	if b.hashes != nil {
 		b.hashes[chunkIdx] = 0
+	}
+	if b.stale != nil {
+		b.stale[word] &^= 1 << bit
 	}
 	b.mu.Unlock()
 }
@@ -329,6 +380,25 @@ func (b *ChunkBitmap) FileSize() int64 {
 	return b.fileSize
 }
 
+// resized returns the bitmap of the same copy after its file took a new size.
+// The chunks that stay keep their mark and fingerprint. Those a growth adds are
+// zeros on this disk, so present. The last chunk that was there before and still
+// is has a new length and loses its fingerprint.
+func (b *ChunkBitmap) resized(size int64) *ChunkBitmap {
+	out := NewChunkBitmapWithSize(size, b.chunkSize)
+	for c := range out.total {
+		if c < b.total && !b.Has(c) {
+			continue
+		}
+		out.Set(c)
+		if h, ok := b.Hash(c); ok {
+			out.SetHash(c, h)
+		}
+	}
+	out.MarkStale(min(size, b.fileSize)-1, 1)
+	return out
+}
+
 // BitmapPath returns the .kdbitmap sidecar path for a given file path.
 func BitmapPath(filePath string) string {
 	return filePath + ".kdbitmap"
@@ -388,6 +458,28 @@ type SidecarMeta struct {
 	HeldStamp int64        // HeldMtimeNs: the peer version the present bytes came from
 	EditBase  int64        // EditBaseMtimeNs of the unannounced edit; 0 without one
 	Ledger    *ChunkLedger // the records; nil when the sidecar holds none
+	Friend    FriendTag    // whose file this is a copy of; zero when not noted
+}
+
+// friendTagSize is the length of a FriendTag.
+const friendTagSize = 16
+
+// FriendTag names a friend in terms only this device can read: a keyed hash of
+// the friend's code. The zero tag is no friend in particular: one without a
+// fixed identity (a browser), an incognito session, or a copy from a build that
+// did not note the friend. Such a copy belongs to whoever is connected.
+type FriendTag [friendTagSize]byte
+
+// sidecarFriendMark starts the last field of a v2 sidecar, the FriendTag. A
+// reader that does not know the field stops before it.
+var sidecarFriendMark = [4]byte{'K', 'D', 'F', 'R'}
+
+// sidecarFriend reads the FriendTag that follows the rest of a v2 sidecar.
+func sidecarFriend(rest []byte) (tag FriendTag) {
+	if len(rest) >= len(sidecarFriendMark)+friendTagSize && [4]byte(rest[:4]) == sidecarFriendMark {
+		copy(tag[:], rest[4:])
+	}
+	return tag
 }
 
 // SaveSidecar writes a v2 sidecar: the v1 layout, then the fingerprints, then
@@ -412,7 +504,10 @@ func SaveSidecar(path string, bm *ChunkBitmap, meta *SidecarMeta) error {
 		buf = append(buf, 0)
 	} else {
 		buf = append(buf, 1)
-		for _, h := range bm.hashes {
+		for i, h := range bm.hashes {
+			if bm.staleLocked(i) {
+				h = 0 // a stale fingerprint must not outlive a restart; 0 proves nothing
+			}
 			buf = binary.LittleEndian.AppendUint64(buf, h)
 		}
 	}
@@ -420,8 +515,9 @@ func SaveSidecar(path string, bm *ChunkBitmap, meta *SidecarMeta) error {
 
 	var recs []ChunkRecord
 	var held, base int64
+	var friend FriendTag
 	if meta != nil {
-		held, base = meta.HeldStamp, meta.EditBase
+		held, base, friend = meta.HeldStamp, meta.EditBase, meta.Friend
 		if meta.Ledger != nil {
 			recs = meta.Ledger.Records()
 		}
@@ -432,6 +528,9 @@ func SaveSidecar(path string, bm *ChunkBitmap, meta *SidecarMeta) error {
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(recs))) // #nosec G115
 	for _, r := range recs {
 		buf = appendRecord(buf, r)
+	}
+	if friend != (FriendTag{}) {
+		buf = append(append(buf, sidecarFriendMark[:]...), friend[:]...)
 	}
 	return writeFileAtomic(path, buf)
 }
@@ -459,7 +558,7 @@ func readShared(path string) ([]byte, error) {
 // the ledger (meta is nil for v1). A truncated or mismatched file is an
 // error, never a partial state.
 func LoadSidecar(path string, expectedFileSize int64) (*ChunkBitmap, *SidecarMeta, error) {
-	data, err := readShared(path)
+	data, err := readSidecarFile(path)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -535,6 +634,7 @@ func LoadSidecar(path string, expectedFileSize int64) (*ChunkBitmap, *SidecarMet
 	pos += 24
 	meta := &SidecarMeta{HeldStamp: held, EditBase: base}
 	if nrec == 0 {
+		meta.Friend = sidecarFriend(data[pos:])
 		return bm, meta, nil
 	}
 	if unit != LedgerUnit || nrec != ledgerRecords(fileSize) {
@@ -548,5 +648,6 @@ func LoadSidecar(path string, expectedFileSize int64) (*ChunkBitmap, *SidecarMet
 		l.recs[i] = decodeRecord(data[pos+i*ledgerRecordSize:])
 	}
 	meta.Ledger = l
+	meta.Friend = sidecarFriend(data[pos+nrec*ledgerRecordSize:])
 	return bm, meta, nil
 }

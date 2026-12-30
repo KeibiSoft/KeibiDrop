@@ -5,12 +5,12 @@
 #
 #   gh workflow run chocolatey.yml -f tag=v0.4.6
 #
-# The package downloads the Windows zip from the GitHub release and carries
-# that zip's checksum, so both come from the release here, never from a
-# build artifact, and the download address is checked before the push.
+# The package downloads the Windows installer (setup.exe) from the GitHub
+# release and carries its checksum, so both come from the release here, never
+# from a build artifact, and the download address is checked before the push.
 #
 # Three things are checked before anything reaches the feed: the download
-# address answers, the checksum matches the released zip, and the iconUrl is
+# address answers, the checksum matches the released installer, and the iconUrl is
 # pinned to this version's tag on jsdelivr. The last one exists because a
 # release tagged before a packaging fix builds from the tag's tree and ships
 # the old metadata; the repush above is the cure and this check is the alarm.
@@ -40,9 +40,11 @@ jobs:
     runs-on: windows-latest
     name: Push Chocolatey
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Build the package from the released zip
+      - name: Build the package from the released installer
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -53,14 +55,14 @@ jobs:
             *) echo "::error::the tag must carry the v prefix, got '$TAG'"; exit 1 ;;
           esac
           SEMVER="${TAG#v}"
-          command -v make >/dev/null || choco install make -y
+          command -v make >/dev/null || choco install make --version 4.4.1 -y
           mkdir -p dist
-          ZIP="dist/keibidrop-$SEMVER-windows-amd64.zip"
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "keibidrop-$SEMVER-windows-amd64.zip" -D dist
+          SETUP="dist/keibidrop-$SEMVER-windows-amd64-setup.exe"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "keibidrop-$SEMVER-windows-amd64-setup.exe" -D dist
           ls -l dist
           # The checksum is computed here and handed to make: the Makefile's own
           # shasum step returns nothing on the Windows runner.
-          SHA256=$(sha256sum "$ZIP" | cut -d' ' -f1)
+          SHA256=$(sha256sum "$SETUP" | cut -d' ' -f1)
           make package-choco VERSION="$SEMVER" GOARCH=amd64 SHA256="$SHA256"
           test -f "dist/keibidrop.$SEMVER.nupkg"
           echo "SEMVER=$SEMVER" >> "$GITHUB_ENV"
@@ -69,9 +71,9 @@ jobs:
         shell: bash
         run: |
           SCRIPT=dist/tools/chocolateyinstall.ps1
-          URL=$(grep -o 'https://[^"]*windows-amd64\.zip' "$SCRIPT")
+          URL=$(grep -o 'https://[^"]*windows-amd64-setup\.exe' "$SCRIPT")
           PACKED=$(grep -o "checksum64 *= *'[0-9a-f]*'" "$SCRIPT" | grep -o "[0-9a-f]\{64\}")
-          RELEASED=$(sha256sum "dist/keibidrop-$SEMVER-windows-amd64.zip" | cut -d' ' -f1)
+          RELEASED=$(sha256sum "dist/keibidrop-$SEMVER-windows-amd64-setup.exe" | cut -d' ' -f1)
           echo "url:      $URL"
           echo "packaged: $PACKED"
           echo "released: $RELEASED"
@@ -80,7 +82,7 @@ jobs:
             exit 1
           fi
           if [ -z "$PACKED" ] || [ "$RELEASED" != "$PACKED" ]; then
-            echo "::error::the checksum in the package does not match the zip on the release"
+            echo "::error::the checksum in the package does not match the installer on the release"
             exit 1
           fi
 

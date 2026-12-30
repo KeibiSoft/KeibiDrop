@@ -1,0 +1,4 @@
+# GitHub-hosted runner labels newer than actionlint's built-in list.
+self-hosted-runner:
+  labels:
+    - xcode-27 # the Xcode 27 image with the macOS 27 SDK, Apple silicon (GA 2026-10-15)

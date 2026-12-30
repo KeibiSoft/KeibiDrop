@@ -89,8 +89,8 @@ func TestKeyUpdateBindingBreaksOldPeerInterop(t *testing.T) {
 // A key-update session must force a re-handshake as its ratchet epoch nears the wrap guard, where
 // the ratchet stops advancing; otherwise the epoch pins and forward secrecy stalls.
 func TestSession_NearEpochWrap(t *testing.T) {
-	key := testkit.RandBytes(t, 32)
 	newSess := func(peerKeyUpdate bool) *Session {
+		key := testkit.RandBytes(t, 32)
 		return &Session{
 			PeerSupportsKeyUpdate: peerKeyUpdate,
 			Session: &SessionSockets{

@@ -10,6 +10,7 @@ package common
 
 import (
 	"context"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -50,7 +51,7 @@ func linklessKD(t *testing.T, relay *url.URL, peerFP string, state session.Recon
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	port := pickFreePortPair(t) // The engine refuses a listen port outside the peer range.
-	kd, err := NewKeibiDropWithIP(ctx, roundTestLogger(), false, relay, port, port+1, "", t.TempDir(), false, false, "::1")
+	kd, err := NewKeibiDropWithIP(ctx, testkit.TestLogger(t), false, relay, port, port+1, "", t.TempDir(), false, false, "::1")
 	require.NoError(t, err)
 	kd.BridgeAddr = "127.0.0.1:9"
 	go kd.Run()
@@ -107,6 +108,44 @@ func TestConnect_SupersedesASessionWithNoLink(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A friend says goodbye and comes back at once, as a node does that restarts.
+// The old session needs a moment more to end (grpcDisconnectGraceDelay). In that
+// moment a connect answered "already running" and the friend's knock was dropped,
+// so the friend waited for its whole timeout (2026-12-30).
+func TestConnect_WaitsForTheSessionTheFriendLeft(t *testing.T) {
+	relay, hits := countingRelay(t)
+	peer, _ := rendezvousPair(t)
+	kd := linklessKD(t, relay, peer.OwnFingerprint, session.ReconnectStateConnected)
+	go kd.handleNotifyDisconnect()
+	testkit.Eventually(t, 5*time.Second, time.Millisecond, kd.peerLeaving.Load, "the goodbye")
+	require.True(t, kd.running.Load(), "the old session still ends")
+	require.NoError(t, kd.AddPeerFingerprint(peer.OwnFingerprint))
+
+	done := testkit.Go(kd.Connect)
+	testkit.Eventually(t, 10*time.Second, 5*time.Millisecond, func() bool { return hits.Load() > 0 }, "the fresh connect on the relay")
+	kd.mu.Lock()
+	got := kd.session.ExpectedPeerFingerprint
+	kd.mu.Unlock()
+	require.Equal(t, peer.OwnFingerprint, got, "the friend carries over to the fresh session")
+	kd.CancelPendingConnect()
+	require.NoError(t, testkit.Within(30*time.Second, "the cancelled connect", func() error {
+		require.NotErrorIs(t, done(), ErrAlreadyRunning)
+		return nil
+	}))
+}
+
+func TestKnock_FromTheFriendWhoJustLeftIsARequest(t *testing.T) {
+	kd := busyKD(t, newKnockRelay(t), codeBob, "Alice", codeAlice)
+	inSessionWith(kd, codeAlice)
+	knock := knockBlob{Intent: IntentConnect, SentAt: time.Now().Unix()}
+	kd.handleKnock(codeAlice, knock)
+	require.Empty(t, kd.requests, "in the session with them there is nothing to do")
+
+	kd.peerLeaving.Store(true)
+	kd.handleKnock(codeAlice, knock)
+	require.Contains(t, kd.requests, codeAlice)
 }
 
 // A session with a live link is not superseded: the caller is told it is

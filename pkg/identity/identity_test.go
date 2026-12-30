@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/KeibiSoft/KeibiDrop/internal/atomicfile"
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	kbc "github.com/KeibiSoft/KeibiDrop/pkg/crypto"
 	"github.com/stretchr/testify/require"
@@ -196,10 +197,7 @@ func TestFilePermissions(t *testing.T) {
 	_, err := LoadOrCreate(dir, src)
 	require.NoError(t, err)
 
-	path := filepath.Join(dir, identityFile)
-	info, err := os.Stat(path)
-	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	testkit.RequirePerm(t, filepath.Join(dir, identityFile), 0o600)
 }
 
 func TestSchemaVersionForwardCompat(t *testing.T) {
@@ -229,7 +227,7 @@ func TestSchemaVersionForwardCompat(t *testing.T) {
 		ctAndTag := blob[kbc.NonceSize:]
 
 		path := filepath.Join(dir, identityFile)
-		require.NoError(t, WriteFileAtomic(path, MarshalEnvelope(header, ctAndTag), 0o600))
+		require.NoError(t, atomicfile.Write(path, MarshalEnvelope(header, ctAndTag), 0o600))
 
 		_, err := Load(dir, src)
 		require.ErrorIs(t, err, ErrIdentityNewerSchema)
@@ -255,4 +253,82 @@ func TestKeySubstitution_DifferentMasterKeyFails(t *testing.T) {
 	// Original file must remain in place (no auto-rename).
 	_, statErr := os.Stat(filepath.Join(dirA, identityFile))
 	require.False(t, os.IsNotExist(statErr), "original identity.enc must remain in place (no auto-rename)")
+}
+
+// A file sealed with a passphrase, and one without, name the mismatch.
+func TestLoad_NamesAPassphraseMismatch(t *testing.T) {
+	plain := newTestMasterKeySource(t)
+	protected := &passphraseSource{provider: func() (string, error) { return "correct horse", nil }}
+	for _, tc := range []struct {
+		savedWith, openedWith MasterKeySource
+		want                  error
+	}{
+		{protected, plain, ErrIdentityNeedsPassphrase},
+		{plain, protected, ErrIdentityHasNoPassphrase},
+	} {
+		dir := t.TempDir()
+		_, err := LoadOrCreate(dir, tc.savedWith)
+		require.NoError(t, err)
+		_, err = LoadOrCreate(dir, tc.openedWith)
+		require.ErrorIs(t, err, tc.want)
+		_, err = Load(dir, tc.savedWith)
+		require.NoError(t, err, "the saved identity is untouched")
+	}
+}
+
+// Schema 2: the display name and the kind
+
+func TestIdentityV1EnvelopeReadsWithEmptyName(t *testing.T) {
+	dir := t.TempDir()
+	src := newTestMasterKeySource(t)
+	testkit.Run(t, func() error {
+		// What 0.5.x wrote: schema 1, no name, no kind.
+		id := testkit.Must(create())
+		s := serializedIdentity{
+			SchemaVersion: 1,
+			X25519Seed:    id.Keys.X25519Private.Bytes(),
+			MLKEMSeed:     id.Keys.MlKemPrivate.Bytes(),
+			CreatedAt:     id.CreatedAt,
+		}
+		jsonBytes := testkit.Must(json.Marshal(&s))
+		salt := testkit.Must(kbc.RandomBytes(envelopeSaltSize))
+		header := EnvelopeHeader{KDFID: src.KDFID()}
+		copy(header.Salt[:], salt)
+		perFileKey := testkit.Must(derivePerFileKey(src, header, "keibidrop-identity-file-v1"))
+		blob := testkit.Must(kbc.EncryptWithAAD(perFileKey, jsonBytes, header.AAD()))
+		copy(header.Nonce[:], blob[:kbc.NonceSize])
+		path := filepath.Join(dir, identityFile)
+		require.NoError(t, atomicfile.Write(path, MarshalEnvelope(header, blob[kbc.NonceSize:]), 0o600))
+
+		loaded := testkit.Must(Load(dir, src))
+		require.Equal(t, id.Fingerprint, loaded.Fingerprint, "the keys survive the schema step")
+		require.Equal(t, "", loaded.Name)
+		require.Equal(t, "", loaded.Kind)
+
+		// Named and saved: both fields are there, and the version stays 1, the
+		// newest one that 0.5.1 opens.
+		loaded.Name = "Bob's laptop"
+		loaded.Kind = "desktop"
+		require.NoError(t, loaded.Save(dir, src))
+		again := testkit.Must(Load(dir, src))
+		require.Equal(t, id.Fingerprint, again.Fingerprint)
+		require.Equal(t, "Bob's laptop", again.Name)
+		require.Equal(t, "desktop", again.Kind)
+
+		raw := testkit.Must(os.ReadFile(path))
+		h, ct := testkit.Must2(ParseEnvelope(raw))
+		key := testkit.Must(derivePerFileKey(src, h, "keibidrop-identity-file-v1"))
+		pt := testkit.Must(kbc.DecryptWithAAD(key, append(append([]byte{}, h.Nonce[:]...), ct...), h.AAD()))
+		var on map[string]any
+		require.NoError(t, json.Unmarshal(pt, &on))
+		require.EqualValues(t, 1, on["schema_version"])
+
+		// A build before this one wrote version 2.
+		on["schema_version"] = 2
+		blob = testkit.Must(kbc.EncryptWithAAD(key, testkit.Must(json.Marshal(on)), h.AAD()))
+		copy(h.Nonce[:], blob[:kbc.NonceSize])
+		require.NoError(t, atomicfile.Write(path, MarshalEnvelope(h, blob[kbc.NonceSize:]), 0o600))
+		require.Equal(t, "Bob's laptop", testkit.Must(Load(dir, src)).Name)
+		return nil
+	})
 }

@@ -48,7 +48,7 @@ func TestSmallFilesWalk(t *testing.T) {
 			for i := range count {
 				name := fmt.Sprintf("pf_%04d.pf", i)
 				names = append(names, name)
-				content[name] = makeTestPattern(smallSize + i%37)
+				content[name] = incompressibleBytes(uint64(i), smallSize+i%37)
 			}
 			sort.Strings(names)
 

@@ -10,10 +10,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
-	winfuse "github.com/winfsp/cgofuse/fuse"
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"golang.org/x/sys/windows"
 )
 
@@ -327,6 +328,17 @@ func statFromFileInfo(info os.FileInfo) winfuse.Stat_t {
 	st.Atim = st.Mtim
 	st.Ctim = st.Mtim
 	st.Birthtim = st.Mtim
+	// The access and creation times come from the disk, so the mount shows
+	// them as they are (the forensic view). Windows has no change time
+	// without an open handle, so ctime stays the write time.
+	if d, ok := info.Sys().(*syscall.Win32FileAttributeData); ok && d != nil {
+		if ns := d.LastAccessTime.Nanoseconds(); ns > 0 {
+			st.Atim = winfuse.NewTimespec(time.Unix(0, ns))
+		}
+		if ns := d.CreationTime.Nanoseconds(); ns > 0 {
+			st.Birthtim = winfuse.NewTimespec(time.Unix(0, ns))
+		}
+	}
 	if info.IsDir() {
 		st.Mode = winfuse.S_IFDIR | 0755
 	} else {
@@ -338,4 +350,21 @@ func statFromFileInfo(info os.FileInfo) winfuse.Stat_t {
 	st.Blksize = int64(FilesystemBlockSize)
 	st.Blocks = (st.Size + 511) / 512
 	return st
+}
+
+// hasHoles reports that some part of the file was never written. Windows fills a
+// file to its full size with zeros, so an end that is all zeros stands for it.
+func hasHoles(real string, size int64) bool {
+	f, err := os.Open(real) // #nosec G304 -- a path in the save folder
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	end := make([]byte, min(size, 4096))
+	for _, at := range []int64{0, size - int64(len(end))} {
+		if _, err := f.ReadAt(end, at); err == nil && !slices.ContainsFunc(end, func(b byte) bool { return b != 0 }) {
+			return true
+		}
+	}
+	return false
 }

@@ -1,0 +1,12 @@
+# Send with KeibiDrop, a Nemo action (Cinnamon, Linux Mint). The app opens its
+# Send dialog with the selected files (%F) and sends nothing before Send.
+# Extensions=nodirs keeps the entry off folders.
+[Nemo Action]
+Name=Send with KeibiDrop
+Comment=Send the selected files to a friend
+Exec=keibidrop --send %F
+Icon-Name=keibidrop
+Selection=notnone
+Extensions=nodirs;
+Quote=double
+Dependencies=keibidrop;

@@ -115,8 +115,8 @@ func TestConnect_TimingGap_JoinerAfterCreatorP2PTimeout(t *testing.T) {
 	bobDuration := time.Since(bobStart)
 	t.Logf("Bob connected in %s (mode: %s)", bobDuration, kdBob.ConnectionMode)
 
-	require.Equal("direct", kdAlice.ConnectionMode, "the creator keeps accepting after an empty window")
-	require.Equal("direct", kdBob.ConnectionMode, "a late joiner is not sent to the bridge")
+	require.Equal(common.ModeDirect, kdAlice.ConnectionMode, "the creator keeps accepting after an empty window")
+	require.Equal(common.ModeDirect, kdBob.ConnectionMode, "a late joiner is not sent to the bridge")
 	require.Less(bobDuration, 10*time.Second, "no phantom dial, no window to wait out")
 
 	// Cleanup

@@ -9,22 +9,21 @@ package filesystem
 import (
 	"context"
 	"errors"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"testing"
 	"time"
 
-	winfuse "github.com/winfsp/cgofuse/fuse"
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 )
 
 // stubFreeSpace replaces the OS answer for the test and counts the asks.
 func stubFreeSpace(t *testing.T, free *uint64, err error) *int {
 	t.Helper()
 	calls := new(int)
-	orig := freeDiskSpace
-	freeDiskSpace = func(string) (uint64, error) {
+	testkit.Swap(t, freeDiskSpace, func(string) (uint64, error) {
 		*calls++
 		return *free, err
-	}
-	t.Cleanup(func() { freeDiskSpace = orig })
+	})
 	return calls
 }
 

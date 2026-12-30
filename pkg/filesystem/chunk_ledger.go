@@ -59,6 +59,13 @@ func NewChunkLedger(size int64) *ChunkLedger {
 	return &ChunkLedger{size: size, recs: make([]ChunkRecord, ledgerRecords(size))}
 }
 
+// resized returns the ledger of the same file after it took a new size.
+func (l *ChunkLedger) resized(size int64) *ChunkLedger {
+	out := NewChunkLedger(size)
+	copy(out.recs, l.Records())
+	return out
+}
+
 // Len is the number of records.
 func (l *ChunkLedger) Len() int {
 	l.mu.RLock()

@@ -22,8 +22,9 @@ description: |
   a FUSE mount to the other applications on the computer.
 
   Commands: keibidrop (the desktop app), keibidrop.kd (the agent CLI),
-  keibidrop.keibidrop-cli (the interactive CLI) and keibidrop.kdmcp (the MCP
-  server).
+  keibidrop.keibidrop-cli (the interactive CLI), keibidrop.kdmcp (the MCP
+  server) and keibidrop.kdlink (messages between AI sessions on several
+  machines, through a shared folder).
 license: AGPL-3.0-only
 website: https://keibidrop.com
 source-code: https://github.com/KeibiSoft/KeibiDrop
@@ -57,6 +58,10 @@ apps:
   kdmcp:
     command: bin/kdmcp
     plugs: [network, network-bind, home, removable-media]
+  # kdlink opens no connection: it reads and writes its shared folder.
+  kdlink:
+    command: bin/kdlink
+    plugs: [home, removable-media]
 
 parts:
   keibidrop:
@@ -68,3 +73,4 @@ parts:
       keibidrop-cli: bin/keibidrop-cli
       kd: bin/kd
       kdmcp: bin/kdmcp
+      kdlink: bin/kdlink

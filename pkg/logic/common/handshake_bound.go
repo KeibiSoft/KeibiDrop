@@ -7,20 +7,21 @@
 package common
 
 import (
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 	"net"
 
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 )
 
 // Indirection so tests can stub the handshake.
-var performInboundHandshake = session.PerformInboundHandshake
+var performInboundHandshake = seam.New(session.PerformInboundHandshake)
 
 // handshakeOrClose closes the connection when the handshake fails. A failed handshake
 // never reaches the session (the fingerprint check gates that), so closing here is safe.
 // The read bound itself lives inside session.PerformInboundHandshake, where no call site
 // can forget it.
 func handshakeOrClose(s *session.Session, c net.Conn) error {
-	if err := performInboundHandshake(s, c); err != nil {
+	if err := performInboundHandshake.Load()(s, c); err != nil {
 		c.Close()
 		return err
 	}

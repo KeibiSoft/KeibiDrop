@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 	"github.com/zeebo/xxh3"
 )
 
@@ -24,7 +24,13 @@ import (
 type HandleEntry struct {
 	FD   int // Kernel file descriptor for syscalls.
 	File *File
+	// more counts the opens that share this handle beyond the first, less the
+	// releases. File's counter covers every handle of the file, not this one.
+	more atomic.Int32
 }
+
+// opens is the number of opens of this handle not released yet.
+func (e *HandleEntry) opens() int32 { return 1 + e.more.Load() }
 
 var nextHandleID atomic.Uint64
 
@@ -151,6 +157,11 @@ type Dir struct {
 	PeerLastEdit   uint64 `json:"peerLastEdit"`
 	IsLocalPresent bool   `json:"isLocalPresent"`
 
+	// CreatedHere: this side's mkdir made the folder from nothing; a friend's
+	// ADD_DIR or a Getattr clears it. The notify worker drops both notifies of
+	// a folder removed while unsent.
+	CreatedHere bool
+
 	LocalDownloadFolder string // Folder that stores files downloaded from the peer.
 
 	Parent *Dir
@@ -158,6 +169,9 @@ type Dir struct {
 
 	OpenFileHandlers map[uint64]*HandleEntry
 	OpenMapLock      sync.RWMutex
+	// heldHandles are the handles ClearFiles dropped while programs had them
+	// open (held_handles.go). Guarded by OpenMapLock.
+	heldHandles map[uint64]*heldHandle
 
 	Adm       sync.RWMutex
 	AllDirMap map[string]*Dir
@@ -173,13 +187,26 @@ type Dir struct {
 	// OpenStreamProvider methods wrap the loads.
 	onLocalChange      atomic.Pointer[func(event types.FileEvent)]
 	openStreamProvider atomic.Pointer[func() types.FileStreamProvider]
+	linkRTT            atomic.Pointer[func() time.Duration]
+	laneGen            atomic.Pointer[atomic.Uint64] // the session's lane generation (SetLaneGen)
 	// onSlowFetch is the session's ear for a demand fetch that held a reader
 	// for seconds (SlowFetchNotice). Root-only and atomic like the two above.
 	onSlowFetch atomic.Pointer[func(waited time.Duration)]
 	// onDestroy runs in Destroy, before the host frees the volume. Root-only.
 	onDestroy atomic.Pointer[func()]
+	// renamed holds the names this side renamed a file away from a moment
+	// ago, so a friend's late announce of one is known (renamed_away.go).
+	// removedHere holds the names this side removed a file from, for the
+	// same reason. Both are bounded (recent_names.go). Root-only, under
+	// renamedMu.
+	renamedMu   sync.Mutex
+	renamed     recentNames[renamedAway]
+	removedHere recentNames[removedFile]
 	// disk is the free-space guard of the save folder (disk_guard.go). Root-only.
 	disk diskGuard
+	// caseIdx keeps names that differ only by case out of a save folder that
+	// ignores case (case_clash.go). Root-only.
+	caseIdx caseIndex
 
 	// Collab sync options (propagated from FS).
 	PrefetchOnOpen bool // If true, Open() fetches the whole file and writes it to local disk.
@@ -189,6 +216,10 @@ type Dir struct {
 	// PreserveMetadata is set on the ROOT dir: when a remote file's content
 	// completes on disk, apply the origin's mode and times to the saved file.
 	PreserveMetadata bool
+	// friendNow, ROOT only: the friend whose files the mount shows, nil before
+	// the first session (friend_scope.go).
+	friendNow atomic.Pointer[FriendTag]
+
 	// TieBreakPeerWins, ROOT only: on an exact stamp tie with a dirty local
 	// write the peer wins. Atomic: reconnects update it under readers.
 	TieBreakPeerWins atomic.Bool
@@ -207,9 +238,20 @@ type Dir struct {
 	ReadAheadWindowBlocks int
 
 	// raPrefetchCalls counts read-ahead prefetch calls for observability: one per
-	// block the read head crosses, not one per read. Tests assert the count stays
-	// proportional to blocks, not to the number of small reads.
+	// span the window fetches (a whole block on a fast link, windowSpan), not one
+	// per read. Tests assert the count stays proportional to blocks, not to the
+	// number of small reads.
 	raPrefetchCalls atomic.Int64
+
+	// linkRate is what the link delivers to one fetch, in bytes per second: a
+	// running average of the fetches that landed (noteDelivery), kept on the
+	// root. windowSpan sizes the read-ahead spans from it. 0 until a fetch of
+	// at least rateSampleMin has landed.
+	linkRate atomic.Uint64
+
+	// mountedAt, ROOT only: the shared folder on a volume whose kernel reads ahead
+	// without a useful limit (macFUSE), "" on every other. Set before the mount.
+	mountedAt string
 
 	RemoteFilesLock sync.RWMutex
 	RemoteFiles     map[string]*File
@@ -223,13 +265,18 @@ type Dir struct {
 	// present with a zero time while a warm batch for that directory is in
 	// flight, and with a future time while in cooldown after a failure.
 	// batchUnsupported latches when the peer lacks ReadBatch. warmDisabled is
-	// the KEIBIDROP_WARM_SIBLINGS=0 kill switch, read once at Mount.
+	// the KEIBIDROP_WARM_SIBLINGS=0 kill switch, warmHeadsOn the
+	// KEIBIDROP_WARM_HEADS=1 opt-in. lastColdDir and lastColdAt spot a walk.
 	warmMu           sync.Mutex
 	warmDirs         map[string]time.Time
+	lastColdDir      string
+	lastColdAt       time.Time
 	batchUnsupported atomic.Bool
 	warmDisabled     bool
+	warmHeadsOn      bool
 	warmBatches      atomic.Int64
 	warmFiles        atomic.Int64
+	warmHeads        atomic.Int64
 
 	// fsCtx is the live FUSE context, on the ROOT dir. Disconnect swaps it via
 	// SetCtx while FUSE threads read it, so access is atomic. FS.Unmount()
@@ -318,6 +365,16 @@ func (d *Dir) OpenStreamProvider() types.FileStreamProvider {
 	return nil
 }
 
+// liveProvider returns the session's current provider, or the file's own when
+// no session is wired (tests). A reconnect closes the clients of the provider
+// a File got when it was made.
+func (d *Dir) liveProvider(f *File) types.FileStreamProvider {
+	if p := d.OpenStreamProvider(); p != nil {
+		return p
+	}
+	return f.StreamProvider
+}
+
 // StreamProviderFn returns the published factory itself, for callers that
 // wrap and restore it (tests).
 func (d *Dir) StreamProviderFn() func() types.FileStreamProvider {
@@ -340,6 +397,38 @@ func (d *Dir) SetStreamProvider(fn func() types.FileStreamProvider) {
 func (d *Dir) SetCallbacks(onLocalChange func(event types.FileEvent), provider func() types.FileStreamProvider) {
 	d.SetOnLocalChange(onLocalChange)
 	d.SetStreamProvider(provider)
+}
+
+// SetLaneGen publishes the session's lane generation. Call it on the root.
+func (d *Dir) SetLaneGen(g *atomic.Uint64) { d.laneGen.Store(g) }
+
+// lanes reads the session's lane generation, 0 while none is wired.
+func (d *Dir) lanes() uint64 {
+	r := d.Root
+	if r == nil {
+		r = d
+	}
+	if g := r.laneGen.Load(); g != nil {
+		return g.Load()
+	}
+	return 0
+}
+
+// SetLinkRTT publishes the session's round-trip time. Call it on the root.
+func (d *Dir) SetLinkRTT(fn func() time.Duration) {
+	d.linkRTT.Store(&fn)
+}
+
+// LinkRTT is the session's round-trip time, 0 while unknown or unset.
+func (d *Dir) LinkRTT() time.Duration {
+	r := d.Root
+	if r == nil {
+		r = d
+	}
+	if p := r.linkRTT.Load(); p != nil && *p != nil {
+		return (*p)()
+	}
+	return 0
 }
 
 // SetOnSlowFetch publishes the slow-fetch report. Call it on the root.
@@ -391,6 +480,10 @@ type File struct {
 
 	HadEdits bool
 
+	// friend is who announced the file this is a copy of (friend_scope.go);
+	// zero for a file of this side. Guarded by metaMu.
+	friend FriendTag
+
 	// RemoteMtimeNs is the newest peer-announced mtime (UnixNano). Only
 	// notifications set it, under RemoteFilesLock. Local ops overwrite
 	// stat.Mtim and must not join the staleness comparison.
@@ -408,6 +501,11 @@ type File struct {
 	// bytes concurrently; preserve_metadata applies when the last one ends,
 	// or a late write restamps the restored times (see endDiskWriter).
 	diskWriters int
+
+	// CreatedHere: CreateEx made this file from nothing. Until its announce is
+	// queued the friend cannot know it, so its delete may be dropped; a rename
+	// clears it. Guarded by metaMu.
+	CreatedHere bool
 
 	// EditBaseMtimeNs is max(HeldMtimeNs, LastAnnouncedMtimeNs), snapshotted
 	// at the first dirtying op of an edit session under metaMu. The announce
@@ -429,12 +527,6 @@ type File struct {
 	// its own file cannot be proved.
 	LastAnnouncedMtimeNs int64
 
-	// WasTruncatedToZero records an explicit Truncate(size=0) call. With
-	// HadEdits, it separates legitimate empty files from transient states. A
-	// cache copy truncated to zero holds no unfetched bytes any more: every
-	// byte on disk from then on is the app's, so a write needs no fill.
-	WasTruncatedToZero bool
-
 	// AnnounceAfterFill is set by Release when the edited file still has
 	// chunks never fetched (A6, swap-save-stamps 2026-10-01): the announce
 	// would present the holes as content, so it waits for the background
@@ -445,20 +537,27 @@ type File struct {
 	// prevents duplicate same-size notifications during a file copy.
 	LastNotifiedSize int64
 
-	// PeerStoppedSharing is set when the peer sends REMOVE_FILE during a download.
-	// On Release with 0 open handles, the code removes the file reference.
-	PeerStoppedSharing bool
+	// PeerStoppedSharing is set when the friend removes the file; with open
+	// handles the last Release finishes the remove. Atomic: the writer holds
+	// AfmLock or RemoteFilesLock, readers hold none.
+	PeerStoppedSharing atomic.Bool
 	// localGone: a local unlink or a rename over this object's path replaced
-	// it, so no warm landing may write it (landWarmFile). Guarded by metaMu.
+	// it, so nothing may land there by its name (markLocalGone). Guarded by
+	// metaMu.
 	localGone bool
+	// sidecarSave is held while the sidecar is written, and while its file is
+	// renamed, emptied or replaced: no record is left beside another file.
+	// Comes before metaMu.
+	sidecarSave sync.Mutex
 
 	openFileCounter OpenFileCounter
+	kernelAhead     kernelAhead // kernel_ahead.go
 
 	StreamProvider types.FileStreamProvider
 	StreamPool     *StreamPool        // Pool of parallel gRPC streams for on-demand reads.
 	StreamCancel   context.CancelFunc // Cancel function for the stream context.
-	CacheFD        *os.File           // Persistent cache file descriptor for on-demand writes.
-	CacheWg        sync.WaitGroup     // Tracks in-flight async cache writes. Release waits for them.
+	CacheFD        *os.File           // Persistent cache file descriptor for on-demand writes (closeCache).
+	CacheWg        landings           // In-flight async cache writes. Release waits for them.
 
 	// fetchMu guards inflight: in-flight read-ahead block fetches keyed by block
 	// start offset. Concurrent reads of the same block coalesce onto the leader's
@@ -494,7 +593,9 @@ type File struct {
 	raWindowBlocks int
 	raPrefetchedTo int64
 	raPrefetching  bool               // A sequential prefetch goroutine is in flight (one per file).
+	raPrimed       bool               // The stream's first window is out; reset when a stream starts.
 	raCancel       context.CancelFunc // Cancels the in-flight prefetch range. Called on a seek.
+	raHoldUntil    int64              // Unix ns: after a failed window, no refill before this.
 
 	// Download resumption state.
 	Download DownloadState
@@ -508,18 +609,33 @@ type File struct {
 	// It is nil for local-origin files and empty files (size=0).
 	Bitmap *ChunkBitmap
 
+	// reconcileGate is open (not nil) while the background reconcile of a
+	// remote edit re-marks the unchanged chunks (reconcile_gate.go); a read
+	// that misses waits on it. Guarded by reconcileMu.
+	reconcileMu   sync.Mutex
+	reconcileGate chan struct{}
+
 	// Ledger is the per-chunk version state of a cache copy (chunk_ledger.go):
 	// made at the first local write into one, restored from a v2 sidecar, nil
 	// for a local-origin file. Guarded by metaMu like Bitmap; reset with it.
 	Ledger *ChunkLedger
 
-	// PrefetchCancel cancels the background prefetch goroutine for this file.
+	// PrefetchCancel cancels the background prefetch goroutine for this file
+	// (StopFill). Guarded by metaMu.
 	PrefetchCancel context.CancelFunc
 	// fillActive is set while a prefetchFile goroutine runs. The gates that
 	// start a fill (Release, OpenEx, the announce resume) read it, so a fill
 	// that ended short of complete (the link dropped) can be started again:
 	// a cancel func left behind kept the deferred announce waiting for ever.
 	fillActive atomic.Bool
+	// fillDue: an open during a reconnect could not start the fill; the first
+	// read that opens a stream to the friend does.
+	fillDue atomic.Bool
+	// fillStreaming is set while a prefetchFile goroutine receives its push,
+	// and fillHead is how far it got, so read-ahead stands aside where the fill
+	// arrives first. A fill that waits for a slot is not streaming.
+	fillStreaming atomic.Bool
+	fillHead      atomic.Int64
 
 	// sidecarTimer coalesces .kdbitmap writes after on-demand landings (sidecar.go).
 	sidecarMu    sync.Mutex
@@ -549,10 +665,46 @@ func (f *File) CountOpenDescriptors() uint64 {
 // The package does not enforce this: it keeps no package globals; state
 // passes down the call chain from the program entrypoint.
 
+// landings counts the writes of fetched bytes that are under way. New ones may start
+// while somebody waits: reads and writes of one file run side by side. A
+// sync.WaitGroup panics then ("reused before previous Wait has returned"), and a
+// write of the app failed with EIO.
+type landings struct {
+	mu   sync.Mutex
+	n    int
+	idle chan struct{} // closed when n comes to zero; nil while nobody waits
+}
+
+func (l *landings) Add(n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.n += n; l.n == 0 && l.idle != nil {
+		close(l.idle)
+		l.idle = nil
+	}
+}
+
+func (l *landings) Done() { l.Add(-1) }
+
+// Wait returns when no write is under way, now or at some moment after the call.
+func (l *landings) Wait() {
+	l.mu.Lock()
+	if l.n == 0 {
+		l.mu.Unlock()
+		return
+	}
+	if l.idle == nil {
+		l.idle = make(chan struct{})
+	}
+	idle := l.idle
+	l.mu.Unlock()
+	<-idle
+}
+
 // OpenFileCounter counts open file handles.
 // Each Create and Open call must have a matching Release call.
 type OpenFileCounter struct {
-	mu      *sync.Mutex
+	mu      sync.Mutex
 	counter uint64
 }
 

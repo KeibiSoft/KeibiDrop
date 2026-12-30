@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2025 KeibiSoft S.R.L.
 
-//go:build darwin && !ios
+//go:build darwin && !ios && cgo
 
 package discovery
 
@@ -23,6 +23,8 @@ typedef struct {
     uint16_t port;
     char ip[64];
     int ready;
+    unsigned char txt[256];
+    uint16_t txtLen;
 } dnssd_peer;
 
 static dnssd_peer g_peers[MAX_PEERS];
@@ -50,6 +52,11 @@ static void resolveCB(DNSServiceRef ref, DNSServiceFlags flags, uint32_t ifIndex
     if (idx < 0 || idx >= MAX_PEERS) return;
     g_peers[idx].port = ntohs(port);
     strncpy(g_peers[idx].host, hosttarget, sizeof(g_peers[idx].host)-1);
+    if (txt && txtLen > 0) {
+        uint16_t n = txtLen > sizeof(g_peers[idx].txt) ? sizeof(g_peers[idx].txt) : txtLen;
+        memcpy(g_peers[idx].txt, txt, n);
+        g_peers[idx].txtLen = n;
+    }
     // Now resolve hostname to IP
     DNSServiceRef addrRef = NULL;
     if (DNSServiceGetAddrInfo(&addrRef, kDNSServiceFlagsForceMulticast, ifIndex,
@@ -105,6 +112,8 @@ static const char* dnssd_get_name(int i) { return (i>=0 && i<g_count) ? g_peers[
 static const char* dnssd_get_ip(int i) { return (i>=0 && i<g_count) ? g_peers[i].ip : ""; }
 static int dnssd_get_port(int i) { return (i>=0 && i<g_count) ? g_peers[i].port : 0; }
 static int dnssd_get_ready(int i) { return (i>=0 && i<g_count) ? g_peers[i].ready : 0; }
+static const unsigned char* dnssd_get_txt(int i) { return (i>=0 && i<g_count) ? g_peers[i].txt : NULL; }
+static int dnssd_get_txt_len(int i) { return (i>=0 && i<g_count) ? g_peers[i].txtLen : 0; }
 */
 import "C"
 import (
@@ -112,6 +121,7 @@ import (
 	"fmt"
 	"net"
 	"time"
+	"unsafe"
 )
 
 func (s *Service) mdnsBrowsePlatform(ctx context.Context) {
@@ -140,7 +150,7 @@ func (s *Service) dnssdBrowseOnce() {
 		port := int(C.dnssd_get_port(C.int(i)))
 		ready := int(C.dnssd_get_ready(C.int(i)))
 
-		if name == "" || name == s.name {
+		if name == "" || name == s.name || s.isOwnAddr(ip, port) {
 			continue
 		}
 
@@ -152,10 +162,16 @@ func (s *Service) dnssdBrowseOnce() {
 			continue
 		}
 
+		displayName, kind := "", ""
+		if n := int(C.dnssd_get_txt_len(C.int(i))); n > 0 {
+			txt := parseTXTRData(C.GoBytes(unsafe.Pointer(C.dnssd_get_txt(C.int(i))), C.int(n)))
+			displayName, kind = cleanTXTValue(txt["name"]), cleanTXTValue(txt["kind"])
+		}
+
 		peerAddr := fmt.Sprintf("%s:%d", ip, port)
 		s.mu.Lock()
 		_, exists := s.peers[peerAddr]
-		s.upsertPeer(name, peerAddr)
+		s.upsertPeerInfo(name, peerAddr, displayName, kind)
 		s.mu.Unlock()
 		if !exists {
 			s.logger.Debug("mDNS: peer discovered", "name", name, "addr", peerAddr)

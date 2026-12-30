@@ -6,4 +6,5 @@ package identity
 import "errors"
 
 var ErrIdentityNeedsPassphrase = errors.New("identity: passphrase required")
+var ErrIdentityHasNoPassphrase = errors.New("identity: saved without a passphrase, turn passphrase_protect off")
 var ErrIdentityNewerSchema = errors.New("identity: newer schema version than this build")

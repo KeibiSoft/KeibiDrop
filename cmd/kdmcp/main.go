@@ -89,13 +89,13 @@ ENVIRONMENT:
   KD_SAVE_PATH         Where pulled files are written.
   KD_MOUNT_PATH        FUSE mount point. With FUSE present, the peer's files are
                        readable here and only the bytes you read cross the wire.
-  KD_NO_FUSE           Set to force copy mode instead of the on-demand mount.
+  KD_NO_FUSE           1: copy mode instead of the on-demand mount.
   KD_RELAY             Relay URL for peer discovery.
   KD_INBOUND_PORT      Listen port, 26000-27000. Give each peer on one host its own.
   KD_OUTBOUND_PORT     Outbound port, 26000-27000. Likewise.
   KEIBIDROP_CONFIG_DIR Config and identity directory. Give each peer on one host
                        its own, or they share an identity and cannot connect.
-  KD_INCOGNITO         Ephemeral identity, nothing saved to disk.
+  KD_INCOGNITO         1: ephemeral identity, nothing saved to disk.
 
 Directories are created on start; there is no separate install step.
 `)

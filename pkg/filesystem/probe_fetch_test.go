@@ -93,17 +93,20 @@ func TestProbeFetch_SequentialStreamFetchesEveryByteOnce(t *testing.T) {
 		t.Fatalf("prefetched below the gate (%d calls)", c)
 	}
 
-	// Through the gate: the rest of block 0 still comes in units on demand and
-	// the window fetches the blocks behind it, with no byte fetched twice.
+	// Through the gate the first window takes the rest of block 0 in one span
+	// and the four blocks behind it, no byte twice. The reader's next unit
+	// races the window: it is fetched on demand or joins the window.
 	for off := gate - step; off+step <= 2*ReadAheadBlock; off += step {
 		read(off)
 	}
 	waitFor(t, 5*time.Second, func() bool { return inflightEmpty(f) })
 	if b := prov.bytesIn.Load(); b != int64(fileSize) {
-		t.Fatalf("bytes fetched %d, want %d: every byte once, block 0 in units plus the window", b, fileSize)
+		t.Fatalf("bytes fetched %d, want %d: every byte once", b, fileSize)
 	}
-	if r := prov.reads.Load(); r != int64(ReadAheadBlock/ProbeFetch)+4 {
-		t.Fatalf("fetches=%d, want %d: block 0 in units, four window blocks", r, ReadAheadBlock/ProbeFetch+4)
+	units := int64(gate / ProbeFetch)
+	if r := prov.reads.Load(); r < units+1+4 || r > units+2+4 {
+		t.Fatalf("fetches=%d, want %d or %d: %d units below the gate, at most one more unit, the rest of block 0 in one span, four window blocks",
+			r, units+1+4, units+2+4, units)
 	}
 }
 
@@ -156,12 +159,14 @@ func TestProbeFetch_WindowSkipsAUnitAReadLanded(t *testing.T) {
 		}
 	}
 
-	// A stream proves itself in block 0. The window takes blocks 1 to 4 and
-	// holds on block 1.
+	// A stream proves itself in block 0. The window takes the rest of block 0
+	// in one span, then blocks 1 to 4, and holds on block 1.
 	for off := 0; off <= ReadAheadBlock/2; off += len(buf) {
 		read(off)
 	}
-	waitFor(t, 3*time.Second, func() bool { return root.raPrefetchCalls.Load() == 1 })
+	waitFor(t, 3*time.Second, func() bool {
+		return root.raPrefetchCalls.Load() == 2 && f.Bitmap.HasRange(0, ReadAheadBlock)
+	})
 
 	// A read lands the first unit of block 2 while the window holds on block 1.
 	read(2 * ReadAheadBlock)
@@ -254,4 +259,32 @@ func TestProbeFetch_StraddlingReadFetchesTheSpanOnce(t *testing.T) {
 	if r := prov.reads.Load(); r != 1 {
 		t.Fatalf("the read after the straddle fetched again (%d fetches)", r)
 	}
+}
+
+// The read-ahead window passes the unit a reader is fetching and owns the rest
+// of the block, where a demand span joins that reader.
+func TestBeginWindowSpan_PassesTheReadersUnit(t *testing.T) {
+	unit := int64(ProbeFetch)
+	end := int64(ReadAheadBlock)
+	bm := NewChunkBitmap(end)
+	for c := 0; c < int(unit/ChunkSize); c++ {
+		bm.Set(c) // the first unit landed
+	}
+	f := &File{}
+	reader, leader, _, _ := f.beginFetchSpan(unit, 2*unit, unit, bm)
+	if !leader {
+		t.Fatalf("the reader did not lead its unit")
+	}
+	if bf, leader, _, _ := f.beginFetchSpan(0, end, unit, bm); leader || bf != reader {
+		t.Fatalf("a demand span over the block must join the reader's fetch")
+	}
+	window, leader, from, owned := f.beginWindowSpan(0, end, unit, bm)
+	if !leader || from != 2*unit || owned != end {
+		t.Fatalf("window span: leader=%v from=%d owned=%d, want true %d %d", leader, from, owned, 2*unit, end)
+	}
+	if _, leader, _, _ := f.beginWindowSpan(0, end, unit, bm); leader {
+		t.Fatalf("a second window span led although every unit is landed or owned")
+	}
+	f.finishFetch(window, nil)
+	f.finishFetch(reader, nil)
 }

@@ -86,6 +86,10 @@
     { "name": "kd_connect_peer", "description": "Reconnect to a saved peer with no code exchange" },
     { "name": "kd_wait_event", "description": "Block until the session reports something" },
     { "name": "kd_disconnect", "description": "End the session and reset for a new share" },
-    { "name": "kd_feedback", "description": "Send a rating, a few words, or both to the KeibiDrop developers" }
+    { "name": "kd_feedback", "description": "Send a rating, a few words, or both to the KeibiDrop developers" },
+    { "name": "kdlink_send", "description": "Send a message to the agent on a paired machine" },
+    { "name": "kdlink_read", "description": "Return the new messages and mark them read" },
+    { "name": "kdlink_wait", "description": "Block until a message arrives" },
+    { "name": "kdlink_check", "description": "List the kdlink peers, their unread counts and warnings" }
   ]
 }

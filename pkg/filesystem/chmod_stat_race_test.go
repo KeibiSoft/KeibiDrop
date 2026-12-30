@@ -14,8 +14,8 @@ import (
 	"syscall"
 	"testing"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 // TestChmodStatModeRace drives Chmod and Chown (which write f.stat.Mode/.Uid/.Gid

@@ -4,9 +4,12 @@ rust/src/bindings.rs
 libkeibidrop.a
 libkeibidrop.h
 /keibidrop-cli
+/keibidrop-cli.exe
 /keibidrop
 /kd
+/kd.exe
 /kdmcp
+/kdmcp.exe
 /cli
 /keibidrop-mcp.mcpb
 /mcp-publisher
@@ -90,3 +93,7 @@ kd_bridge.log
 scripts/onboarding/caption
 scripts/onboarding/endcard
 scripts/resolve/bin/
+
+# Python bytecode caches: they embed the absolute path of their source
+__pycache__/
+*.pyc

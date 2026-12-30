@@ -1,0 +1,4 @@
+KeibiDrop was installed by its Windows setup program, keibidrop-<version>-windows-amd64-setup.exe.
+The app reads only that this file exists: it then posts its notifications under the
+AppUserModelID KeibiSoft.KeibiDrop that the installer's shortcuts carry.
+The uninstaller removes this file with the rest of the program.

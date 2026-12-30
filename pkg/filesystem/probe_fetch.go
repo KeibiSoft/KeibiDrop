@@ -6,6 +6,7 @@
 package filesystem
 
 import (
+	"errors"
 	"log/slog"
 	"os"
 
@@ -42,12 +43,26 @@ func (d *Dir) fetchUnit() int64 {
 // caller joins that fetch instead (leader false). When every unit landed the
 // caller joins a fetch that has already finished, and reads the cache.
 func (f *File) beginFetchSpan(start, end, unit int64, bm *ChunkBitmap) (bf *blockFetch, leader bool, from, owned int64) {
+	return f.beginSpan(start, end, unit, bm, false)
+}
+
+// beginWindowSpan is beginFetchSpan for the read-ahead window: it also passes
+// leading units another fetch owns, so a window in a reader's block takes the
+// units after the reader's. With nothing left to own, leader is false.
+func (f *File) beginWindowSpan(start, end, unit int64, bm *ChunkBitmap) (bf *blockFetch, leader bool, from, owned int64) {
+	return f.beginSpan(start, end, unit, bm, true)
+}
+
+// beginSpan is beginFetchSpan and beginWindowSpan; passOwned selects the
+// window's rule for leading units that another fetch owns.
+func (f *File) beginSpan(start, end, unit int64, bm *ChunkBitmap, passOwned bool) (bf *blockFetch, leader bool, from, owned int64) {
 	f.fetchMu.Lock()
 	defer f.fetchMu.Unlock()
 	if f.inflight == nil {
 		f.inflight = make(map[int64]*blockFetch)
 	}
-	for bm != nil && start < end && bm.HasRange(start, int(min(unit, end-start))) {
+	landed := func(u int64) bool { return bm != nil && bm.HasRange(u, int(min(unit, end-u))) }
+	for start < end && (landed(start) || passOwned && f.inflight[start] != nil) {
 		start += unit
 	}
 	if start >= end {
@@ -64,7 +79,7 @@ func (f *File) beginFetchSpan(start, end, unit int64, bm *ChunkBitmap) (bf *bloc
 		if f.inflight[u] != nil {
 			break
 		}
-		if u > start && bm != nil && bm.HasRange(u, int(min(unit, end-u))) {
+		if u > start && landed(u) {
 			break
 		}
 		f.inflight[u] = bf
@@ -81,16 +96,20 @@ func (f *File) fetchAt(start int64) *blockFetch {
 	return f.inflight[start]
 }
 
-// markCached lands a fetched range in the cache file chunk by chunk and marks
-// every chunk fully inside it, with its fingerprint. A chunk already present
-// is skipped: an on-demand read landed it, or a local write holds it
-// (fillForWrite), and the peer's bytes must never go over the app's. Returns
-// the bytes written. base is chunk-aligned (fetch bounds are multiples of
-// ChunkSize); a partial tail chunk is written, never marked.
-func markCached(cacheFD *os.File, bm *ChunkBitmap, data []byte, base, remoteFileSize int64) (int, error) {
+// errCopyChanged: the friend's bytes came too late for the copy they were
+// fetched for. A program here emptied or cut the file meanwhile, or the friend
+// saved a newer version.
+var errCopyChanged = errors.New("the copy changed while its bytes were on their way")
+
+// markCached lands a fetched range of version bm in f's cache file chunk by
+// chunk and marks every chunk fully inside it, with its fingerprint. A chunk
+// already present is skipped: an on-demand read landed it, or a local write
+// holds it (fillForWrite), and the peer's bytes must never go over the app's.
+// Returns the bytes written. base is chunk-aligned (fetch bounds are multiples
+// of ChunkSize); a partial tail chunk is written, never marked.
+func (f *File) markCached(cacheFD *os.File, bm *ChunkBitmap, data []byte, base, remoteFileSize int64) (int, error) {
 	if bm == nil {
-		n, err := cacheFD.WriteAt(data, base)
-		return n, err
+		return f.landChunk(cacheFD, nil, 0, data, base, false)
 	}
 	cs := int64(ChunkSize)
 	end := base + int64(len(data))
@@ -105,23 +124,49 @@ func markCached(cacheFD *os.File, bm *ChunkBitmap, data []byte, base, remoteFile
 		if chunkEnd <= pos {
 			break
 		}
-		if bm.Has(c) {
-			pos = chunkEnd
-			continue
-		}
-		n, err := cacheFD.WriteAt(data[pos-base:chunkEnd-base], pos)
+		full := chunkEnd == chunkBegin+cs || (remoteFileSize > 0 && chunkEnd == remoteFileSize)
+		n, err := f.landChunk(cacheFD, bm, c, data[pos-base:chunkEnd-base], pos, pos == chunkBegin && full)
 		written += n
 		if err != nil {
 			return written, err
 		}
-		full := chunkEnd == chunkBegin+cs || (remoteFileSize > 0 && chunkEnd == remoteFileSize)
-		if pos == chunkBegin && full {
-			bm.Set(c)
-			bm.SetHash(c, xxh3.Hash(data[pos-base:chunkEnd-base]))
-		}
 		pos = chunkEnd
 	}
 	return written, nil
+}
+
+// landChunk writes one part of version bm, and marks chunk c when the part is
+// the whole of it. Check and write share one read hold of metaMu: a local write
+// claims the file under it before its bytes go to the disk, and a truncate or a
+// newer version replaces the bitmap under it. Such a change shows here, or it
+// comes after these bytes. Checked apart, an old answer went over a file that a
+// program had just saved.
+func (f *File) landChunk(cacheFD *os.File, bm *ChunkBitmap, c int, part []byte, at int64, whole bool) (int, error) {
+	f.metaMu.RLock()
+	defer f.metaMu.RUnlock()
+	if f.Bitmap != bm || bm == nil && f.LocalNewer {
+		return 0, errCopyChanged
+	}
+	if bm != nil && bm.Has(c) {
+		return 0, nil
+	}
+	n, err := cacheFD.WriteAt(part, at)
+	if err == nil && whole {
+		bm.Set(c)
+		bm.SetHash(c, xxh3.Hash(part))
+	}
+	return n, err
+}
+
+// closeCache closes the cache descriptor of f while no byte is on its way into it:
+// landChunk writes under a read hold of metaMu. A Close that meets a write can wait
+// for ever on Windows (Go 1.26, readWriteLock in internal/poll keeps a reference
+// when the close comes between its two locks), and with the lock of all handles held,
+// so did the whole folder.
+func (f *File) closeCache(cacheFD *os.File) error {
+	f.metaMu.Lock()
+	defer f.metaMu.Unlock()
+	return cacheFD.Close()
 }
 
 // preadCached serves a request from the cache file once its chunks are marked,

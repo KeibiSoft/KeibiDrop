@@ -68,11 +68,17 @@ func (quicTransport) Listen(addr string) (net.Listener, error) {
 // quicConfig applies to both ends so throughput is not window-limited. MaxIdleTimeout
 // is the dead-peer-detection window; KeepAlivePeriod keeps healthy connections alive
 // well within it.
+//
+// A stream starts with a 4 MiB window, so the first 2 MiB fetch (ProbeFetch) of a
+// lane opened on a warm connection (OpenLane) needs no window update: at a 200 ms
+// round trip it took 1.5 round trips, not 2.3 with 1 MiB (cold-lane bench,
+// 2026-12-04). The connection's window still starts at 1 MiB, so what a new
+// connection can make this side buffer does not change.
 func quicConfig() *quic.Config {
 	return &quic.Config{
 		MaxIdleTimeout:                 20 * time.Second,
 		KeepAlivePeriod:                5 * time.Second,
-		InitialStreamReceiveWindow:     1 << 20,
+		InitialStreamReceiveWindow:     4 << 20,
 		MaxStreamReceiveWindow:         16 << 20,
 		InitialConnectionReceiveWindow: 1 << 20,
 		MaxConnectionReceiveWindow:     32 << 20,

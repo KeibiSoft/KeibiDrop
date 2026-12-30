@@ -21,6 +21,11 @@ func TestSkipPeerSync(t *testing.T) {
 		"/photos/a.jpg":                false,
 		"/notes.fseventsd.txt":         false,
 		"/my.fseventsd/a.txt":          false,
+		// SQLite's WAL index is per host; the database and its -wal still sync.
+		"/books/ledger.db-shm":    true,
+		"/books/ledger.db-wal":    false,
+		"/books/ledger.db":        false,
+		"/notes/my-shm-notes.txt": false,
 		// The receiver turns a rename to .fuse_hiddenN into a remove of the source: it must be sent.
 		"/.fuse_hidden000012a400000001": false,
 	} {

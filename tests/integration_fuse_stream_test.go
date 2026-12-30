@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/stretchr/testify/require"
 )
 
@@ -75,6 +76,8 @@ func connectFUSEPeers(t *testing.T, liveCollab bool) *fusePeerPair {
 		"SAVE_DIR": p.bobSave, "USE_FUSE": "1",
 		"LOG_FILE": filepath.Join(logDir, "bob.log"), "KEIBIDROP_LIVE_COLLAB": liveCollabEnv,
 	})
+	// The peers' files show in the share folder of each volume.
+	p.aliceMount, p.bobMount = filesystem.SharePath(p.aliceMount), filesystem.SharePath(p.bobMount)
 
 	t.Cleanup(func() {
 		for _, pr := range []*testPeer{p.alice, p.bob} {

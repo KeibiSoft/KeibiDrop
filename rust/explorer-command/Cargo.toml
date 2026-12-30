@@ -1,0 +1,34 @@
+[package]
+name = "keibidrop-explorer-command"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+description = "Send with KeibiDrop in the first level of the Windows 11 Explorer context menu (an IExplorerCommand the app's sparse package declares)"
+
+# A DLL that Explorer loads through the sparse package in
+# installer/windows/appx. It is its own crate so the desktop's dependencies
+# stay out of it: the DLL needs only the Windows API.
+[lib]
+name = "keibidrop_explorer_command"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+windows-core = "0.62"
+
+[profile.release]
+opt-level = "s"
+lto = true
+# A panic must not unwind into Explorer's COM surrogate.
+panic = "abort"

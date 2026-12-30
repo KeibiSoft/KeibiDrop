@@ -5,6 +5,7 @@ package discovery
 
 import (
 	"encoding/binary"
+	"log/slog"
 	"net"
 	"testing"
 
@@ -453,4 +454,75 @@ func TestMakeSRVRData(t *testing.T) {
 			fp.Equal("target", target, "host.local."),
 		)
 	})
+}
+
+// 0.6.0: the answer carries a TXT record with the display name and the kind,
+// and the browser reads it back onto the peer. A peer without one keeps its
+// random name as the label.
+func TestServiceResponseTXT_NameAndKindRoundTrip(t *testing.T) {
+	packet, err := buildServiceResponseTXT("Cosmic Waffle", "mac", 26431, net.IPv4(192, 168, 1, 42), mdnsTTL,
+		map[string]string{"name": "  Bob's\tlaptop ", "kind": "desktop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := dnsMessageParse(packet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var txt map[string]string
+	for _, r := range msg.Additional {
+		if r.Type == dnsTypeTXT {
+			if r.Name != "Cosmic Waffle."+mdnsService {
+				t.Fatalf("TXT record on %q", r.Name)
+			}
+			txt = r.Txt
+		}
+	}
+	if txt == nil {
+		t.Fatal("no TXT record in the answer")
+	}
+	if txt["name"] != "Bob's laptop" || txt["kind"] != "desktop" {
+		t.Fatalf("TXT pairs: %v", txt)
+	}
+
+	// Nothing to say: no TXT record at all, as 0.5.x answered.
+	packet, err = buildServiceResponseTXT("Cosmic Waffle", "mac", 26431, net.IPv4(192, 168, 1, 42), mdnsTTL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err = dnsMessageParse(packet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range msg.Additional {
+		if r.Type == dnsTypeTXT {
+			t.Fatal("a TXT record with nothing in it")
+		}
+	}
+
+	// The peer keeps what it learned; an empty value keeps the earlier one.
+	s := New(26431, slog.Default())
+	s.mu.Lock()
+	s.upsertPeerInfo("Cosmic Waffle", "192.168.1.42:26431", "Bob's laptop", "desktop")
+	s.upsertPeerInfo("Cosmic Waffle", "192.168.1.42:26431", "", "")
+	s.mu.Unlock()
+	peers := s.Peers()
+	if len(peers) != 1 || peers[0].Label() != "Bob's laptop" || peers[0].Kind != "desktop" {
+		t.Fatalf("peer: %+v", peers)
+	}
+	s.mu.Lock()
+	s.upsertPeer("Swift Penguin", "192.168.1.43:26431")
+	s.mu.Unlock()
+	for _, p := range s.Peers() {
+		if p.Name == "Swift Penguin" && p.Label() != "Swift Penguin" {
+			t.Fatalf("an older peer is labelled by its random name, got %q", p.Label())
+		}
+	}
+
+	// The beacon carries the same two fields once set.
+	s.SetIdentity("Bob's laptop", "desktop")
+	b := s.beacon()
+	if b.DisplayName != "Bob's laptop" || b.Kind != "desktop" {
+		t.Fatalf("beacon: %+v", b)
+	}
 }

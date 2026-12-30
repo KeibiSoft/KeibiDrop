@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/stretchr/testify/require"
 )
 
@@ -57,6 +58,8 @@ func TestFUSEtoFUSE_GitClone(t *testing.T) {
 		"USE_FUSE":      "1",
 		"LOG_FILE":      bobLog,
 	})
+	// The peers' files show in the share folder of each volume.
+	aliceMount, bobMount = filesystem.SharePath(aliceMount), filesystem.SharePath(bobMount)
 
 	t.Cleanup(func() {
 		for _, p := range []*testPeer{alice, bob} {

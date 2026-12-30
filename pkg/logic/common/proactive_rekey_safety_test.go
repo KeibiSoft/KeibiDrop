@@ -302,3 +302,7 @@ func (c *blockingNotifyClient) Rekey(_ context.Context, _ *bindings.RekeyRequest
 func (c *blockingNotifyClient) Heartbeat(_ context.Context, _ *bindings.HeartbeatRequest, _ ...grpc.CallOption) (*bindings.HeartbeatResponse, error) {
 	return nil, nil
 }
+
+func (c *blockingNotifyClient) TransferOffer(_ context.Context, _ *bindings.TransferOfferRequest, _ ...grpc.CallOption) (*bindings.TransferOfferResponse, error) {
+	return nil, nil
+}

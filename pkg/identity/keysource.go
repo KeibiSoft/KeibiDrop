@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/KeibiSoft/KeibiDrop/internal/atomicfile"
 	kbc "github.com/KeibiSoft/KeibiDrop/pkg/crypto"
 )
 
@@ -37,8 +38,9 @@ type KeySourceOpts struct {
 	ConfigDir          string
 	PassphraseProtect  bool
 	PassphraseProvider func() (string, error)
-	KeychainAvailable  func() bool // nil = real check
-	ExternalMaster     []byte      // 32-byte key from mobile bridge (iOS Keychain / Android Keystore)
+	KeychainAvailable  func() bool  // nil = real check
+	ExternalMaster     []byte       // 32-byte key from mobile bridge (iOS Keychain / Android Keystore)
+	Logger             *slog.Logger // nil = slog.Default()
 }
 
 func GenerateMasterKey() ([]byte, error) {
@@ -67,7 +69,11 @@ func isObviouslyWeakKey(key []byte) bool {
 }
 
 func NewMasterKeySource(opts KeySourceOpts) (MasterKeySource, error) {
-	logger := slog.With("method", "new-master-key-source")
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger = logger.With("method", "new-master-key-source")
 
 	if opts.ExternalMaster != nil {
 		if len(opts.ExternalMaster) != 32 {
@@ -97,6 +103,18 @@ func NewMasterKeySource(opts KeySourceOpts) (MasterKeySource, error) {
 		return &passphraseSource{provider: opts.PassphraseProvider}, nil
 	}
 
+	// The saved identity names the key that sealed it. What the keychain answers
+	// right now does not: a start over SSH cannot reach it, and a wrong guess read
+	// as a damaged identity (2026-12-29).
+	switch savedKDF(opts.ConfigDir) {
+	case KDFKeychain:
+		logger.Info("Tier selected", "tier", TierKeychain, "from", "saved identity")
+		return &keychainSource{}, nil
+	case KDFFile:
+		logger.Info("Tier selected", "tier", TierFile, "from", "saved identity", "configDir", opts.ConfigDir)
+		return &fileSource{configDir: opts.ConfigDir}, nil
+	}
+
 	if keychainAvail() {
 		logger.Info("Tier selected", "tier", TierKeychain)
 		return &keychainSource{}, nil
@@ -104,6 +122,20 @@ func NewMasterKeySource(opts KeySourceOpts) (MasterKeySource, error) {
 
 	logger.Info("Tier selected", "tier", TierFile, "configDir", opts.ConfigDir)
 	return &fileSource{configDir: opts.ConfigDir}, nil
+}
+
+// savedKDF is the kdf_id in the header of the identity saved in configDir, or 0
+// for none and for one that Load will refuse.
+func savedKDF(configDir string) uint8 {
+	buf, err := os.ReadFile(filepath.Join(configDir, identityFile)) // #nosec G304 -- own config dir
+	if err != nil {
+		return 0
+	}
+	header, _, err := ParseEnvelope(buf)
+	if err != nil {
+		return 0
+	}
+	return header.KDFID
 }
 
 type externalKeySource struct {
@@ -124,6 +156,14 @@ type keychainSource struct {
 	cache []byte
 }
 
+// The keychain calls that Master and the availability probe make; tests replace
+// them.
+var (
+	keychainGet    = KeychainGet
+	keychainSet    = KeychainSet
+	keychainDelete = KeychainDelete
+)
+
 func (s *keychainSource) Tier() Tier   { return TierKeychain }
 func (s *keychainSource) KDFID() uint8 { return KDFKeychain }
 
@@ -135,8 +175,14 @@ func (s *keychainSource) Master() ([]byte, error) {
 		return s.cache, nil
 	}
 
-	key, err := KeychainGet(keychainAccountIdentityMasterV1)
+	key, err := keychainGet(keychainAccountIdentityMasterV1)
 	if err != nil {
+		if !keychainMissing(err) {
+			// The entry may be there: a locked keychain, access refused to a
+			// background process, a stopped service. A new key now would
+			// replace the one that sealed this device's identity and contacts.
+			return nil, fmt.Errorf("identity keychain: read master key: %w", err)
+		}
 		// Not present, generate and store.
 		newKey, genErr := kbc.RandomBytes(32)
 		if genErr != nil {
@@ -144,7 +190,7 @@ func (s *keychainSource) Master() ([]byte, error) {
 				"identity keychain: generate master key: %w", genErr,
 			)
 		}
-		if setErr := KeychainSet(keychainAccountIdentityMasterV1, newKey); setErr != nil {
+		if setErr := keychainSet(keychainAccountIdentityMasterV1, newKey); setErr != nil {
 			return nil, fmt.Errorf(
 				"identity keychain: store master key: %w", setErr,
 			)
@@ -197,7 +243,7 @@ func (s *fileSource) Master() ([]byte, error) {
 				"identity file source: generate master key: %w", genErr,
 			)
 		}
-		if writeErr := WriteFileAtomic(path, newKey, 0o600); writeErr != nil {
+		if writeErr := atomicfile.Write(path, newKey, 0o600); writeErr != nil {
 			return nil, fmt.Errorf(
 				"identity file source: write %q: %w", path, writeErr,
 			)
@@ -208,6 +254,11 @@ func (s *fileSource) Master() ([]byte, error) {
 
 	if len(data) != 32 {
 		return nil, fmt.Errorf("master key %s: wrong length %d, want 32", path, len(data))
+	}
+	// A key that an older version wrote on Windows has the folder's ACL
+	// (atomicfile.MakePrivate). It is written once, so make it private here.
+	if err := atomicfile.MakePrivate(path, 0o600); err != nil {
+		return nil, fmt.Errorf("identity file source: %w", err)
 	}
 
 	s.cache = data

@@ -14,7 +14,6 @@ var (
 	ErrEmptyFingerprint              = errors.New("fingerprint is empty")
 	ErrInvalidLength                 = errors.New("invalid length")
 	ErrRelayAtMaximumCapacity        = errors.New("relay at maximum capacity")
-	ErrRateLimitHit                  = errors.New("relay rate limit hit, retry in 5 minutes")
 	ErrMissingFingerprint            = errors.New("missing fingerprint header")
 	ErrInvalidPayload                = errors.New("invalid registration payload")
 	ErrMissingKeys                   = errors.New("missing public keys")
@@ -26,6 +25,7 @@ var (
 	ErrFingerprintMismatch           = errors.New("fingerprint mismatch")
 	ErrRelayAtFullCapacityRetryLater = errors.New("relay at full capacity, retry later")
 	ErrNotFound                      = errors.New("not found")
+	ErrPeerNotOnRelay                = errors.New("peer not found on relay")
 	ErrInvalidResponse               = errors.New("invalid response")
 	ErrInvalidIP                     = errors.New("invalid IP")
 	ErrSessionNotEstablished         = errors.New("session not established")
@@ -34,11 +34,26 @@ var (
 	ErrAlreadyRunning                = errors.New("already running")
 	ErrConnectInProgress             = errors.New("a connect is already in progress")
 	ErrInvalidSession                = errors.New("invalid session")
-	ErrServerAtCapacity              = errors.New("relay server at capacity, please try again in 5 minutes")
 	ErrIdenticalFingerprints         = errors.New("own and peer fingerprints are identical")
 	ErrDownloadPaused                = errors.New("download paused")
 	ErrDownloadInProgress            = errors.New("this file is already downloading")
 	ErrListenerNotOpen               = errors.New("can't accept a peer connection right now, please try again")
+	// ErrNoLocalTiebreak: in local mode the friend's key comes with the
+	// handshake ("TOFU"), so no fingerprint orders the two sides. The names
+	// that discovery finds pick the role (DecideLocalRole).
+	ErrNoLocalTiebreak = errors.New("local mode: the friend was not found by discovery; discover on both sides, then connect")
+	// ErrIncompleteTransfer: announced chunks never arrived or a frame did not
+	// fit its chunk; the partial file and its sidecar stay. Its text must not
+	// hold a phrase the kd and kdmcp classifiers map, such as "not found".
+	ErrIncompleteTransfer = errors.New("the file changed on the other side while it was downloading, ask them to share it again")
+)
+
+// The relay's refusals, as every front end shows them.
+//
+//nolint:staticcheck // ST1005: user-facing sentences, shown as is.
+var (
+	ErrServerAtCapacity = errors.New("The relay is busy right now. Try again in a minute.")
+	ErrRateLimitHit     = errors.New("The relay got too many requests from this network. Try again in a minute.")
 )
 
 func RegisterErrorMapper(statusCode int, err error) error {

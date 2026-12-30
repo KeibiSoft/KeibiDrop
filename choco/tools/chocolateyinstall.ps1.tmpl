@@ -1,21 +1,23 @@
 $ErrorActionPreference = 'Stop'
 
-$toolsDir = "$(Split-Path -Parent $MyInvocation.MyCommand.Definition)"
-# TAG has the v prefix (v0.1.1), SEMVER does not (0.1.1)
-$url = "https://github.com/KeibiSoft/KeibiDrop/releases/download/${TAG}/keibidrop-${SEMVER}-windows-amd64.zip"
+# TAG has the v prefix (v0.6.0), SEMVER does not (0.6.0). From 0.6.0 the
+# package runs the signed Inno Setup installer from the release, which carries
+# WinFsp and registers the keibidrop:// link handler (installer/windows/).
+$url = "https://github.com/KeibiSoft/KeibiDrop/releases/download/${TAG}/keibidrop-${SEMVER}-windows-amd64-setup.exe"
 
 $packageArgs = @{
   packageName    = 'keibidrop'
-  unzipLocation  = $toolsDir
+  fileType       = 'exe'
   url64bit       = $url
   checksum64     = '${SHA256}'
   checksumType64 = 'sha256'
+  # Inno Setup silent flags. /TASKS selects only the tasks it names, so it names
+  # both default tasks: addtopath (kd on the PATH) and explorermenu (the verb).
+  silentArgs     = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /TASKS="addtopath,explorermenu"'
+  validExitCodes = @(0, 3010)
 }
 
-Install-ChocolateyZipPackage @packageArgs
+Install-ChocolateyPackage @packageArgs
 
-# Add to PATH — binaries are at the root of the zip
-Install-ChocolateyPath -PathToInstall $toolsDir -PathType 'Machine'
-
-Write-Host "KeibiDrop installed. Available commands: keibidrop, keibidrop-cli, kd"
-Write-Host "WinFsp (required for FUSE support) is installed as a dependency."
+Write-Host "KeibiDrop installed. Commands: keibidrop, keibidrop-cli, kd (open a new terminal for the PATH)."
+Write-Host "WinFsp (for Teleport) is installed by the installer when it is missing."

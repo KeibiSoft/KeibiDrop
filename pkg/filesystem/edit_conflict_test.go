@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
 	"github.com/stretchr/testify/require"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 // seedLocalFile creates a local file through the FUSE surface so the object
@@ -194,7 +194,7 @@ func TestRelease_AnnounceCarriesInMemoryIdentity(t *testing.T) {
 func TestBlindOverwrite_BaseIsHeldVersion(t *testing.T) {
 	d, snapshot := newConflictTestDir(t)
 	f := seedLocalFile(t, d, "/doc.txt", "held-content")
-	held := localIdentity(f)
+	held := heldStamp(f)
 
 	// Metadata-only accept of a newer peer version: no bytes fetched. Set
 	// the fields acceptance sets (watermark up, authority handed over); the
@@ -223,16 +223,76 @@ func TestBlindOverwrite_BaseIsHeldVersion(t *testing.T) {
 	require.Equal(t, held, lastBase(),
 		"blind overwrite must announce the held version as its base")
 
-	// A landed fetch raises the held stamp: the next overwrite is honest
-	// turn-taking with the accepted version as base.
+	// The overwrite is a new version, stamped above every version known here,
+	// so the friend keeps its own as a conflict copy instead of refusing a
+	// lower stamp.
+	var first int64
+	for _, ev := range snapshot() {
+		if ev.Action == types.AddFile && ev.Path == "/doc.txt" {
+			first = int64(ev.Attr.ModificationTime)
+		}
+	}
+	require.Greater(t, first, remote.UnixNano(), "the blind overwrite is stamped above the accepted version")
+
+	// A fetch of the accepted version that lands now changes nothing: this
+	// side already holds a newer version, its own overwrite, and the next
+	// overwrite is turn-taking from it.
 	f.finishBlockFetch(0, &blockFetch{done: make(chan struct{})}, nil)
 	fi2 := &winfuse.FileInfo_t{}
 	fi2.Flags = os.O_WRONLY | os.O_TRUNC
 	require.Equal(t, 0, d.OpenEx("/doc.txt", fi2))
 	require.Equal(t, 7, d.Write("/doc.txt", []byte("fetched"), 0, fi2.Fh))
 	require.Equal(t, 0, d.Release("/doc.txt", fi2.Fh))
-	require.Equal(t, remote.UnixNano(), lastBase(),
-		"post-fetch overwrite must announce the accepted version as its base")
+	require.Equal(t, first, lastBase(),
+		"the next overwrite names this side's newest version as its base")
+}
+
+// heldStamp is the version f holds: the stamp its last announce carried.
+func heldStamp(f *File) int64 {
+	f.metaMu.Lock()
+	defer f.metaMu.Unlock()
+	return f.HeldMtimeNs
+}
+
+// The held version is the stamp the announce carried: Release announces the
+// later of the identity (microseconds on macOS) and the disk mtime (nanoseconds
+// on APFS). Here the disk is 104 ns later.
+func TestBlindOverwrite_BaseIsTheAnnouncedStampWhenTheDiskIsLater(t *testing.T) {
+	d, snapshot := newConflictTestDir(t)
+	fi := &winfuse.FileInfo_t{}
+	require.Equal(t, 0, d.CreateEx("/doc.txt", 0o644, fi))
+	require.Equal(t, 4, d.Write("/doc.txt", []byte("held"), 0, fi.Fh))
+	d.AfmLock.RLock()
+	f := d.AllFileMap["/doc.txt"]
+	d.AfmLock.RUnlock()
+	identity := localIdentity(f)
+	later := time.Unix(0, identity+104)
+	disk := filepath.Join(d.LocalDownloadFolder, "doc.txt")
+	require.NoError(t, os.Chtimes(disk, later, later))
+	// The stamp the disk keeps: NTFS stores 100 ns ticks, so +104 ns reads
+	// back as +100 there. The announce carries what the disk holds.
+	st, err := os.Stat(disk)
+	require.NoError(t, err)
+	kept := st.ModTime().UnixNano()
+	require.Greater(t, kept, identity, "the disk stamp is later")
+	require.Equal(t, 0, d.Release("/doc.txt", fi.Fh))
+	require.Equal(t, kept, heldStamp(f), "the announce carries the later disk stamp")
+
+	f.metaMu.Lock()
+	f.RemoteMtimeNs = time.Now().Add(2 * time.Second).UnixNano() // a metadata-only accept
+	f.LocalNewer = false
+	f.metaMu.Unlock()
+	fi2 := &winfuse.FileInfo_t{Flags: os.O_WRONLY | os.O_TRUNC}
+	require.Equal(t, 0, d.OpenEx("/doc.txt", fi2))
+	require.Equal(t, 5, d.Write("/doc.txt", []byte("blind"), 0, fi2.Fh))
+	require.Equal(t, 0, d.Release("/doc.txt", fi2.Fh))
+	var base int64 = -99
+	for _, ev := range snapshot() {
+		if ev.Action == types.AddFile && ev.Path == "/doc.txt" {
+			base = ev.BaseMtimeNs
+		}
+	}
+	require.Equal(t, kept, base, "the blind overwrite names the stamp this side announced")
 }
 
 // A preserve that fails on every route refuses the acceptance and rolls the

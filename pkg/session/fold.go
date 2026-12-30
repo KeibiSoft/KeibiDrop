@@ -62,7 +62,7 @@ func (s *Session) FoldSalt() ([]byte, error) {
 // fingerprint initiates, the same deterministic election ReconnectManager uses, so exactly
 // one peer calls InitiateFold while the other answers via RespondToFold.
 func (s *Session) IsFoldInitiator() bool {
-	return s.OwnFingerprint < s.ExpectedPeerFingerprint
+	return s.OwnFingerprint < s.PeerFingerprint()
 }
 
 // foldReady reports whether a fold can be staged: both conns exist and the in-band ratchet

@@ -9,6 +9,7 @@ package common
 import (
 	"context"
 	"errors"
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 	"time"
 
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
@@ -29,7 +30,7 @@ func eagerFoldEligible(sess *session.Session) bool {
 
 // eagerFoldRearmGate is a no-op test seam between the failed CAS and the rearm publish.
 // Tests wedge the window where the round retires in that gap. Production leaves it empty.
-var eagerFoldRearmGate = func() {}
+var eagerFoldRearmGate = seam.New(func() {})
 
 // maybeStartEagerFold runs one best-effort ephemeral-KEM fold on the eligible initiator.
 // It snapshots kd.session under kd.mu because teardown nils it concurrently.
@@ -42,7 +43,7 @@ func (kd *KeibiDrop) maybeStartEagerFold() {
 		return
 	}
 	if !kd.eagerFoldInFlight.CompareAndSwap(false, true) {
-		eagerFoldRearmGate()
+		eagerFoldRearmGate.Load()()
 		kd.eagerFoldRearm.Store(true) // Request one follow-up round so the trigger is not lost.
 		// The round can retire between the failed CAS and the store above. Then the rearm
 		// has no consumer. Reclaim it and retry; do not park the trigger.

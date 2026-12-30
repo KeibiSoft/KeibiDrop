@@ -9,9 +9,9 @@ import (
 	"os"
 	"testing"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	winfuse "github.com/winfsp/cgofuse/fuse"
 )
 
 // newTestDir builds a minimal Dir rooted at saveDir suitable for unit tests.

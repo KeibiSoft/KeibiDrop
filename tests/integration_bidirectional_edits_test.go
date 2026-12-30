@@ -4,6 +4,7 @@
 package tests
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/stretchr/testify/require"
 )
 
@@ -54,6 +56,8 @@ func TestFUSEtoFUSE_BidirectionalEditPatterns(t *testing.T) {
 		getFreePortInRange(t, 26700, 26749), getFreePortInRange(t, 26750, 26799), aliceMount))
 	bob := spawnPeer(t, binary, peerEnv(
 		getFreePortInRange(t, 26800, 26849), getFreePortInRange(t, 26850, 26899), bobMount))
+	// The peers' files show in the share folder of each volume.
+	aliceMount, bobMount = filesystem.SharePath(aliceMount), filesystem.SharePath(bobMount)
 
 	t.Cleanup(func() {
 		for _, p := range []*testPeer{alice, bob} {
@@ -666,6 +670,43 @@ func TestFUSEtoFUSE_BidirectionalEditPatterns(t *testing.T) {
 		return out
 	}
 
+	// The reader's app gives a file that it never read whole another length, on its
+	// own or after it changed the start, as a tag editor does. The owner took the
+	// chunks that the reader had not fetched as content: zeros in its own file, in
+	// one of six runs of the second case.
+	t.Run("NewLengthOfAnUnreadFile", func(t *testing.T) {
+		const size, cut = 6 << 20, 2<<20 + 100
+		theirs := bytes.Repeat([]byte("the owner's bytes "), size/18+1)[:size]
+		for stem, edits := range map[string]bool{"cut": false, "tagged": true} {
+			name := stem + ".bin"
+			require.NoError(os.WriteFile(filepath.Join(bobMount, name), theirs, 0o600))
+			onAlice := filepath.Join(aliceMount, name)
+			WaitForCondition(t, 60*time.Second, 50*time.Millisecond, func() bool {
+				st, err := os.Stat(onAlice)
+				return err == nil && st.Size() == size
+			}, "the reader to see the file")
+			want := bytes.Clone(theirs[:cut])
+			app, err := os.OpenFile(onAlice, os.O_RDWR, 0)
+			require.NoError(err)
+			if edits {
+				_, err = app.ReadAt(make([]byte, 4096), 0)
+				require.NoError(err)
+				_, err = app.WriteAt([]byte("mine"), 0)
+				require.NoError(err)
+				copy(want, "mine")
+			}
+			require.NoError(app.Truncate(cut))
+			require.NoError(app.Close())
+			for _, mount := range []string{aliceMount, bobMount} {
+				WaitForCondition(t, 30*time.Second, 50*time.Millisecond, func() bool {
+					got, err := os.ReadFile(filepath.Join(mount, name))
+					return err == nil && bytes.Equal(got, want)
+				}, "the new length, with the bytes that stay")
+			}
+			require.Empty(siblingsOf(t, bob, stem), "no copy of a version the reader had seen")
+		}
+	})
+
 	// The author's own file, a local file with no fingerprints, superseded by
 	// the reader's swap-save of a 1 MiB region: the author's read of the new
 	// version moves the changed unit, not the file. Before: the whole 64 MiB,
@@ -766,6 +807,8 @@ func TestFUSEtoFUSE_EditorSaves(t *testing.T) {
 		getFreePortInRange(t, 26700, 26749), getFreePortInRange(t, 26750, 26799), aliceMount))
 	bob := spawnPeer(t, binary, peerEnv(
 		getFreePortInRange(t, 26800, 26849), getFreePortInRange(t, 26850, 26899), bobMount))
+	// The peers' files show in the share folder of each volume.
+	aliceMount, bobMount = filesystem.SharePath(aliceMount), filesystem.SharePath(bobMount)
 
 	t.Cleanup(func() {
 		for _, p := range []*testPeer{alice, bob} {
@@ -822,6 +865,11 @@ func TestFUSEtoFUSE_EditorSaves(t *testing.T) {
 	}
 	fileMd5 := func(t *testing.T, p *testPeer, rel string) string {
 		t.Helper()
+		if runtime.GOOS == "windows" { // no md5 tool: the peer hashes in Go
+			resp := p.send(t, "md5 "+rel, 60*time.Second)
+			require.True(strings.HasPrefix(resp, "MD5:"), "md5 %s failed: %s", rel, resp)
+			return strings.TrimPrefix(resp, "MD5:")
+		}
 		out := ex(t, p, ".", md5cmd+" "+rel, 60*time.Second)
 		return strings.Fields(out)[0]
 	}
@@ -1026,6 +1074,8 @@ func TestFUSEtoFUSE_BigAssetBidirectional(t *testing.T) {
 		getFreePortInRange(t, 26700, 26749), getFreePortInRange(t, 26750, 26799), aliceMount))
 	bob := spawnPeer(t, binary, peerEnv(
 		getFreePortInRange(t, 26800, 26849), getFreePortInRange(t, 26850, 26899), bobMount))
+	// The peers' files show in the share folder of each volume.
+	aliceMount, bobMount = filesystem.SharePath(aliceMount), filesystem.SharePath(bobMount)
 
 	t.Cleanup(func() {
 		for _, p := range []*testPeer{alice, bob} {
@@ -1077,6 +1127,11 @@ func TestFUSEtoFUSE_BigAssetBidirectional(t *testing.T) {
 	// sized for a local-cache read plus a region refetch, not a full stream.
 	fileMd5 := func(t *testing.T, p *testPeer, rel string) string {
 		t.Helper()
+		if runtime.GOOS == "windows" { // no md5 tool: the peer hashes in Go
+			resp := p.send(t, "md5 "+rel, 180*time.Second)
+			require.True(strings.HasPrefix(resp, "MD5:"), "md5 %s failed: %s", rel, resp)
+			return strings.TrimPrefix(resp, "MD5:")
+		}
 		out := ex(t, p, ".", md5cmd+" "+rel, 180*time.Second)
 		return strings.Fields(out)[0]
 	}

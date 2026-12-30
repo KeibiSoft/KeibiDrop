@@ -6,8 +6,7 @@ package common
 
 import (
 	"context"
-	"log/slog"
-	"os"
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"strings"
 	"sync"
 	"testing"
@@ -28,9 +27,10 @@ func collectEvents(kd *KeibiDrop) *[]string {
 	return &events
 }
 
-func newEventTestKD() *KeibiDrop {
+func newEventTestKD(t *testing.T) *KeibiDrop {
+	t.Helper()
 	kd := &KeibiDrop{
-		logger: slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		logger: testkit.TestLogger(t),
 	}
 	kd.ReconnectManager = session.NewReconnectManager(nil, kd.logger)
 	return kd
@@ -48,7 +48,7 @@ func TestWireReconnectEvents_EventFired(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			kd := newEventTestKD()
+			kd := newEventTestKD(t)
 			events := collectEvents(kd)
 
 			kd.wireReconnectEvents()
@@ -60,7 +60,7 @@ func TestWireReconnectEvents_EventFired(t *testing.T) {
 }
 
 func TestWireReconnectEvents_OriginalCallbackPreserved(t *testing.T) {
-	kd := newEventTestKD()
+	kd := newEventTestKD(t)
 	events := collectEvents(kd)
 
 	originalCalled := false
@@ -75,7 +75,7 @@ func TestWireReconnectEvents_OriginalCallbackPreserved(t *testing.T) {
 
 func TestWireReconnectEvents_NilReconnectManagerIsNoop(t *testing.T) {
 	kd := &KeibiDrop{
-		logger: slog.New(slog.NewTextHandler(os.Stderr, nil)),
+		logger: testkit.TestLogger(t),
 	}
 	kd.wireReconnectEvents()
 }
@@ -84,7 +84,7 @@ func TestWireReconnectEvents_NilReconnectManagerIsNoop(t *testing.T) {
 // redials, and skip the rearm grace. Without it the box sat "running" with no
 // link for hours after the laptop slept through the retry budget.
 func TestGaveUp_EndsSessionWhenAutoConnectArmed(t *testing.T) {
-	kd := newEventTestKD()
+	kd := newEventTestKD(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	kd.Cancel = cancel
 	kd.autoConnectArmed.Store(true)
@@ -102,7 +102,7 @@ func TestGaveUp_EndsSessionWhenAutoConnectArmed(t *testing.T) {
 
 // Without auto-connect a give-up changes nothing: the user decides.
 func TestGaveUp_LeavesSessionWithoutAutoConnect(t *testing.T) {
-	kd := newEventTestKD()
+	kd := newEventTestKD(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	kd.Cancel = cancel
@@ -125,7 +125,7 @@ func TestGaveUp_LeavesSessionWithoutAutoConnect(t *testing.T) {
 // died 12 seconds after connecting while reconnect attempt 1 of 10 was in
 // flight.
 func TestOnDisconnect_EmitsReconnectingNotPeerDisconnected(t *testing.T) {
-	kd := newEventTestKD()
+	kd := newEventTestKD(t)
 	events := collectEvents(kd)
 
 	kd.onDisconnect()

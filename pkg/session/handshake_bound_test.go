@@ -23,9 +23,8 @@ import (
 // shrinkHandshakeBounds makes the two budgets small enough to assert on without sleeping.
 func shrinkHandshakeBounds(t *testing.T, firstByte, full time.Duration) {
 	t.Helper()
-	origFirst, origFull := firstByteTimeout, inboundHandshakeTimeout
-	firstByteTimeout, inboundHandshakeTimeout = firstByte, full
-	t.Cleanup(func() { firstByteTimeout, inboundHandshakeTimeout = origFirst, origFull })
+	testkit.Swap(t, firstByteTimeout, firstByte)
+	testkit.Swap(t, inboundHandshakeTimeout, full)
 }
 
 // deadlineSpy records what the handshake does to the conn's deadlines.
@@ -129,8 +128,8 @@ func TestInboundHandshakeClearsDeadlineOnSuccess(t *testing.T) {
 
 // Pins the shipped budgets so nobody quietly changes them.
 func TestInboundHandshakeBoundDefaults(t *testing.T) {
-	assert.Equal(t, 3*time.Second, firstByteTimeout)
-	assert.Equal(t, 30*time.Second, inboundHandshakeTimeout)
+	assert.Equal(t, 3*time.Second, firstByteTimeout.Load())
+	assert.Equal(t, 30*time.Second, inboundHandshakeTimeout.Load())
 }
 
 // A bridge leg waits for a peer that may arrive well into the round, so the wait

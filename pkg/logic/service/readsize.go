@@ -6,7 +6,24 @@
 
 package service
 
-import "math"
+import (
+	"math"
+
+	"github.com/KeibiSoft/KeibiDrop/pkg/config"
+)
+
+// streamBufSize is the read buffer StreamFile needs: one block, or what is left of the
+// file from start when that is less. With one block for every file, a burst of 64 KiB files
+// allocated 4 MiB each on the serving side, and the collector ran through the whole burst.
+func streamBufSize(fileSize, start uint64) int {
+	if start >= fileSize {
+		return 0
+	}
+	if rest := fileSize - start; rest < config.BlockSize {
+		return int(rest)
+	}
+	return config.BlockSize
+}
 
 // clampReadSize bounds a peer-requested read length to [0, bufLen]. On the 32-bit
 // builds we ship (armeabi-v7a, x86), int(rec.Size) can wrap negative for a large

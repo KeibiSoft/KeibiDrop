@@ -58,6 +58,35 @@ func TestRotatingLog_ReopenCountsTheExistingSize(t *testing.T) {
 	require.Equal(t, strings.Repeat("a", 40), string(prev))
 }
 
+// A second handle without delete sharing blocks the rename on Windows. The log
+// keeps appending to the same file and rotates once the handle closes.
+func TestRotatingLog_KeepsAppendingWhileTheRenameIsRefused(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("only Windows refuses to rename an open file")
+	}
+	path := filepath.Join(t.TempDir(), "keibidrop.log")
+	r, err := openRotatingLog(path, 64)
+	require.NoError(t, err)
+	defer r.Close()
+
+	_, err = r.Write([]byte(strings.Repeat("1", 40)))
+	require.NoError(t, err)
+	held, err := os.Open(path)
+	require.NoError(t, err)
+	_, err = r.Write([]byte(strings.Repeat("2", 40)))
+	require.NoError(t, err)
+	require.NoError(t, held.Close())
+	_, err = r.Write([]byte(strings.Repeat("3", 40)))
+	require.NoError(t, err)
+
+	cur, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, strings.Repeat("3", 40), string(cur))
+	prev, err := os.ReadFile(path + ".1")
+	require.NoError(t, err)
+	require.Equal(t, strings.Repeat("1", 40)+strings.Repeat("2", 40), string(prev))
+}
+
 // OpenLogFile appends, as every binary expects, and creates the file.
 func TestOpenLogFile_AppendsAndCreates(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keibidrop.log")

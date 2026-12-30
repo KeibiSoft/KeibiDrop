@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 )
 
 // PeerChange is what a peer did to a path in the mount.
@@ -142,6 +144,28 @@ func (r *fileManagerRefresher) run(ctx context.Context) {
 func (fs *FS) PeerChanged(p string, c PeerChange) {
 	if r := fs.refresher.Load(); r != nil {
 		r.add(p, c)
+	}
+	// Every remote change reaches the kernel too: FSKit expires nothing it
+	// caches. pushKernelChange only queues, so the Notify handler never blocks.
+	if fs.Root() != nil {
+		pushKernelChange(p, notifyAction(c))
+	}
+}
+
+// notifyAction is the cgofuse NOTIFY_* action for what a friend did to a path.
+// WinFsp's change notification and the kernel push both use it.
+func notifyAction(c PeerChange) uint32 {
+	switch c {
+	case PeerAdded:
+		return winfuse.NOTIFY_CREATE
+	case PeerRemoved:
+		return winfuse.NOTIFY_UNLINK
+	case PeerDirAdded:
+		return winfuse.NOTIFY_MKDIR
+	case PeerDirRemoved:
+		return winfuse.NOTIFY_RMDIR
+	default:
+		return winfuse.NOTIFY_TRUNCATE | winfuse.NOTIFY_UTIME
 	}
 }
 

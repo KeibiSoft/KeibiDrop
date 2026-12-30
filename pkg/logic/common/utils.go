@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 	"io"
 	"log/slog"
 	"net"
@@ -27,6 +28,7 @@ import (
 	"github.com/KeibiSoft/KeibiDrop/pkg/crypto"
 	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/KeibiSoft/KeibiDrop/pkg/logic/service"
+	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -109,6 +111,12 @@ func (kd *KeibiDrop) registerRoomToRelay() error {
 		Timestamp:  time.Now().UnixNano(),
 		MixedLegs:  true,
 		Listen4:    kd.listen4Hint(),
+		// The same self-description the handshake carries; cleaned the same
+		// way.
+		Version: session.ProtocolVersion,
+		Caps:    session.OwnCaps(),
+		Name:    session.CleanPeerName(s.OwnName),
+		Kind:    session.CleanPeerKind(s.OwnKind),
 	}
 
 	// Serialize and encrypt the registration.
@@ -155,7 +163,7 @@ func (kd *KeibiDrop) registerRoomToRelay() error {
 	// The relay may return metadata (bridge hint, tier, load) in the register response.
 	var regResp EncryptedRegistration
 	if err := json.NewDecoder(resp.Body).Decode(&regResp); err == nil {
-		kd.acceptBridgeHint(regResp.Bridge, logger)
+		kd.acceptBridgeHint(regResp.Bridge, regResp.Bridges, logger)
 		kd.noteBusySignal(regResp.Busy, regResp.Notice)
 	}
 	_ = resp.Body.Close()
@@ -218,7 +226,7 @@ func (kd *KeibiDrop) getRoomFromRelay(outOfBandFingerPrint string) error {
 	_ = resp.Body.Close()
 
 	// The relay sends both peers the same bridge suggestion.
-	kd.acceptBridgeHint(encResp.Bridge, logger)
+	kd.acceptBridgeHint(encResp.Bridge, encResp.Bridges, logger)
 	kd.noteBusySignal(encResp.Busy, encResp.Notice)
 
 	encryptedBlob, err := base64.RawURLEncoding.DecodeString(encResp.Blob)
@@ -284,10 +292,12 @@ func (kd *KeibiDrop) getRoomFromRelay(outOfBandFingerPrint string) error {
 
 	s.PeerPubKeys = peerKeys
 
-	// Identity confirmed: emit it. The reactor (the FUSE cache scoper, wired in
-	// setupFilesystem) is decoupled from this verifier.
-	if kd.OnPeerVerified != nil {
-		kd.OnPeerVerified(computedFp)
+	// What the creator says about itself, known before any leg is dialed so a
+	// prompt can name it. A registration without a version (0.5.0, 0.5.1) says
+	// nothing new and leaves what an earlier handshake learned in place.
+	if peerReg.Version > 0 {
+		s.SetPeerInfo(peerReg.Version, peerReg.Caps, peerReg.Name, peerReg.Kind)
+		logger.Info("Peer registration carries its protocol and name", "version", peerReg.Version, "caps", peerReg.Caps, "kind", session.CleanPeerKind(peerReg.Kind))
 	}
 
 	// The default listen port, not the outbound one: nothing listens on that.
@@ -326,6 +336,19 @@ func (kd *KeibiDrop) getRoomFromRelay(outOfBandFingerPrint string) error {
 	logger.Info("Success")
 
 	return nil
+}
+
+// PeerProtocol reports what the peer declared in its registration or handshake:
+// protocol version (1 for 0.5.0 and 0.5.1), caps, name and kind. All are zero
+// before either was read.
+func (kd *KeibiDrop) PeerProtocol() (version int, caps []string, name, kind string) {
+	kd.mu.Lock()
+	s := kd.session
+	kd.mu.Unlock()
+	if s == nil {
+		return 0, nil, "", ""
+	}
+	return s.PeerInfo()
 }
 
 // dialablePeerIPv6 reports whether ipStr is a peer IPv6 address this host can
@@ -401,18 +424,23 @@ func retargetPendingAdd(add, ren *bindings.NotifyRequest) {
 	}
 }
 
+// notifyRetryWait is the longest pause before a change that met a link that is
+// down goes out again. A reconnect ends the pause at once.
+var notifyRetryWait = seam.New(time.Second)
+
 // isDebouncedNotify reports whether a notify type is per-path debounced (ADD_FILE/EDIT_FILE).
 // Everything else is sent immediately and is what pendingNotifies tracks.
 func isDebouncedNotify(t bindings.NotifyType) bool {
 	return t == bindings.NotifyType_ADD_FILE || t == bindings.NotifyType_EDIT_FILE
 }
 
-// skipPeerSync reports whether a local change is macOS metadata that is never sent to the peer: .DS_Store,
-// AppleDouble "._" files, and the .fseventsd folder with the files fseventsd writes inside it.
+// skipPeerSync reports whether a local change is never sent: macOS metadata
+// (.DS_Store, AppleDouble "._" files, .fseventsd) and host-local files
+// (service.IsHostLocal).
 func skipPeerSync(path string) bool {
 	base := filepath.Base(path)
 	return base == ".DS_Store" || base == ".fseventsd" || strings.HasPrefix(base, "._") ||
-		strings.Contains("/"+path, "/.fseventsd/")
+		strings.Contains("/"+path, "/.fseventsd/") || service.IsHostLocal(path)
 }
 
 // countImmediateNotifies returns how many entries in a flush batch are the immediate
@@ -444,6 +472,15 @@ func (kd *KeibiDrop) cancelRemoveOnLocalContent(action types.FileAction, path st
 	}
 }
 
+// publishFS sets kd.FS under kd.mu. setupFilesystem calls it once; the
+// conflict-sibling re-announce, which InitConnectionResilience starts before
+// it, reads the field under the same lock.
+func (kd *KeibiDrop) publishFS(fs *filesystem.FS) {
+	kd.mu.Lock()
+	kd.FS = fs
+	kd.mu.Unlock()
+}
+
 func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) error {
 	if kd.session == nil || kd.session.GRPCClient == nil {
 		logger.Warn("Session or gRPC client not initialized")
@@ -453,10 +490,9 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 	fs := kd.FS
 	if fs == nil {
 		fs = filesystem.NewFS(logger)
-		fs.OnRootReady = kd.BackfillRemoteFilesIntoFS // Announces that beat the mount sit in the tracker.
-		fs.OnSlowFetch = kd.noteSlowFetch
-		fs.OnLowDisk = kd.noteLowDisk
-		kd.FS = fs
+		kd.wireFS(fs)
+		kd.publishFS(fs)
+		kd.scopeTeleportToFriend(fs) // finishConnect found no folder yet
 	}
 
 	// Set collab sync options.
@@ -473,17 +509,12 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 	kd.mu.Lock()
 	sess := kd.session
 	kd.mu.Unlock()
-	if sess != nil && sess.OwnFingerprint != "" && sess.ExpectedPeerFingerprint != "" {
-		fs.SetTieBreakPeerWins(sess.ExpectedPeerFingerprint > sess.OwnFingerprint)
+	friend := ""
+	if sess != nil {
+		friend = sess.PeerFingerprint()
 	}
-
-	// The handshake emits OnPeerVerified; the FUSE cache reacts by scoping to that peer. A
-	// different peer drops the prior cache (no cross-peer leak); the same peer reconnecting or
-	// resuming keeps it (no re-fetch).
-	kd.OnPeerVerified = func(fp string) {
-		if kd.FS != nil {
-			kd.FS.EnsurePeerScope(fp)
-		}
+	if sess != nil && sess.OwnFingerprint != "" && sess.PeerFingerprint() != "" {
+		fs.SetTieBreakPeerWins(sess.PeerFingerprint() > sess.OwnFingerprint)
 	}
 
 	// Notification worker with per-path debounce and batching. Without debounce, a multi-write
@@ -495,33 +526,66 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 	// locals: a reconnect runs setupFilesystem again, and a worker that reads
 	// the kd fields would race the next session's setup and outlive its own.
 	notifyCh := make(chan *bindings.NotifyRequest, 16384)
+	workerDone := make(chan struct{})
 	kd.mu.Lock()
-	kd.notifyCh = notifyCh
+	kd.notifyCh, kd.notifyDone = notifyCh, workerDone
 	ctx := kd.ctx
 	kd.mu.Unlock()
 	var batchSeq atomic.Uint64
+	// keepQueued keeps the changes still in the queue at the end of the session
+	// for the next one with this friend.
+	keepQueued := func() {
+		for {
+			select {
+			case req, ok := <-notifyCh:
+				if !ok {
+					return
+				}
+				if req.Type != cancelPendingSentinel && !skipPeerSync(req.Path) {
+					kd.keepForFriend(friend, req)
+				}
+			default:
+				return
+			}
+		}
+	}
 	go func() {
+		defer close(workerDone)
 		// Per-path debounce state.
 		type pendingNotify struct {
 			req      *bindings.NotifyRequest
 			deadline time.Time // send after this time
+			// fresh: the entry began with an event of a file the friend
+			// cannot know (types.FileEvent.Fresh), and nothing of the path
+			// has left since.
+			fresh bool
 		}
 		pending := make(map[string]*pendingNotify)          // path → latest ADD_FILE
 		immediate := make([]*bindings.NotifyRequest, 0, 64) // RENAME/REMOVE/ADD_DIR
-		ticker := time.NewTicker(100 * time.Millisecond)    // check deadlines
+		// unsentDirs: the fresh ADD_DIRs still in immediate (a folder made here
+		// from nothing), so that its removal before the flush drops both.
+		unsentDirs := make(map[string]*bindings.NotifyRequest)
+		ticker := time.NewTicker(100 * time.Millisecond) // check deadlines
 		defer ticker.Stop()
 
-		flush := func(batch []*bindings.NotifyRequest) {
+		// After a send met a link that is down, the next one waits for the lanes
+		// to change, or for notifyRetryWait.
+		var downGen uint64
+		var retryAt time.Time
+		linkDown := func() bool { return kd.laneGen.Load() == downGen && time.Now().Before(retryAt) }
+
+		// flush sends a batch. It returns what the link did not carry.
+		flush := func(batch []*bindings.NotifyRequest) (left []*bindings.NotifyRequest) {
 			if len(batch) == 0 {
-				return
+				return nil
 			}
-			// This batch is leaving the worker's hands: clear its immediate REMOVE/RENAME
-			// events from pendingNotifies on every return path so the counter can't leak.
-			defer kd.pendingNotifies.Add(-countImmediateNotifies(batch))
+			// What left the worker's hands clears its immediate REMOVE/RENAME events
+			// from pendingNotifies on every return path so the counter can't leak.
+			defer func() { kd.pendingNotifies.Add(-countImmediateNotifies(batch[:len(batch)-len(left)])) }()
 			// Send nothing during teardown: the conns are dying and the next session's
 			// setup rewrites the fields a send would read. The deferred balance still runs.
 			if ctx.Err() != nil {
-				return
+				return batch
 			}
 			// Snapshot the session under kd.mu: teardown rewrites kd.session concurrently and
 			// this worker never took kd.mu, so a bare read would race. The RPCs below route
@@ -530,8 +594,9 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 			s := kd.session
 			kd.mu.Unlock()
 			if s == nil || s.GRPCClient == nil {
-				return
+				return batch
 			}
+			gen := kd.laneGen.Load()
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_, err := kd.sendBatchNotify(ctx, &bindings.BatchNotifyRequest{
 				Notifications: batch,
@@ -551,7 +616,7 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 						}
 					}
 					if len(refused) == 0 {
-						return
+						return nil
 					}
 					kd.peerRefusedWrites.Add(uint64(len(refused)))
 					logger.Warn("Peer refused local changes: its share is read-only",
@@ -559,15 +624,63 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 					if kd.OnEvent != nil {
 						kd.OnEvent("peer_refused_write:" + refused[0])
 					}
-					return
+					return nil
 				}
-				logger.Error("BatchNotify failed, falling back to individual", "count", len(batch), "error", err)
-				for _, req := range batch {
-					ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
-					_, _ = kd.sendNotify(ctx2, req)
-					cancel2()
+				// One by one, up to the first that meets a link that is down. A
+				// batch that only took too long can still get through this way.
+				sent := 0
+				if !isLaneFailure(err) || status.Code(err) == codes.DeadlineExceeded {
+					logger.Error("BatchNotify failed, falling back to individual", "count", len(batch), "error", err)
+					for ; sent < len(batch); sent++ {
+						ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+						_, err := kd.sendNotify(ctx2, batch[sent])
+						cancel2()
+						if err != nil && isLaneFailure(err) {
+							break
+						}
+					}
+				}
+				left = batch[sent:]
+				if len(left) > 0 {
+					if retryAt.IsZero() {
+						logger.Info("The link is down: changes wait for it", "count", len(left), "error", err)
+					}
+					downGen, retryAt = gen, time.Now().Add(notifyRetryWait.Load())
 				}
 			}
+			if len(left) == 0 {
+				retryAt = time.Time{}
+			}
+			// What went out is what the friend heard; a friend that restarts
+			// during the session hears it again (friend_restart.go).
+			kd.noteSentLocalChanges(batch[:len(batch)-len(left)])
+			return left
+		}
+
+		// keep takes back what the link did not carry, for the next flush. A
+		// newer change of the same path takes its place.
+		keep := func(left []*bindings.NotifyRequest) {
+			for _, req := range left {
+				if isDebouncedNotify(req.Type) {
+					pending[req.Path] = &pendingNotify{req: req, deadline: time.Now()}
+				} else {
+					immediate = append(immediate, req)
+				}
+			}
+		}
+
+		// leave ends the worker with the session. What did not go out is offered
+		// at the next session with this friend: a file saved in the moment the
+		// friend left never reached it (2026-12-30).
+		leave := func() {
+			kd.pendingNotifies.Add(-countImmediateNotifies(immediate))
+			for _, p := range pending {
+				kd.keepForFriend(friend, p.req)
+			}
+			for _, req := range immediate {
+				kd.keepForFriend(friend, req)
+			}
+			keepQueued()
 		}
 
 		for {
@@ -576,15 +689,13 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 			// bounds the post-cancel work to one iteration.
 			select {
 			case <-ctx.Done():
-				kd.pendingNotifies.Add(-countImmediateNotifies(immediate))
+				leave()
 				return
 			default:
 			}
 			select {
 			case <-ctx.Done():
-				// Session teardown: send nothing, balance the immediate-event
-				// counter, and die. A reconnect re-announces shared files.
-				kd.pendingNotifies.Add(-countImmediateNotifies(immediate))
+				leave()
 				return
 			case req, ok := <-notifyCh:
 				if !ok {
@@ -609,6 +720,10 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 					return
 				}
 
+				// The worker-local marks: what the friend can know of the path.
+				fresh, unsent := req.Type&markFresh != 0, req.Type&markUnsent != 0
+				req.Type &^= markFresh | markUnsent
+
 				if skipPeerSync(req.Path) {
 					continue
 				}
@@ -627,10 +742,16 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 					continue
 				case bindings.NotifyType_ADD_FILE, bindings.NotifyType_EDIT_FILE:
 					// Per-path debounce: update pending and reset deadline.
-					// Only send when the path is stable for 200ms.
+					// Only send when the path is stable for 200ms. An entry
+					// keeps the freshness its first event gave it: nothing of
+					// the path leaves before its flush.
+					if p := pending[req.Path]; p != nil {
+						fresh = p.fresh
+					}
 					pending[req.Path] = &pendingNotify{
 						req:      req,
 						deadline: time.Now().Add(200 * time.Millisecond),
+						fresh:    fresh,
 					}
 				case bindings.NotifyType_RENAME_FILE, bindings.NotifyType_RENAME_DIR:
 					// RENAME: send at the next tick. Re-target any pending ADD_FILE for the old
@@ -638,10 +759,38 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 					if old, exists := pending[req.OldPath]; exists {
 						delete(pending, req.OldPath)
 						retargetPendingAdd(old.req, req)
+						old.fresh = false // the new name can be one the friend knows
 						pending[req.Path] = old
 					}
+					delete(unsentDirs, req.OldPath) // the rename needs its source folder
 					immediate = append(immediate, req)
 				default:
+					// A file the friend never heard of, created (and maybe
+					// changed) and deleted inside the window: nothing goes out,
+					// the delete included.
+					if req.Type == bindings.NotifyType_REMOVE_FILE && fresh {
+						if p := pending[req.Path]; (p != nil && p.fresh) || (p == nil && unsent) {
+							delete(pending, req.Path)
+							kd.pendingNotifies.Add(-1) // counted on accept above
+							logger.Debug("Unsent file deleted: nothing sent", "path", req.Path)
+							continue
+						}
+					}
+					// The same for a folder made here and removed before its
+					// ADD_DIR left.
+					if req.Type == bindings.NotifyType_REMOVE_DIR {
+						if add := unsentDirs[req.Path]; add != nil && fresh {
+							immediate = dropRequest(immediate, add)
+							delete(unsentDirs, req.Path)
+							kd.pendingNotifies.Add(-2) // the ADD_DIR and this, counted on accept
+							logger.Debug("Unsent folder removed: nothing sent", "path", req.Path)
+							continue
+						}
+						delete(unsentDirs, req.Path)
+					}
+					if req.Type == bindings.NotifyType_ADD_DIR && fresh {
+						unsentDirs[req.Path] = req
+					}
 					// REMOVE, ADD_DIR, REMOVE_DIR, DISCONNECT: send immediately. On
 					// create-then-delete in the debounce window, drop the pending ADD.
 					if req.Type == bindings.NotifyType_REMOVE_FILE || req.Type == bindings.NotifyType_REMOVE_DIR {
@@ -651,12 +800,17 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 				}
 
 				// Flush immediate notifications if enough accumulated.
-				if len(immediate) >= 32 {
-					flush(immediate)
-					immediate = immediate[:0]
+				if len(immediate) >= 32 && !linkDown() {
+					batch := immediate
+					immediate = make([]*bindings.NotifyRequest, 0, 64)
+					clear(unsentDirs)
+					keep(flush(batch))
 				}
 
 			case <-ticker.C:
+				if linkDown() {
+					continue
+				}
 				// Check for expired debounce deadlines.
 				now := time.Now()
 				ready := make([]*bindings.NotifyRequest, 0, 16)
@@ -684,8 +838,9 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 				if len(immediate) > 0 {
 					ready = append(ready, immediate...)
 					immediate = immediate[:0]
+					clear(unsentDirs)
 				}
-				flush(ready)
+				keep(flush(ready))
 			}
 		}
 	}()
@@ -693,13 +848,22 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 	fs.OnLocalChange = func(event types.FileEvent) {
 		// A local write/rename supersedes any buffered peer REMOVE for the path.
 		kd.cancelRemoveOnLocalContent(event.Action, event.Path)
+		// The tracker follows a rename or delete here, with or without a session.
+		kd.followLocalMove(event)
 
 		// Snapshot under kd.mu; teardown rewrites kd.session on another goroutine.
 		kd.mu.Lock()
 		s := kd.session
 		kd.mu.Unlock()
 		if s == nil || s.GRPCClient == nil {
+			// No session carries it: the next one with the friend offers it.
+			if event.Action != types.CancelPendingNotify {
+				kd.noteWhileAway(event)
+			}
 			return
+		}
+		if event.Action == types.AddFile || event.Action == types.EditFile || event.Action == types.RenameFile {
+			kd.teleportSent.name(event.Path)
 		}
 
 		req := &bindings.NotifyRequest{
@@ -710,6 +874,12 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 		}
 		if event.Action == types.CancelPendingNotify {
 			req.Type = cancelPendingSentinel
+		}
+		if event.Fresh {
+			req.Type |= markFresh
+		}
+		if event.Unannounced {
+			req.Type |= markUnsent
 		}
 
 		// Attr may be nil for removal events.
@@ -740,6 +910,9 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 		default:
 			logger.Warn("Notification queue full, dropping", "path", event.Path)
 		}
+		if ctx.Err() != nil {
+			keepQueued() // the session ended meanwhile, and its worker with it
+		}
 	}
 
 	fs.OpenStreamProvider = kd.openStreamProvider
@@ -755,8 +928,54 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 	return nil
 }
 
+// wireFS gives a new FS the session's callbacks, at mount and at a setup that
+// finds none.
+func (kd *KeibiDrop) wireFS(fs *filesystem.FS) {
+	fs.OnRootReady = func() {
+		kd.mu.Lock()
+		s := kd.session
+		kd.mu.Unlock()
+		if s != nil {
+			kd.restoreAwayEdits(s.PeerFingerprint())
+		}
+		kd.BackfillRemoteFilesIntoFS() // Announces that beat the mount sit in the tracker.
+	}
+	fs.OnSlowFetch = kd.noteSlowFetch
+	fs.LinkRTT = kd.linkRTT
+	fs.OnLowDisk = kd.noteLowDisk
+	fs.OnCaseClash = kd.noteCaseClash
+	fs.LaneGen = &kd.laneGen
+}
+
 // quicReadsOff keeps on-demand reads on TCP with a direct QUIC lane up (see openStreamProvider).
 var quicReadsOff = os.Getenv("KEIBIDROP_QUIC_READS") == "0"
+
+// quicReadsMinRTT is the round trip from which a cache miss rides the QUIC
+// lane. Nearer, quic-go's cost per packet on macOS and Windows dominates;
+// farther, a miss on TCP waits behind read-ahead bytes.
+const quicReadsMinRTT = 15 * time.Millisecond
+
+// readRoute is how a stream provider routes the reads a blocked reader waits on.
+type readRoute int
+
+const (
+	readsOnTCP      readRoute = iota // TCP alone: no direct lane, or reads kept off it
+	readsOnQUIC                      // QUIC first, TCP the fallback: a far link
+	readsOnTCPSpare                  // TCP first, QUIC the fallback: a near link
+)
+
+// routeReads picks the route: a direct lane that is up and not switched off
+// carries the misses when the link is far or its round trip unknown, and is
+// the fallback when the link is near.
+func routeReads(laneUp, relayed, off bool, rtt time.Duration) readRoute {
+	if !laneUp || relayed || off {
+		return readsOnTCP
+	}
+	if rtt == 0 || rtt >= quicReadsMinRTT {
+		return readsOnQUIC
+	}
+	return readsOnTCPSpare
+}
 
 // openStreamProvider is the FUSE OpenStreamProvider callback. It snapshots the session under
 // kd.mu and returns nil if the session (or its gRPC client) is gone, so a goroutine waking from
@@ -781,8 +1000,12 @@ func (kd *KeibiDrop) openStreamProvider() types.FileStreamProvider {
 	// (2026-09-06). KEIBIDROP_QUIC_READS=0 keeps every read on TCP with the lane up,
 	// for A/B: on an uncongested direct leg from an Intel Mac the lane moved bulk
 	// bytes slower than TCP (BUGS 28), which is why the window no longer rides it.
-	if qcc != nil && !relayed && !quicReadsOff {
+	switch routeReads(qcc != nil, relayed, quicReadsOff, kd.linkRTT()) {
+	case readsOnQUIC:
 		return NewImplStreamProviderDual(s.GRPCClient, bindings.NewKeibiServiceClient(qcc)).WithFetchHook(kd.noteFetch)
+	case readsOnTCPSpare:
+		// A near link reads on TCP; the direct lane carries the reads while TCP is down.
+		return NewImplStreamProviderSpare(s.GRPCClient, bindings.NewKeibiServiceClient(qcc)).WithFetchHook(kd.noteFetch)
 	}
 	return NewImplStreamProvider(s.GRPCClient).WithFetchHook(kd.noteFetch)
 }
@@ -820,18 +1043,21 @@ func (kd *KeibiDrop) connectGRPCClientWithRetry(timeout time.Duration) error {
 				logger.Debug("grpc dial attempt failed, retrying", "err", err)
 			} else {
 				newClient := bindings.NewKeibiServiceClient(conn)
-				s.GRPCClient = newClient
 				// Publish the client stack under kd.mu, gated on tearingDown: a reconnect
-				// finishing after teardown must not resurrect it.
+				// finishing after teardown must not resurrect it. The session's
+				// copy too: rpcSession reads it under kd.mu from the watcher
+				// goroutines.
 				kd.mu.Lock()
 				if kd.tearingDown.Load() {
 					kd.mu.Unlock()
 					_ = conn.Close()
 					return fmt.Errorf("connect grpc client: shutting down")
 				}
+				s.GRPCClient = newClient
 				kd.grpcClientConn = conn
 				kd.KDClient = newClient
 				kd.mu.Unlock()
+				kd.laneGen.Add(1)
 				logger.Info("connected to grpc server")
 				return nil
 			}
@@ -845,18 +1071,42 @@ func (kd *KeibiDrop) connectGRPCClientWithRetry(timeout time.Duration) error {
 // context cancellation. The DISCONNECT handler returns a response on the same gRPC server we
 // then tear down; without this wait the teardown races the response write and crashes the
 // server or leaks the Serve()/ClientConn goroutines. Declared as var so tests can shrink it.
-var grpcDisconnectGraceDelay = 250 * time.Millisecond
+var grpcDisconnectGraceDelay = seam.New(250 * time.Millisecond)
+
+// dropRequest removes r (by identity) from list and keeps the order.
+func dropRequest(list []*bindings.NotifyRequest, r *bindings.NotifyRequest) []*bindings.NotifyRequest {
+	for i, x := range list {
+		if x == r {
+			return append(list[:i], list[i+1:]...)
+		}
+	}
+	return list
+}
 
 // cancelPendingSentinel marks a worker-local request (drop the queued
 // ADD/EDIT for the path). Outside every proto value; never serialized.
 const cancelPendingSentinel bindings.NotifyType = 999
+
+// markFresh and markUnsent carry types.FileEvent.Fresh and Unannounced on a
+// queued request's Type, from OnLocalChange to the notify worker. Outside every
+// proto value; the worker strips them before it stores or sends the request.
+const (
+	markFresh  bindings.NotifyType = 1 << 16
+	markUnsent bindings.NotifyType = 1 << 17
+)
 
 // handleNotifyDisconnect runs the post-DISCONNECT teardown: clear the FUSE view (keeping the
 // mount alive for reconnect), then sleep the grace window so the in-flight DISCONNECT response
 // flushes before we cancel the context. Must run in a goroutine separate from the gRPC handler,
 // which is still writing the response when this runs.
 func (kd *KeibiDrop) handleNotifyDisconnect() {
+	// This session's cancel: the front end can end it first and start the next one
+	// before the grace window is over.
+	kd.mu.Lock()
+	cancel := kd.Cancel
+	kd.mu.Unlock()
 	kd.peerSaidGoodbye.Store(true)
+	kd.peerLeaving.Store(true)
 	if kd.FS != nil {
 		// Keep the FUSE mount alive across the disconnect: cgofuse allows only one mount per
 		// process, so a remount on reconnect is fragile. CancelInFlight cancels in-flight reads
@@ -864,8 +1114,8 @@ func (kd *KeibiDrop) handleNotifyDisconnect() {
 		// re-fetch; a different peer drops them at its next handshake. Full Unmount is on app exit.
 		kd.FS.CancelInFlight()
 	}
-	time.Sleep(grpcDisconnectGraceDelay)
-	kd.cancelContext()
+	time.Sleep(grpcDisconnectGraceDelay.Load())
+	kd.endSession(cancel)
 }
 
 // kdServerKeepalive is the keepalive of both gRPC servers. The inbound server
@@ -873,7 +1123,7 @@ func (kd *KeibiDrop) handleNotifyDisconnect() {
 // that reaps silent conns after 120 s. A ping goes out only after Time with
 // nothing read, so a transfer never pings. Timeout stays above the browser's
 // 20 s, so a stalled link is not cut here first. A var: tests shrink Time.
-var kdServerKeepalive = keepalive.ServerParameters{Time: 45 * time.Second, Timeout: 60 * time.Second}
+var kdServerKeepalive = seam.New(keepalive.ServerParameters{Time: 45 * time.Second, Timeout: 60 * time.Second})
 
 // kdServerKeepalivePolicy accepts a client that pings every 30 s or slower with
 // no stream open, so a browser that adds client pings is not sent GOAWAY.
@@ -889,7 +1139,7 @@ func kdServerOptions() []grpc.ServerOption {
 		grpc.InitialConnWindowSize(config.GRPCWindowSize),
 		grpc.WriteBufferSize(config.GRPCIOBufferSize),
 		grpc.ReadBufferSize(config.GRPCIOBufferSize),
-		grpc.KeepaliveParams(kdServerKeepalive),
+		grpc.KeepaliveParams(kdServerKeepalive.Load()),
 		grpc.KeepaliveEnforcementPolicy(kdServerKeepalivePolicy),
 	}
 }
@@ -925,6 +1175,8 @@ func (kd *KeibiDrop) startGRPCServer() error {
 
 	ln := NewSingleConnListener(inboundConn)
 
+	// The shared-file watcher reads this connection's tracker.
+	kd.shareTracker.Store(kd.SyncTracker)
 	svc := &service.KeibidropServiceImpl{
 		Session:       s,
 		Logger:        kd.logger.With("component", "keibidrop-server"),
@@ -932,6 +1184,15 @@ func (kd *KeibiDrop) startGRPCServer() error {
 		OnEvent:       kd.OnEvent,
 		OnDisconnect:  kd.handleNotifyDisconnect,
 		ShareReadOnly: kd.ShareReadOnly,
+		// A friend's transfer offer (0.6.0): the engine applies the trust
+		// policy.
+		OnTransferOffer: kd.onTransferOffer,
+		// The friend opened a no-FUSE shared file: check it for edits.
+		OnSharedFileRead: kd.KickShareCheck,
+		// What the handlers may pack for the peer.
+		PeerCodec: kd.CodecPolicy,
+		// Whose files the friend may ask for by name.
+		OthersOnly: kd.offeredOnlyElsewhere,
 	}
 	// Re-wire the FUSE tree here: a reconnect rebuilds KDSvc but the post-mount wiring in
 	// Run() is not re-run, so without this a reconnected FUSE peer would never show

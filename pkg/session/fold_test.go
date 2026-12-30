@@ -107,6 +107,7 @@ func TestSession_FoldExchangeMatches(t *testing.T) {
 // entries skipped. Guards the responder-side hook, which skips the eager-fold driver.
 func TestSession_FoldStagesExtraConns(t *testing.T) {
 	key := testkit.RandBytes(t, 32)
+	sessKey := testkit.RandBytes(t, 32)
 	suite := kbc.CipherChaCha20
 	sekX := testkit.RandBytes(t, kbc.KeySize)
 	sekY := testkit.RandBytes(t, kbc.KeySize)
@@ -118,8 +119,9 @@ func TestSession_FoldStagesExtraConns(t *testing.T) {
 		SEKOutbound:           sekX,
 		PeerSupportsKeyUpdate: true,
 		Session: &SessionSockets{
-			Inbound:  NewSecureConn(&writeSink{}, key, suite, NoncePrefixInbound),
-			Outbound: NewSecureConn(&writeSink{}, key, suite, NoncePrefixOutbound),
+			// Their own key: the extra conns already started writers from key.
+			Inbound:  NewSecureConn(&writeSink{}, sessKey, suite, NoncePrefixInbound),
+			Outbound: NewSecureConn(&writeSink{}, sessKey, suite, NoncePrefixOutbound),
 		},
 		ExtraFoldConns: func() []*SecureConn { return []*SecureConn{extraIn, extraOut, nil} },
 	}

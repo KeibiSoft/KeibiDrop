@@ -4,6 +4,7 @@
 package session
 
 import (
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"io"
 	"log/slog"
 	"net"
@@ -50,7 +51,7 @@ func TestHandshake_LegShapeHintsCross(t *testing.T) {
 // A peer that sends neither field (every release before this one) decodes as false.
 func TestHandshake_LegShapeHintsDefaultOff(t *testing.T) {
 	alice, msg := buildHandshakeFixture(t)
-	alice.ExpectedPeerFingerprint = "TOFU"
+	alice.ExpectedPeerFingerprint = msg.Fingerprint
 	conn := pipeWithMessage(t, msg)
 	defer conn.Close()
 	require.NoError(t, PerformInboundHandshake(alice, conn))
@@ -80,9 +81,7 @@ func TestHandshake_MixedLegAckRoundTrip(t *testing.T) {
 // A dial that lands in an idle backlog (nobody accepts) gets no byte back: the
 // joiner gives the leg up within the ack timeout instead of keeping a phantom.
 func TestHandshake_JoinerGivesUpALegNobodyTook(t *testing.T) {
-	orig := mixedAckTimeout
-	mixedAckTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { mixedAckTimeout = orig })
+	testkit.Swap(t, mixedAckTimeout, 200*time.Millisecond)
 	_, bob := legTestPair(t)
 	bob.OwnMixedLegs = true
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -99,9 +98,7 @@ func TestHandshake_JoinerGivesUpALegNobodyTook(t *testing.T) {
 // went away) fails the creator's handshake, so the accept loop closes it and
 // accepts again instead of keeping a dead leg.
 func TestHandshake_CreatorRefusesALegWhoseJoinerLeft(t *testing.T) {
-	orig := mixedAckTimeout
-	mixedAckTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { mixedAckTimeout = orig })
+	testkit.Swap(t, mixedAckTimeout, 200*time.Millisecond)
 	alice, bob := legTestPair(t)
 	bob.OwnMixedLegs = true
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

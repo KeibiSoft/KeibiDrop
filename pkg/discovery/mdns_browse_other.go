@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2025 KeibiSoft S.R.L.
 
-//go:build !darwin || ios
+//go:build !darwin || ios || !cgo
 
 package discovery
 
@@ -103,6 +103,19 @@ func (s *Service) mdnsBrowseMulticast(ctx context.Context) {
 				}
 				c.port = r.SrvPort
 
+			case dnsTypeTXT:
+				instanceName := extractInstanceName(r.Name)
+				if instanceName == "" || instanceName == s.name {
+					continue
+				}
+				c, ok := candidates[instanceName]
+				if !ok {
+					c = &mdnsCandidate{name: instanceName}
+					candidates[instanceName] = c
+				}
+				c.displayName = cleanTXTValue(r.Txt["name"])
+				c.kind = cleanTXTValue(r.Txt["kind"])
+
 			case dnsTypeA:
 				for _, c := range candidates {
 					if c.ipv4 == nil {
@@ -115,9 +128,13 @@ func (s *Service) mdnsBrowseMulticast(ctx context.Context) {
 
 		for name, c := range candidates {
 			if c.port > 0 && c.ipv4 != nil {
+				if s.isOwnAddr(c.ipv4.String(), int(c.port)) {
+					delete(candidates, name) // our own record, maybe under an old name
+					continue
+				}
 				peerAddr := fmt.Sprintf("%s:%d", c.ipv4.String(), c.port)
 				s.mu.Lock()
-				s.upsertPeer(c.name, peerAddr)
+				s.upsertPeerInfo(c.name, peerAddr, c.displayName, c.kind)
 				s.mu.Unlock()
 				delete(candidates, name)
 			}

@@ -178,3 +178,23 @@ func TestUpdateKeyPersistsWriterPrefix(t *testing.T) {
 	require.Equal(t, prefixBytes(NoncePrefixInbound), got[1][:4], "UpdateKey must keep the inbound prefix")
 	require.Equal(t, uint64(1), binary.BigEndian.Uint64(got[1][4:]), "counter resets after rekey")
 }
+
+// What arrives counts before and after a key update, sealed and in full.
+func TestHeard_CountsWhatArrives(t *testing.T) {
+	near, far := net.Pipe()
+	defer near.Close()
+	defer far.Close()
+	key, newKey := testkit.RandBytes(t, 32), testkit.RandBytes(t, 32)
+	in, out := NewSecureConn(near, key, kbc.CipherAES256, NoncePrefixInbound), NewSecureConn(far, key, kbc.CipherAES256, NoncePrefixOutbound)
+	frame := uint64(lengthHeaderSize + kbc.NonceSize + 5 + 16) // a five-byte message
+	for i, k := range [][]byte{nil, newKey} {
+		if k != nil {
+			in.UpdateKey(k)
+			out.UpdateKey(k)
+		}
+		go func() { _ = out.WriteMessage([]byte("hello")) }()
+		_, err := in.ReadMessage()
+		require.NoError(t, err)
+		require.Equal(t, uint64(i+1)*frame, in.Heard())
+	}
+}
