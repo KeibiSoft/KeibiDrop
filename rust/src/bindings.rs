@@ -8577,6 +8577,12 @@ extern "C" {
     pub fn KD_InviteCancel(id: *mut ::std::os::raw::c_char);
 }
 extern "C" {
+    pub fn KD_InviteSetNote(
+        id: *mut ::std::os::raw::c_char,
+        note: *mut ::std::os::raw::c_char,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
     pub fn KD_OpenInvites() -> *mut ::std::os::raw::c_char;
 }
 extern "C" {

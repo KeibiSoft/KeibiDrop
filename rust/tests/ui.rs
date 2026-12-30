@@ -588,6 +588,7 @@ fn a_nearby_device_row_connects_to_that_device() {
 #[test]
 fn connect_takes_a_typed_code_without_add() {
     let app = app();
+    app.set_new_view(false); // the old view's cards
     let fired = Rc::new(Cell::new(false));
     let f = fired.clone();
     app.on_connect_pressed(move || f.set(true));
@@ -607,6 +608,7 @@ fn connect_takes_a_typed_code_without_add() {
 #[test]
 fn a_bad_code_shows_the_engines_sentence() {
     let app = app();
+    app.set_new_view(false); // the old view's cards
     let sentence = "No invite matches this code. A code lasts ten minutes; check the characters or ask your friend for a new one.";
     app.set_peer_code_error(true);
     app.set_peer_code_hint(sentence.into());
@@ -646,6 +648,7 @@ fn start_at_login_switch_fires_its_callback() {
 #[test]
 fn waiting_line_names_what_is_missing() {
     let app = app();
+    app.set_new_view(false); // the old view's cards
     let waiting = "Waiting for the other side. They need your code too.";
     assert_eq!(
         ElementHandle::find_by_accessible_label(&app, waiting).count(),
@@ -1509,9 +1512,7 @@ fn a_notification_carries_what_it_answers() {
     assert_eq!(Answer::from_parts("offer", ""), None);
 }
 
-// ---- The one-link invite sheet and the old view / new view chip ----
-
-const VIEW_CHIP: &str = "Switch between the old view and the new view";
+// ---- One code connects both: the new view's first screen ----
 
 fn tap(app: &MainWindow, label: &str) {
     one(app, label).invoke_accessible_default_action();
@@ -1523,101 +1524,177 @@ fn absent(app: &MainWindow, label: &str) -> bool {
         .is_none()
 }
 
-// Records which of the two Invite link routes fired.
-fn record_invite_routes(app: &MainWindow) -> (Rc<Cell<bool>>, Rc<Cell<bool>>) {
-    let opened = Rc::new(Cell::new(false));
-    let copied = Rc::new(Cell::new(false));
-    let (o, c) = (opened.clone(), copied.clone());
-    app.on_add_open(move || o.set(true));
-    app.on_copy_invite_link(move || c.set(true));
-    (opened, copied)
+// Records the presses of the two cards by name.
+fn record_presses(app: &MainWindow) -> Rc<RefCell<Vec<String>>> {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let s = seen.clone();
+    app.on_add_make(move |form, own| s.borrow_mut().push(format!("make {form} own={own}")));
+    let s = seen.clone();
+    app.on_add_copy(move || s.borrow_mut().push("copy".into()));
+    let s = seen.clone();
+    app.on_add_cancel(move || s.borrow_mut().push("cancel invite".into()));
+    let s = seen.clone();
+    app.on_add_peer_code(move || s.borrow_mut().push("look up".into()));
+    let s = seen.clone();
+    app.on_connect_pressed(move || s.borrow_mut().push("connect".into()));
+    let s = seen.clone();
+    app.on_cancel_connect_pressed(move || s.borrow_mut().push("cancel connect".into()));
+    seen
 }
 
+fn open_invite(app: &MainWindow, form: &str, text: &str) {
+    app.set_add_id("id".into());
+    app.set_add_form(form.into());
+    app.set_add_text(text.into());
+    app.set_add_expires("22:31".into());
+}
+
+// People looked for the short code and did not find it (2026-12-29): it was behind a
+// button called Invite link. It is on the first screen, one press away.
 #[test]
-fn new_view_invite_link_opens_the_sheet() {
+fn the_first_screen_makes_a_code_or_a_link_with_one_press() {
     let app = app();
     assert!(app.get_new_view(), "the app must start in the new view");
-    let (opened, copied) = record_invite_routes(&app);
-    tap(&app, "Add a device or friend");
-    assert!(opened.get(), "new view: Invite link did not open the sheet");
-    assert!(!copied.get(), "new view: Invite link copied the old link");
-}
-
-#[test]
-fn old_view_invite_link_copies_the_old_link() {
-    let app = app();
-    let (opened, copied) = record_invite_routes(&app);
-    tap(&app, VIEW_CHIP);
-    assert!(!app.get_new_view(), "the chip did not switch to the old view");
-    tap(&app, "Copy invite link");
-    assert!(copied.get(), "old view: Invite link did not copy the old link");
-    assert!(!opened.get(), "old view: Invite link opened the sheet");
-    tap(&app, VIEW_CHIP);
-    assert!(app.get_new_view(), "the chip did not switch back");
-}
-
-#[test]
-fn view_chip_closes_the_sheet() {
-    let app = app();
-    app.set_add_visible(true);
-    tap(&app, VIEW_CHIP);
-    assert!(!app.get_add_visible(), "the sheet stayed open in the old view");
-}
-
-#[test]
-fn invite_sheet_sends_form_and_trust() {
-    let app = app();
-    app.set_add_visible(true);
-    let made = Rc::new(RefCell::new(Vec::new()));
-    let m = made.clone();
-    app.on_add_make(move |form, own| m.borrow_mut().push((form.to_string(), own)));
-    tap(&app, "Make an invite link and copy it");
-    tap(&app, "Invite one of my own devices");
-    tap(&app, "Make a short invite code");
-    tap(&app, "Invite a friend");
-    tap(&app, "Make a short invite code");
+    let seen = record_presses(&app);
+    tap(&app, "Show code");
+    tap(&app, "Copy link");
+    toggle(&app, "Own device").invoke_accessible_default_action();
+    tap(&app, "Show code");
+    app.set_add_busy(true);
+    tap(&app, "Show code"); // the relay is being asked
     assert_eq!(
-        *made.borrow(),
+        *seen.borrow(),
         vec![
-            ("link".to_string(), false),
-            ("code".to_string(), true),
-            ("code".to_string(), false),
+            "make code own=false",
+            "make link own=false",
+            "make code own=true"
         ]
     );
 }
 
+// Each press used to make another invite, eleven in one evening, and none could
+// be seen. The open one is shown, to send again or to cancel.
 #[test]
-fn invite_sheet_join_copy_cancel_and_close_fire() {
+fn an_open_invite_is_shown_and_not_made_again() {
     let app = app();
-    app.set_add_visible(true);
-    let fired = Rc::new(RefCell::new(Vec::<&str>::new()));
-    let (j, c, x) = (fired.clone(), fired.clone(), fired.clone());
-    app.on_add_join(move |_| j.borrow_mut().push("join"));
-    app.on_add_copy_link(move || c.borrow_mut().push("copy"));
-    app.on_add_cancel_invites(move || x.borrow_mut().push("cancel"));
+    let seen = record_presses(&app);
+    open_invite(&app, "code", "K7Q2-M4XP");
     assert!(
-        absent(&app, "Cancel every open invite"),
-        "Cancel invites shows with no open invite"
+        absent(&app, "Show code"),
+        "a second invite is one press away"
     );
-    app.set_add_open_count(2);
-    tap(&app, "Join with this code or link");
-    tap(&app, "Copy the invite link");
-    tap(&app, "Cancel every open invite");
-    assert_eq!(*fired.borrow(), vec!["join", "copy", "cancel"]);
-    assert_on_screen(&one(&app, "Close the invite sheet"), "the sheet's Close");
-    tap(&app, "Close the invite sheet");
-    assert!(!app.get_add_visible(), "Close left the sheet open");
+    let shown = one(&app, "Your invite code");
+    assert_on_screen(&shown, "the code");
+    assert_eq!(shown.accessible_value().unwrap(), "K7Q2-M4XP");
+    tap(&app, "Copy code");
+    tap(&app, "Cancel invite");
+    open_invite(&app, "link", "https://keibidrop.com/join.html#i=abc");
+    assert!(absent(&app, "Copy code"));
+    tap(&app, "Copy link");
+    assert_eq!(*seen.borrow(), vec!["copy", "cancel invite", "copy"]);
 }
 
+// One button: look the code up, connect, cancel, each when it is next.
 #[test]
-fn invite_sheet_shows_the_code_in_place_of_the_link() {
+fn join_connect_and_cancel_are_one_button() {
     let app = app();
-    app.set_add_visible(true);
-    app.set_add_code("K7Q2-M4XP".into());
-    assert!(
-        absent(&app, "Copy the invite link"),
-        "the link field shows while a code is on screen"
+    let seen = record_presses(&app);
+    tap(&app, "Join"); // nothing typed
+    app.set_peer_code("K7Q2M4XP".into());
+    tap(&app, "Join");
+    app.set_peer_code_added(true);
+    tap(&app, "Connect");
+    app.set_room_action(1);
+    tap(&app, "Cancel");
+    app.set_room_action(3); // disconnecting
+    tap(&app, "Cancel");
+    assert_eq!(*seen.borrow(), vec!["look up", "connect", "cancel connect"]);
+}
+
+// An invite needs one answer. "You both press Connect" is for the long codes of
+// 0.5, in the new view and in the old one.
+#[test]
+fn only_a_long_code_needs_both_to_press_connect() {
+    let app = app();
+    app.set_peer_code_added(true);
+    app.set_peer_code_hint("Found Kai's laptop.".into());
+    app.set_join_fp("fp".into());
+    assert_eq!(count(&app, "Found Kai's laptop."), 1);
+    app.set_new_view(false);
+    assert!(absent(&app, "You both press Connect."));
+
+    app.set_join_fp("".into());
+    assert_eq!(count(&app, "You both press Connect."), 1);
+    app.set_new_view(true);
+    assert_eq!(
+        count(&app, "Found Kai's laptop. You both press Connect."),
+        1
     );
-    app.set_add_code("".into());
-    assert!(!absent(&app, "Copy the invite link"), "the link field is gone");
+}
+
+fn count(app: &MainWindow, label: &str) -> usize {
+    ElementHandle::find_by_accessible_label(app, label).count()
+}
+
+// The connect screen is absolutely positioned: the cards end above the contacts
+// panel (y=546) and nothing in them overlaps.
+#[test]
+fn the_new_cards_fit_above_the_contacts() {
+    let app = app();
+    for open in [false, true] {
+        let first = if open {
+            open_invite(&app, "code", "K7Q2-M4XP");
+            ["Your invite code", "Copy code", "Cancel invite"]
+        } else {
+            ["Show code", "Copy link", "Own device"]
+        };
+        let mut boxes = Vec::new();
+        for label in first.iter().chain(&["Join", "Copy my long code"]) {
+            let el = ElementHandle::find_by_accessible_label(&app, label)
+                .next()
+                .unwrap_or_else(|| panic!("no {label}"));
+            let (at, size) = (el.absolute_position(), el.size());
+            assert!(at.y + size.height <= 546.0, "{label} covers the contacts");
+            for (other, x, y, w, h) in &boxes {
+                assert!(
+                    at.x >= x + w
+                        || at.x + size.width <= *x
+                        || at.y >= y + h
+                        || at.y + size.height <= *y,
+                    "{label} covers {other}"
+                );
+            }
+            boxes.push((*label, at.x, at.y, size.width, size.height));
+        }
+    }
+}
+
+// Neither the local network nor incognito can use an invite: both keep the two
+// long codes.
+#[test]
+fn local_mode_and_incognito_keep_the_long_codes() {
+    let app = app();
+    assert!(absent(&app, "Copy my code"));
+    app.set_incognito_mode(true);
+    assert!(absent(&app, "Show code") && !absent(&app, "Copy my code"));
+    app.set_incognito_mode(false);
+    app.set_local_mode(true);
+    assert!(absent(&app, "Show code") && !absent(&app, "Copy my code"));
+}
+
+// The chip that switches the views is for the people who compare them. It says
+// what a press does: "Old view" read as what was on the screen.
+#[test]
+fn the_view_chip_is_off_in_a_release_and_says_what_it_does() {
+    const VIEW_CHIP: &str = "Switch between the old view and the new view";
+    let app = app();
+    assert!(absent(&app, VIEW_CHIP));
+    app.set_view_switch(true);
+    assert_eq!(count(&app, "Show the old view"), 1);
+    tap(&app, VIEW_CHIP);
+    assert!(!app.get_new_view());
+    assert!(absent(&app, "Show code") && !absent(&app, "Copy invite link"));
+    assert_eq!(count(&app, "Show the new view"), 1);
+    tap(&app, VIEW_CHIP);
+    assert!(app.get_new_view(), "the chip did not switch back");
 }

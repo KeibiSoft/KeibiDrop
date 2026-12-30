@@ -40,38 +40,110 @@ fn invite_link(code: &str) -> String {
     }
 }
 
-/// An invite the engine made (common.Invite): the sheet shows the link or the
-/// code and when it expires.
-#[derive(Deserialize, Default)]
-struct CreatedInvite {
+/// An invite of this device (common.Invite), the fields shown.
+#[derive(Deserialize, Default, Clone)]
+struct Invite {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    form: String,
     #[serde(default)]
     code: String,
     #[serde(default)]
     invite_link: String,
     #[serde(default)]
     expires_at: String,
+    #[serde(default)]
+    note: String,
 }
 
-/// KD_InviteCreate: form "link" or "code", trust "mine" or "friend". The
-/// engine starts its wait for the answer. Err holds the engine's error.
-fn invite_create(form: &str, trust: &str) -> Result<CreatedInvite, String> {
+impl Invite {
+    /// What the person sends: the code or the link.
+    fn text(&self) -> &str {
+        if self.form == "code" {
+            &self.code
+        } else {
+            &self.invite_link
+        }
+    }
+
+    /// When it stops working. A code lasts minutes, so its day says nothing.
+    fn until(&self) -> String {
+        let when = short_time(&self.expires_at);
+        match (self.form.as_str(), when.split_once(' ')) {
+            ("code", Some((_, time))) => time.to_string(),
+            _ => when,
+        }
+    }
+}
+
+/// Makes the invite and keeps who it is for. The engine closes the one before,
+/// and starts its wait for the answer. Err holds the engine's error.
+fn invite_create(form: &str, trust: &str, note: &str) -> Result<Invite, String> {
     let (Ok(f), Ok(t)) = (CString::new(form), CString::new(trust)) else {
         return Err(String::new());
     };
-    let inv: Option<CreatedInvite> = unsafe {
+    let made: Option<Invite> = unsafe {
         c_json(bindings::KD_InviteCreate(
             f.as_ptr() as *mut i8,
             t.as_ptr() as *mut i8,
         ))
     };
-    inv.ok_or_else(get_last_error_raw)
+    let made = made.ok_or_else(get_last_error_raw)?;
+    invite_note(&made.id, note);
+    Ok(made)
 }
 
-/// The number of open invites, for the sheet's "N invites open" line.
-fn refresh_open_invites(app: &MainWindow) {
-    let open: Vec<serde_json::Value> =
-        unsafe { c_json(bindings::KD_OpenInvites()) }.unwrap_or_default();
-    app.set_add_open_count(open.len() as i32);
+/// Keeps who the open invite is for, on this device only.
+fn invite_note(id: &str, note: &str) {
+    if let (Ok(i), Ok(n)) = (CString::new(id), CString::new(note.trim())) {
+        unsafe { bindings::KD_InviteSetNote(i.as_ptr() as *mut i8, n.as_ptr() as *mut i8) };
+    }
+}
+
+/// Puts the open invite on the first screen, or clears it: made, answered,
+/// expired, or kept from the last run. The note field is the person's while the
+/// same invite stays open.
+fn show_open_invite(app: &MainWindow) {
+    let open: Vec<Invite> = unsafe { c_json(bindings::KD_OpenInvites()) }.unwrap_or_default();
+    let inv = open.into_iter().next().unwrap_or_default();
+    if app.get_add_id() == inv.id.as_str() {
+        return;
+    }
+    app.set_add_id(inv.id.as_str().into());
+    app.set_add_form(inv.form.as_str().into());
+    app.set_add_text(inv.text().into());
+    app.set_add_expires(inv.until().into());
+    app.set_add_for(inv.note.as_str().into());
+}
+
+/// The name a friend sees: the one the person gave, else the computer's.
+fn own_name() -> String {
+    let read = |p: *mut std::os::raw::c_char| {
+        if p.is_null() {
+            return String::new();
+        }
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().to_string()
+    };
+    let given = read(unsafe { bindings::KD_GetName() });
+    if given.is_empty() {
+        read(unsafe { bindings::KD_DefaultDeviceName() })
+    } else {
+        given
+    }
+}
+
+/// Saves the name on the first screen before a friend is told it.
+fn save_own_name(name: &str) {
+    let Ok(c) = CString::new(name.trim()) else {
+        return;
+    };
+    unsafe {
+        let p = bindings::KD_GetName();
+        if p.is_null() || CStr::from_ptr(p) != c.as_c_str() {
+            bindings::KD_SetName(c.as_ptr() as *mut i8);
+        }
+    }
 }
 
 /// "2026-12-09T20:55:01.5+02:00" becomes "2026-12-09 20:55".
@@ -82,7 +154,7 @@ fn short_time(rfc3339: &str) -> String {
     }
 }
 
-/// Whether an engine event ends the session, so the UI unmounts, tells the peer
+/// Whether an engine event ends the session, so the UI closes it, tells the peer
 /// to disconnect and returns to the connect screen.
 ///
 /// A lost heartbeat does not. The engine starts a reconnect the moment it
@@ -97,6 +169,22 @@ fn event_ends_the_session(evt: &str) -> bool {
         return false;
     }
     evt.starts_with("peer_disconnected:") || evt.starts_with("gave_up:")
+}
+
+/// The notice after a session: who ended it, and in Teleport mode where the
+/// friend's files are now. The engine keeps them for the same friend and drops
+/// them for another one (teleport_switched).
+fn session_ended_text(friend_left: bool, teleport: bool) -> &'static str {
+    match (friend_left, teleport) {
+        (true, true) => {
+            "Your friend disconnected. Their files stay in Teleport until you connect with someone else."
+        }
+        (true, false) => "Your friend disconnected.",
+        (false, true) => {
+            "Disconnected. Your friend's files stay in Teleport until you connect with someone else."
+        }
+        (false, false) => "",
+    }
 }
 
 fn walkdir(dir: &Path) -> Vec<std::path::PathBuf> {
@@ -632,6 +720,29 @@ fn get_last_error_raw() -> String {
 
 /// One plain sentence for a failed engine start, naming the usual causes.
 fn engine_start_message(raw: &str) -> String {
+    // The engine stops rather than go on under a temporary code: say first that
+    // the person's own data is still there.
+    if let Some(cause) = raw.strip_prefix("identity_unusable:") {
+        if cause.contains("passphrase required") {
+            return "Your code and contacts are protected with a passphrase, and this app cannot ask for it yet. Start KeibiDrop with the kd command instead.".to_string();
+        }
+        if cause.contains("keychain") {
+            return format!(
+                "KeibiDrop could not read its key from this computer's password store. Press Retry and allow it. Your code and contacts are still saved. ({})",
+                cause
+            );
+        }
+        return format!(
+            "KeibiDrop could not open your saved code and contacts. They are still on this computer, and nothing was replaced. ({})",
+            cause
+        );
+    }
+    if let Some(cause) = raw.strip_prefix("settings_unreadable:") {
+        return format!(
+            "KeibiDrop could not read its settings file. Correct the line named here, or delete the file to start with the default settings, then press Retry. ({})",
+            cause
+        );
+    }
     let lower = raw.to_lowercase();
     if lower.contains("address already in use") {
         return format!(
@@ -679,40 +790,37 @@ fn get_last_error() -> String {
     }
 }
 
-// The persisted connect-at-startup target: a contact name or a full
-// fingerprint, empty when off.
-unsafe fn config_auto_connect_peer() -> String {
+/// One setting as this run has it, empty when the engine knows none: the config
+/// file, and the environment over it. The engine alone reads the environment for
+/// a setting, so NO_FUSE=0 means the same here as in kd.
+unsafe fn config_value(key: &str) -> String {
     let ptr = bindings::KD_GetConfig();
     if ptr.is_null() {
         return String::new();
     }
-    let blob = CStr::from_ptr(ptr).to_string_lossy().to_string();
-    for line in blob.lines() {
-        if let Some((key, val)) = line.split_once('=') {
-            if key.trim() == "auto_connect_peer" {
-                return val.trim().to_string();
-            }
-        }
-    }
-    String::new()
+    value_in(&CStr::from_ptr(ptr).to_string_lossy(), key)
+}
+
+/// The value of key in the engine's "key=value" lines.
+fn value_in(lines: &str, key: &str) -> String {
+    lines
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(k, _)| k.trim() == key)
+        .map(|(_, v)| v.trim().to_string())
+        .unwrap_or_default()
+}
+
+// The persisted connect-at-startup target: a contact name or a full
+// fingerprint, empty when off.
+unsafe fn config_auto_connect_peer() -> String {
+    config_value("auto_connect_peer")
 }
 
 // Where the friend's files show: the engine's share_path (the share folder in
 // the mount). The app opens and shows it as given and never builds it itself.
 unsafe fn config_share_path() -> String {
-    let ptr = bindings::KD_GetConfig();
-    if ptr.is_null() {
-        return String::new();
-    }
-    let blob = CStr::from_ptr(ptr).to_string_lossy().to_string();
-    for line in blob.lines() {
-        if let Some((key, val)) = line.split_once('=') {
-            if key.trim() == "share_path" {
-                return val.trim().to_string();
-            }
-        }
-    }
-    String::new()
+    config_value("share_path")
 }
 
 /// Puts the config's values on the Settings card: at start, after a refused
@@ -938,15 +1046,23 @@ struct InviteOffer {
     full_code: bool,
 }
 
-/// The line under the code field for an invite: who and their safety words,
-/// and, when the invite asks to be one of the person's own devices, that it is
-/// saved as a friend. The desktop has no switch for that choice yet.
-fn invite_hint(who: &str, offer: &InviteOffer) -> String {
-    let mut hint = format!("Connect to {}. Safety words: {}.", who, offer.safety_words);
+/// The line under the code field for an invite: who it is, once, their safety
+/// words, and, when the invite asks to be one of the person's own devices, that
+/// it is saved as a friend. The desktop has no switch for that choice yet.
+fn invite_hint(offer: &InviteOffer) -> String {
+    let mut hint = if offer.name.is_empty() {
+        format!(
+            "Found a friend with the safety words {}.",
+            offer.safety_words
+        )
+    } else {
+        format!(
+            "Found {}. Safety words: {}.",
+            offer.name, offer.safety_words
+        )
+    };
     if offer.trust == "mine" {
-        hint.push_str(
-            " The invite asks to be one of your own devices; KeibiDrop saves it as a friend.",
-        );
+        hint.push_str(" Asks to be your own device, saved as a friend.");
     }
     hint
 }
@@ -1255,7 +1371,8 @@ fn resolve_peer_code(weak: &slint::Weak<MainWindow>, then_connect: bool) -> Reso
     }
     app.set_peer_code_error(false);
     app.set_error_message(slint::SharedString::default());
-    app.set_status_message("Checking the code...".into());
+    app.set_status_message(slint::SharedString::default());
+    app.set_peer_code_hint("Checking the code...".into());
     let from_link = app.get_join_from_link();
     let weak = weak.clone();
     std::thread::spawn(move || {
@@ -1276,45 +1393,37 @@ fn resolve_peer_code(weak: &slint::Weak<MainWindow>, then_connect: bool) -> Reso
             ),
         };
         CHECKING_CODE.store(false, Ordering::SeqCst);
-        let _ = weak.upgrade_in_event_loop(move |app| {
-            app.set_status_message(slint::SharedString::default());
-            match result {
-                Ok(offer) => {
-                    app.set_peer_code_error(false);
-                    app.set_peer_code_added(true);
-                    let who = if offer.name.is_empty() {
-                        offer.safety_words.clone()
-                    } else {
-                        offer.name.clone()
-                    };
-                    let hint = if offer.full_code {
-                        app.set_join_fp(slint::SharedString::default());
-                        if offer.safety_words.is_empty() {
-                            String::new()
-                        } else {
-                            format!("Friend's code added. Safety words: {}.", offer.safety_words)
-                        }
-                    } else {
-                        app.set_join_fp(offer.fingerprint.as_str().into());
-                        invite_hint(&who, &offer)
-                    };
-                    app.set_peer_code_hint(hint.into());
-                    if from_link {
-                        app.set_status_message(
-                            "Opened from a link. Press Connect when you are ready.".into(),
-                        );
-                    }
-                    if then_connect {
-                        app.invoke_connect_pressed();
-                    }
-                }
-                Err(why) => {
-                    app.set_peer_code_added(false);
-                    app.set_peer_code_error(true);
+        let _ = weak.upgrade_in_event_loop(move |app| match result {
+            Ok(offer) => {
+                app.set_peer_code_error(false);
+                app.set_peer_code_added(true);
+                let hint = if offer.full_code {
                     app.set_join_fp(slint::SharedString::default());
-                    app.set_peer_code_hint(why.as_str().into());
-                    app.set_error_message(why.into());
+                    if offer.safety_words.is_empty() {
+                        String::new()
+                    } else {
+                        format!("Friend's code added. Safety words: {}.", offer.safety_words)
+                    }
+                } else {
+                    app.set_join_fp(offer.fingerprint.as_str().into());
+                    invite_hint(&offer)
+                };
+                app.set_peer_code_hint(hint.into());
+                if from_link {
+                    app.set_status_message(
+                        "Opened from a link. Press Connect when you are ready.".into(),
+                    );
                 }
+                if then_connect {
+                    app.invoke_connect_pressed();
+                }
+            }
+            Err(why) => {
+                app.set_peer_code_added(false);
+                app.set_peer_code_error(true);
+                app.set_join_fp(slint::SharedString::default());
+                app.set_peer_code_hint(why.as_str().into());
+                app.set_error_message(why.into());
             }
         });
     });
@@ -1332,8 +1441,13 @@ fn accept_invite(weak: &slint::Weak<MainWindow>, fp: &str) {
     let Ok(c_fp) = CString::new(fp) else {
         return;
     };
+    let name = weak
+        .upgrade()
+        .map(|app| app.get_your_name().to_string())
+        .unwrap_or_default();
     let weak = weak.clone();
     std::thread::spawn(move || {
+        save_own_name(&name);
         if unsafe { bindings::KD_AcceptRequest(c_fp.as_ptr() as *mut i8) } != 0 {
             let why = get_last_error();
             let _ = weak.upgrade_in_event_loop(move |app| {
@@ -1806,9 +1920,6 @@ fn humanize_error_in(msg: &str, local: bool) -> String {
     if lower.contains("relay at full capacity") || lower.contains("relay at maximum capacity") {
         return "Relay is busy. Try again in a minute, or use Local mode.".into();
     }
-    if lower.contains("rate limit") {
-        return "Too many attempts. Wait a few minutes and try again.".into();
-    }
     if lower.contains("session not established") {
         return "Not connected yet. Exchange codes and press Connect first.".into();
     }
@@ -2119,13 +2230,6 @@ fn restart_with_software_renderer(err: slint::PlatformError) -> ! {
     std::process::exit(code);
 }
 
-/// Whether an on/off environment variable is on, by the rule the engine uses
-/// (envBool in pkg/config): 0, false, no and off in any case mean off.
-fn env_switch_on(value: &str) -> bool {
-    !value.is_empty()
-        && !["0", "false", "no", "off"].contains(&value.trim().to_lowercase().as_str())
-}
-
 fn main() {
     // "keibidrop --version" prints and exits; any other argument starts the window.
     if env::args().skip(1).any(|a| a == "--version" || a == "-V") {
@@ -2169,35 +2273,11 @@ fn main() {
     // the copy button then shows an error toast instead of panicking.
     let mut ctx = ClipboardContext::new().ok();
 
-    let _log_file = env::var("LOG_FILE").unwrap_or_default();
-    let mut to_save = env::var("TO_SAVE_PATH").unwrap_or_default();
-    let to_mount = env::var("TO_MOUNT_PATH").unwrap_or_default();
-    // Empty => the engine resolves the relay from its config (the production
-    // default), which is the single source of truth. Only an explicit
-    // KEIBIDROP_RELAY overrides it. (Previously this hardcoded a dev loopback
-    // relay that broke internet mode on a fresh install.)
-    let relay = env::var("KEIBIDROP_RELAY").unwrap_or_default();
-    // 0 => the engine fills the port from its config (single source of truth).
-    let inbound: i32 = env::var("INBOUND_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    let outbound: i32 = env::var("OUTBOUND_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-
-    // Determine if FUSE should be used (mirrors Go CLI logic).
-    // ON by default if FUSE is present, OFF if NO_FUSE env is set.
-    let no_fuse_env = env::var("NO_FUSE")
-        .map(|v| env_switch_on(&v))
-        .unwrap_or(false);
     let fuse_present = is_fuse_present();
     // First run = no config file and no persisted identity. Use FUSE when
     // the driver is already installed, direct transfer when it is not, and
     // persist the choice. The saved file also pins the default relay.
-    // Once a config file exists its no_fuse is honored, same as kd/cli.
-    let (first_run, cfg_no_fuse, cfg_dir) = unsafe {
+    let (first_run, cfg_dir) = unsafe {
         let cfg_path = {
             let ptr = bindings::KD_GetConfigPath();
             if ptr.is_null() {
@@ -2214,21 +2294,7 @@ fn main() {
             .as_ref()
             .map(|d| d.join("identity.enc").exists())
             .unwrap_or(false);
-        let mut cfg_no_fuse = false;
-        if config_exists {
-            let ptr = bindings::KD_GetConfig();
-            if !ptr.is_null() {
-                let blob = CStr::from_ptr(ptr).to_string_lossy().to_string();
-                for line in blob.lines() {
-                    if let Some((key, val)) = line.split_once('=') {
-                        if key.trim() == "no_fuse" {
-                            cfg_no_fuse = val.trim() == "true";
-                        }
-                    }
-                }
-            }
-        }
-        (!config_exists && !identity_exists, cfg_no_fuse, cfg_dir)
+        (!config_exists && !identity_exists, cfg_dir)
     };
     // One instance per config folder: a second start hands its link, or just
     // "show", to the running one and leaves.
@@ -2259,18 +2325,17 @@ fn main() {
             }
         }
     }
-    let use_fuse = if first_run {
-        let fuse = fuse_present && !no_fuse_env;
+    if first_run {
+        // What this computer can do, not what NO_FUSE says for this run.
         unsafe {
-            bindings::KD_SetNoFUSE(if fuse { 0 } else { 1 });
+            bindings::KD_SetNoFUSE(if fuse_present { 0 } else { 1 });
         }
-        fuse
-    } else {
-        fuse_present && !no_fuse_env && !cfg_no_fuse
-    };
+    }
+    let no_fuse = unsafe { config_value("no_fuse") } == "true";
+    let use_fuse = fuse_present && !no_fuse;
     println!(
-        "FUSE present: {}, NO_FUSE env: {}, config no_fuse: {}, first run: {}, using FUSE: {}",
-        fuse_present, no_fuse_env, cfg_no_fuse, first_run, use_fuse
+        "FUSE present: {}, no_fuse: {}, first run: {}, using FUSE: {}",
+        fuse_present, no_fuse, first_run, use_fuse
     );
 
     // The FUSE offer shows once ever: after the first successful save,
@@ -2285,9 +2350,7 @@ fn main() {
     ));
 
     // Local mode: direct LAN connection, skip relay
-    let local_mode_env = env::var("KEIBIDROP_LOCAL")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
+    let local_mode_env = unsafe { config_value("local") } == "true";
     println!("Local mode: {}", local_mode_env);
 
     // Collab-sync flags (prefetch_on_open, push_on_write) are owned by the engine
@@ -2298,10 +2361,8 @@ fn main() {
     // whenever FUSE was on, downloading whole files on every Open (the Explorer/
     // Photos freeze on folder scans).
 
-    // Convert to CString
-    let relay_c = CString::new(relay).unwrap();
-    let to_mount_c = CString::new(to_mount.clone()).unwrap();
-    let to_save_c = CString::new(to_save.clone()).unwrap();
+    // Empty or 0 => the engine takes the value from its settings.
+    let from_settings = CString::default();
 
     // Shared download state
     let downloads: Arc<Mutex<HashMap<String, DownloadInfo>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -2311,11 +2372,11 @@ fn main() {
 
     unsafe {
         let result = bindings::KD_Initialize(
-            relay_c.as_ptr() as *mut i8,
-            inbound,
-            outbound,
-            to_mount_c.as_ptr() as *mut i8,
-            to_save_c.as_ptr() as *mut i8,
+            from_settings.as_ptr() as *mut i8, // relay
+            0,                                 // inbound port
+            0,                                 // outbound port
+            from_settings.as_ptr() as *mut i8, // mount path
+            from_settings.as_ptr() as *mut i8, // save path
             if use_fuse { 1 } else { 0 },
             -1, // prefetch_on_open: -1 = use engine config (single source of truth)
             -1, // push_on_write: -1 = use engine config (single source of truth)
@@ -2416,9 +2477,11 @@ fn main() {
         {
             app.set_send_enabled(false);
         }
-        // KEIBIDROP_VIEW=old starts in the old view (the chip switches it).
-        if env::var("KEIBIDROP_VIEW").map(|v| v == "old").unwrap_or(false) {
-            app.set_new_view(false);
+        // KEIBIDROP_VIEW=old or new starts in that view and shows the chip that
+        // switches them. Without it the app has one view.
+        if let Ok(view) = env::var("KEIBIDROP_VIEW") {
+            app.set_view_switch(true);
+            app.set_new_view(view != "old");
         }
         for p in &send_args {
             queue_send(&app, p);
@@ -2466,7 +2529,7 @@ fn main() {
         let tray_present = std::rc::Rc::new(std::cell::Cell::new(false));
 
         app.set_my_code(slint::SharedString::from(my_fp.clone()));
-        app.set_mount_path(slint::SharedString::from(to_mount.clone()));
+        app.set_mount_path(config_share_path().into()); // what Open Folder opens
         if let Some(msg) = &engine_error {
             app.set_my_code(slint::SharedString::default());
             app.set_engine_error(slint::SharedString::from(msg.as_str()));
@@ -2504,16 +2567,8 @@ fn main() {
         // Settings: populate from Go config
         load_settings(&app);
 
-        // Adopt the engine-resolved save path (the single source of truth) so
-        // every UI save-folder operation below uses it, not an empty/unresolved
-        // env default. KD_Initialize above already received the env value (if
-        // any); here we read back what the engine actually resolved from config.
-        {
-            let resolved = app.get_cfg_save_path().to_string();
-            if !resolved.is_empty() {
-                to_save = resolved;
-            }
-        }
+        // Every save-folder operation below uses the engine's own path.
+        let to_save = config_value("save_path");
 
         let cfg_path_ptr = bindings::KD_GetConfigPath();
         if !cfg_path_ptr.is_null() {
@@ -2763,92 +2818,111 @@ fn main() {
             }
         });
 
-        // The one-link invite sheet. The engine makes the invite and waits
-        // for the answer; it arrives as invite_answered, then a request card.
-        let weak_add = app.as_weak();
-        app.on_add_open(move || {
-            if let Some(app) = weak_add.upgrade() {
-                refresh_open_invites(&app);
-                app.set_add_visible(true);
+        // The invite on the first screen. The engine makes it and waits for the
+        // answer; that arrives as invite_answered, then a request card.
+        app.set_your_name(own_name().into());
+        show_open_invite(&app);
+        let weak_name = app.as_weak();
+        app.on_your_name_accepted(move || {
+            if let Some(app) = weak_name.upgrade() {
+                save_own_name(&app.get_your_name());
             }
         });
         let weak_make = app.as_weak();
-        let mut make_ctx = ClipboardContext::new().ok();
         app.on_add_make(move |form, own| {
             let Some(app) = weak_make.upgrade() else {
                 return;
             };
-            let trust = if own { "mine" } else { "friend" };
-            let inv = match invite_create(form.as_str(), trust) {
-                Ok(inv) => inv,
-                Err(e) => {
-                    show_toast(&weak_make, &humanize_error(&e));
-                    return;
+            app.set_add_busy(true);
+            let (name, note) = (
+                app.get_your_name().to_string(),
+                app.get_add_for().to_string(),
+            );
+            let (form, trust) = (form.to_string(), if own { "mine" } else { "friend" });
+            let weak = weak_make.clone();
+            // The relay is asked: off the UI thread.
+            std::thread::spawn(move || {
+                save_own_name(&name);
+                let made = invite_create(&form, trust, &note);
+                let _ = weak.upgrade_in_event_loop(move |app| {
+                    app.set_add_busy(false);
+                    match made {
+                        Ok(inv) => {
+                            show_open_invite(&app);
+                            if inv.form != "code" {
+                                app.invoke_add_copy();
+                            }
+                        }
+                        Err(why) => show_toast(&app.as_weak(), &humanize_error(&why)),
+                    }
+                });
+            });
+        });
+        let weak_for = app.as_weak();
+        app.on_add_for_edited(move || {
+            if let Some(app) = weak_for.upgrade() {
+                let id = app.get_add_id().to_string();
+                if !id.is_empty() {
+                    invite_note(&id, &app.get_add_for());
                 }
-            };
-            let is_code = form.as_str() == "code";
-            app.set_add_code(if is_code { inv.code.as_str() } else { "" }.into());
-            app.set_add_link(inv.invite_link.as_str().into());
-            app.set_add_expires(short_time(&inv.expires_at).into());
-            refresh_open_invites(&app);
-            if !is_code {
-                let copied = matches!(
-                    make_ctx.as_mut().map(|c| c.set_contents(inv.invite_link.clone())),
-                    Some(Ok(()))
-                );
-                show_toast(
-                    &weak_make,
-                    if copied {
-                        "Invite link copied. Send it in any chat."
-                    } else {
-                        "Could not copy. Select the link and copy it."
-                    },
-                );
             }
         });
-        let weak_copy_link = app.as_weak();
-        let mut copy_link_ctx = ClipboardContext::new().ok();
-        app.on_add_copy_link(move || {
-            let Some(app) = weak_copy_link.upgrade() else {
+        let weak_copy_inv = app.as_weak();
+        let mut copy_inv_ctx = ClipboardContext::new().ok();
+        app.on_add_copy(move || {
+            let Some(app) = weak_copy_inv.upgrade() else {
                 return;
             };
-            let link = app.get_add_link().to_string();
-            if link.is_empty() {
-                show_toast(&weak_copy_link, "Press Copy link first.");
-                return;
-            }
-            if let Some(Ok(())) = copy_link_ctx.as_mut().map(|c| c.set_contents(link)) {
-                show_toast(&weak_copy_link, TOAST_COPIED);
-            }
+            let is_code = app.get_add_form() == "code";
+            let copied = copy_inv_ctx
+                .as_mut()
+                .is_some_and(|c| c.set_contents(app.get_add_text().to_string()).is_ok());
+            show_toast(
+                &weak_copy_inv,
+                match (copied, is_code) {
+                    (true, true) => "Code copied. Send it in any chat, or read it out.",
+                    (true, false) => "Invite link copied. Send it in any chat.",
+                    (false, true) => "Could not copy. Read the code out instead.",
+                    (false, false) => {
+                        "Could not copy the link. Cancel it and use Show code instead."
+                    }
+                },
+            );
         });
         let weak_cancel_inv = app.as_weak();
-        app.on_add_cancel_invites(move || {
+        app.on_add_cancel(move || {
+            let Some(app) = weak_cancel_inv.upgrade() else {
+                return;
+            };
+            let who = app.get_add_for().trim().to_string();
+            let what = if app.get_add_form() == "code" {
+                "code"
+            } else {
+                "link"
+            };
             if let Ok(all) = CString::new("") {
                 bindings::KD_InviteCancel(all.as_ptr() as *mut i8);
             }
-            if let Some(app) = weak_cancel_inv.upgrade() {
-                app.set_add_link("".into());
-                app.set_add_code("".into());
-                app.set_add_expires("".into());
-                refresh_open_invites(&app);
-            }
-            show_toast(&weak_cancel_inv, "Invites cancelled. Their links and codes stop working.");
+            show_open_invite(&app);
+            show_toast(
+                &weak_cancel_inv,
+                &if who.is_empty() {
+                    format!("Invite cancelled. The {what} stops working.")
+                } else {
+                    format!("Invite cancelled. The {what} for {who} stops working.")
+                },
+            );
         });
-        // A pasted code or link takes the code field's route: Add shows who
-        // sent it and the safety words, and Connect stays the person's press.
-        let weak_add_join = app.as_weak();
-        app.on_add_join(move |text| {
-            let Some(app) = weak_add_join.upgrade() else {
-                return;
-            };
-            let text = text.trim().to_string();
-            if text.is_empty() {
-                return;
+        // A code that the person changes is not the one that was looked up.
+        let weak_edited = app.as_weak();
+        app.on_peer_code_edited(move || {
+            if let Some(app) = weak_edited.upgrade() {
+                app.set_join_from_link(false); // else drop_join clears the field
+                drop_join(&app);
+                app.set_peer_code_added(false);
+                app.set_peer_code_error(false);
+                app.set_error_message(slint::SharedString::default());
             }
-            app.set_add_visible(false);
-            app.set_peer_code(text.into());
-            app.set_peer_code_added(false);
-            app.invoke_add_peer_code();
         });
 
         // Create/Join Room setup
@@ -3043,7 +3117,9 @@ fn main() {
                             app.set_my_code(slint::SharedString::from(new_fp));
                         }
                         app.set_room_action(0);
-                        app.set_status_message(slint::SharedString::default());
+                        app.set_status_message(
+                            session_ended_text(false, app.get_fuse_mode()).into(),
+                        );
                         app.set_peer_is_persistent(false);
                         if !app.get_incognito_mode() {
                             app.set_contacts(slint::ModelRc::from(load_contacts_model()));
@@ -4412,9 +4488,10 @@ fn main() {
                     // The free relay lane is slowing a transfer down right now.
                     let throttled = parts.next() == Some("true");
                     if app.get_current_screen() == 0 {
-                        // The connect screen mirrors a connect the engine runs on
-                        // its own. The manual paths own room_action while they
-                        // run and land the screen themselves.
+                        show_open_invite(&app); // an invite that expired goes from the screen
+                                                // The connect screen mirrors a connect the engine runs on
+                                                // its own. The manual paths own room_action while they
+                                                // run and land the screen themselves.
                         let disconnecting_now = disconnecting_state.load(Ordering::Relaxed);
                         match state.as_str() {
                             "waiting_for_peer" if !disconnecting_now => {
@@ -4554,9 +4631,11 @@ fn main() {
 
                         // Identity error (failed to load, using ephemeral)
                         if evt.starts_with("identity_error:") {
-                            let msg = evt.trim_start_matches("identity_error:");
+                            let why = evt.trim_start_matches("identity_error:");
                             if let Some(app) = weak_evt.upgrade() {
-                                app.set_error_message(slint::SharedString::from(msg));
+                                app.set_error_message(slint::SharedString::from(format!(
+                                    "KeibiDrop could not save your code, so you get a new one at the next start. ({why})"
+                                )));
                             }
                         }
 
@@ -4646,14 +4725,7 @@ fn main() {
                                     format!("{who} joined your invite.")
                                 },
                             );
-                            // The sheet would cover the request card.
-                            let _ = weak_evt.upgrade_in_event_loop(|app| {
-                                app.set_add_visible(false);
-                                app.set_add_link("".into());
-                                app.set_add_code("".into());
-                                app.set_add_expires("".into());
-                                refresh_open_invites(&app);
-                            });
+                            let _ = weak_evt.upgrade_in_event_loop(|app| show_open_invite(&app));
                         } else if let Some(count) = evt.strip_prefix("transfer_done:") {
                             let msg = format!(
                                 "{} received in your inbox folder.",
@@ -4685,6 +4757,11 @@ fn main() {
                                 "The Teleport Folder could not open again ({}). Files still arrive in the save folder.",
                                 reason
                             ));
+                        } else if let Some(text) = evt.strip_prefix("teleport_switched:") {
+                            // The engine's own sentence: whose files the folder shows
+                            // now, and when the last friend's come back.
+                            show_toast(&weak_evt, text);
+                            system_notify(text);
                         } else if let Some(free_mb) = evt.strip_prefix("disk_low:") {
                             // The engine says it once per crossing; reads that
                             // need bytes from the peer fail until space is freed.
@@ -4814,14 +4891,17 @@ fn main() {
                             }
                             watcher_running_evt.store(false, Ordering::Relaxed);
 
-                            let msg = if evt.starts_with("peer_disconnected:") {
-                                "Your friend disconnected"
+                            let teleport =
+                                weak_evt.upgrade().is_some_and(|app| app.get_fuse_mode());
+                            let friend_left = evt.starts_with("peer_disconnected:");
+                            let msg = if friend_left {
+                                session_ended_text(true, teleport)
                             } else {
                                 "Connection lost"
                             };
                             away_notified.set(false);
-                            system_notify(if evt.starts_with("peer_disconnected:") {
-                                "Your friend disconnected."
+                            system_notify(if friend_left {
+                                msg
                             } else {
                                 "Gave up reconnecting. Connect again from the app."
                             });
@@ -4856,9 +4936,8 @@ fn main() {
                                                 .to_string();
                                             app.set_my_code(slint::SharedString::from(fp));
                                         }
-                                        // The notice ("Your friend
-                                        // disconnected") stays until the next
-                                        // connect.
+                                        // The notice (session_ended_text) stays
+                                        // until the next connect.
                                         app.set_room_action(0);
                                         let link = app.get_join_pending_link().to_string();
                                         if !link.is_empty() {
@@ -5011,21 +5090,6 @@ mod list_tests {
 }
 
 #[cfg(test)]
-mod env_switch_tests {
-    use super::env_switch_on;
-
-    #[test]
-    fn a_switch_reads_as_the_engine_reads_it() {
-        for off in ["", "0", "false", "False", "no", "off", "OFF", " 0 "] {
-            assert!(!env_switch_on(off), "{off:?} means off");
-        }
-        for on in ["1", "true", "yes", "on", "anything"] {
-            assert!(env_switch_on(on), "{on:?} means on");
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::event_ends_the_session;
 
@@ -5041,6 +5105,61 @@ mod tests {
         assert!(event_ends_the_session("peer_disconnected:"));
         assert!(event_ends_the_session("gave_up:"));
         assert!(event_ends_the_session("gave_up:10_attempts"));
+    }
+
+    #[test]
+    fn a_saved_identity_that_does_not_open_says_that_it_is_still_there() {
+        for (cause, says) in [
+            (
+                "load identity: identity /x/identity.enc: identity: passphrase required",
+                "protected with a passphrase",
+            ),
+            (
+                "load identity: identity keychain: read master key: denied",
+                "Press Retry and allow it",
+            ),
+            (
+                "load address book: contacts /x/contacts.enc: decrypt",
+                "nothing was replaced",
+            ),
+        ] {
+            let text = super::engine_start_message(&format!("identity_unusable:{cause}"));
+            assert!(text.contains(says), "{text}");
+            assert!(!text.contains("identity_unusable"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_settings_file_says_which_line() {
+        let text = super::engine_start_message(
+            "settings_unreadable:parse /x/config.toml: toml: line 3: invalid escape character",
+        );
+        assert!(
+            text.contains("settings file") && text.contains("line 3"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_setting_is_read_from_the_engines_lines() {
+        let lines = "relay=https://r.example/?a=b\nno_fuse=true\nauto_connect_peer=\nlocal=false";
+        assert_eq!(super::value_in(lines, "relay"), "https://r.example/?a=b");
+        assert_eq!(super::value_in(lines, "no_fuse"), "true");
+        assert_eq!(super::value_in(lines, "auto_connect_peer"), "");
+        assert_eq!(
+            super::value_in(lines, "stun"),
+            "",
+            "a value the engine does not name"
+        );
+    }
+
+    #[test]
+    fn the_end_of_a_session_says_where_the_files_are() {
+        assert!(super::session_ended_text(true, true).contains("stay in Teleport"));
+        assert!(super::session_ended_text(false, true).contains("stay in Teleport"));
+        for friend_left in [true, false] {
+            assert!(!super::session_ended_text(friend_left, false).contains("Teleport"));
+        }
     }
 
     #[test]
@@ -5064,14 +5183,45 @@ mod tests {
             safety_words: "amber bird cello dune".into(),
             ..Default::default()
         };
+        // No name: the words stand for it, and are said once.
         assert_eq!(
-            super::invite_hint("Ana", &offer),
-            "Connect to Ana. Safety words: amber bird cello dune."
+            super::invite_hint(&offer),
+            "Found a friend with the safety words amber bird cello dune."
+        );
+        offer.name = "Ana".into();
+        assert_eq!(
+            super::invite_hint(&offer),
+            "Found Ana. Safety words: amber bird cello dune."
         );
         offer.trust = "mine".into();
-        assert!(super::invite_hint("Ana", &offer).ends_with(
-            " The invite asks to be one of your own devices; KeibiDrop saves it as a friend."
-        ));
+        assert!(super::invite_hint(&offer).ends_with(" saved as a friend."));
+    }
+
+    #[test]
+    fn a_code_says_the_time_it_ends_and_a_link_the_day() {
+        let mut inv = super::Invite {
+            form: "code".into(),
+            code: "K7Q2-M4XP".into(),
+            invite_link: "https://x/#i=a".into(),
+            expires_at: "2027-01-05T22:31:01.5+01:00".into(),
+            ..Default::default()
+        };
+        assert_eq!((inv.text(), inv.until().as_str()), ("K7Q2-M4XP", "22:31"));
+        inv.form = "link".into();
+        assert_eq!(
+            (inv.text(), inv.until().as_str()),
+            ("https://x/#i=a", "2027-01-05 22:31")
+        );
+    }
+
+    #[test]
+    fn a_busy_relay_is_said_once_and_plainly() {
+        for s in [
+            "The relay is busy right now. Try again in a minute.", // common.ErrServerAtCapacity
+            "The relay got too many requests from this network. Try again in a minute.", // common.ErrRateLimitHit
+        ] {
+            assert_eq!(super::humanize_error(&format!("create-room: {s}")), s);
+        }
     }
 
     #[test]

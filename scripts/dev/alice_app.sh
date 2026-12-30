@@ -52,9 +52,8 @@ ENV_JSON=$(printf '{"KEIBIDROP_CONFIG_DIR":"%s","TO_MOUNT_PATH":"%s","TO_SAVE_PA
   "${NO_FUSE-1}" \
   "$ROOT/Log_Alice.txt")
 plutil -replace LSEnvironment -json "$ENV_JSON" "$APP/Contents/Info.plist"
-if [ -n "${KEIBIDROP_VIEW:-}" ]; then
-  plutil -replace LSEnvironment.KEIBIDROP_VIEW -string "$KEIBIDROP_VIEW" "$APP/Contents/Info.plist"
-fi
+# With it set, the app shows the chip that switches the old and the new view.
+plutil -replace LSEnvironment.KEIBIDROP_VIEW -string "${KEIBIDROP_VIEW:-new}" "$APP/Contents/Info.plist"
 
 # Sign as the app people get is signed (Developer ID, hardened runtime, the
 # release entitlements) when that key is in the keychain, so the right-click
