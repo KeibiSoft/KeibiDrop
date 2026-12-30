@@ -47,7 +47,7 @@ type Conn struct {
 	c         *C.nwq_conn
 	closed    atomic.Bool
 	closeOnce sync.Once
-	rdl, wdl  atomic.Int64 // read and write deadlines, UnixNano; 0 = none
+	wdl       atomic.Int64 // the write deadline, UnixNano; 0 = none (the read deadline is in C, beside the wait)
 	laddr     net.Addr
 	raddr     net.Addr
 }
@@ -133,30 +133,18 @@ func (c *Conn) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	for {
-		ms, expired := timeoutFor(c.rdl.Load())
-		if expired {
-			return 0, os.ErrDeadlineExceeded
-		}
-		r := C.nwq_read(c.c, unsafe.Pointer(&b[0]), C.size_t(len(b)), C.long(ms))
-		switch {
-		case r > 0:
-			return int(r), nil
-		case r == C.NWQ_EOF:
-			return 0, io.EOF
-		case r == C.NWQ_TIMEOUT, r == C.NWQ_WOKEN:
-			if c.closed.Load() {
-				C.nwq_wake(c.c) // pass the wake on to the next blocked reader
-				return 0, net.ErrClosed
-			}
-			continue // the loop re-reads the deadline
-		default:
-			if c.closed.Load() {
-				return 0, net.ErrClosed
-			}
-			return 0, errors.New("nwquic: read failed")
-		}
+	r := C.nwq_read(c.c, unsafe.Pointer(&b[0]), C.size_t(len(b)))
+	switch {
+	case r > 0:
+		return int(r), nil
+	case c.closed.Load():
+		return 0, net.ErrClosed
+	case r == C.NWQ_EOF:
+		return 0, io.EOF
+	case r == C.NWQ_TIMEOUT:
+		return 0, os.ErrDeadlineExceeded
 	}
+	return 0, errors.New("nwquic: read failed")
 }
 
 // Write returns once Network.framework took the bytes, or at the write
@@ -262,14 +250,14 @@ func (c *Conn) SetDeadline(t time.Time) error {
 	return c.SetWriteDeadline(t)
 }
 
+// SetReadDeadline holds for the reads that wait now too.
 func (c *Conn) SetReadDeadline(t time.Time) error {
-	c.rdl.Store(unixNano(t))
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.closed.Load() {
 		return net.ErrClosed
 	}
-	C.nwq_wake(c.c) // a blocked read re-reads the deadline
+	C.nwq_set_read_deadline(c.c, C.int64_t(unixNano(t)))
 	return nil
 }
 

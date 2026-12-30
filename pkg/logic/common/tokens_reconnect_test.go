@@ -58,7 +58,7 @@ func TestRevealLoop_RestartsAfterAReconnect(t *testing.T) {
 	ts := kd.tokenSessionFor("bridge.keibisoft.com:26600", kd.logger)
 	require.NotNil(t, ts)
 	ts.tick = 10 * time.Millisecond
-	t.Cleanup(kd.resetTokenSession)
+	t.Cleanup(func() { endTokenSession(t, kd) })
 
 	// First legs: 20 units moved, half is 10, plus the lead of 2.
 	first := paidLeg(t, ts)
@@ -98,7 +98,7 @@ func TestRevealLoop_OneLoopForBothLegs(t *testing.T) {
 	ts := kd.tokenSessionFor("bridge.keibisoft.com:26600", kd.logger)
 	require.NotNil(t, ts)
 	ts.tick = time.Hour // the loop must not tick during the test
-	t.Cleanup(kd.resetTokenSession)
+	t.Cleanup(func() { endTokenSession(t, kd) })
 
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -118,7 +118,7 @@ func TestRevealLoop_DryChainStaysStopped(t *testing.T) {
 	require.NoError(t, err)
 	ts := kd.tokenSessionFor("bridge.keibisoft.com:26600", kd.logger)
 	require.NotNil(t, ts)
-	t.Cleanup(kd.resetTokenSession)
+	t.Cleanup(func() { endTokenSession(t, kd) })
 	ts.dry.Store(true)
 	ts.applyAck(ackPaidBit)
 	require.False(t, ts.looping.Load(), "a dry chain started a reveal loop")

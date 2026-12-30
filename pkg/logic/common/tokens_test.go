@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,6 +47,20 @@ func newTokenTestKD(t *testing.T, relayURL string) *KeibiDrop {
 	require.NoError(t, err)
 	kd.wallet = w
 	return kd
+}
+
+// endTokenSession ends kd's token session and waits for its reveal loop. The
+// loop saves the wallet once more on its way out, and the test's folder must
+// still be there.
+func endTokenSession(t *testing.T, kd *KeibiDrop) {
+	t.Helper()
+	kd.mu.Lock()
+	ts := kd.tokenSess
+	kd.mu.Unlock()
+	kd.resetTokenSession()
+	if ts != nil {
+		testkit.Eventually(t, 3*time.Second, time.Millisecond, func() bool { return !ts.looping.Load() }, "the reveal loop to end")
+	}
 }
 
 func TestTokenCodeRoundtripClient(t *testing.T) {
@@ -109,7 +124,7 @@ func TestPayConnAckStripAndCounting(t *testing.T) {
 	require.NoError(t, err)
 	ts := kd.tokenSessionFor("bridge.keibisoft.com:26600", kd.logger)
 	require.NotNil(t, ts, "funded wallet on a keibi bridge must create a token session")
-	t.Cleanup(kd.resetTokenSession) // stop the reveal loop applyAck starts
+	t.Cleanup(func() { endTokenSession(t, kd) }) // stop the reveal loop applyAck starts
 
 	client, server := net.Pipe()
 	pc := newPayConn(client, ts)
@@ -485,7 +500,7 @@ func TestPayConn_DoubleCloseDecrementsOnce(t *testing.T) {
 	require.NoError(t, err)
 	ts := kd.tokenSessionFor("bridge.keibisoft.com:26600", kd.logger)
 	require.NotNil(t, ts)
-	t.Cleanup(kd.resetTokenSession)
+	t.Cleanup(func() { endTokenSession(t, kd) })
 
 	a, _ := net.Pipe()
 	b, _ := net.Pipe()
@@ -511,7 +526,7 @@ func TestRevealHealth_ReportsFailures(t *testing.T) {
 	require.NoError(t, err)
 	ts := kd.tokenSessionFor("bridge.keibisoft.com:26600", kd.logger)
 	require.NotNil(t, ts)
-	t.Cleanup(kd.resetTokenSession)
+	t.Cleanup(func() { endTokenSession(t, kd) })
 
 	require.Equal(t, int64(0), ts.revealFails.Load())
 	ts.noteRevealResult(errors.New("relay unreachable"))
@@ -548,7 +563,7 @@ func TestReveals_TargetIsRelativeToTheChainPosition(t *testing.T) {
 
 	ts := kd.tokenSessionFor("bridge.keibisoft.com:26600", kd.logger)
 	require.NotNil(t, ts)
-	t.Cleanup(kd.resetTokenSession)
+	t.Cleanup(func() { endTokenSession(t, kd) })
 	require.Equal(t, 166, ts.baseRevealed, "the session must start from the chain's position")
 
 	// A modest session: 200 MB observed, so it owes 100 MB = 10 units.

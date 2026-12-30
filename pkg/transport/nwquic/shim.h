@@ -5,6 +5,7 @@
 
 // One Network.framework QUIC stream as a C object that Go wraps as a net.Conn.
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct nwq_conn nwq_conn;
 typedef struct nwq_listener nwq_listener;
@@ -12,15 +13,14 @@ typedef struct nwq_listener nwq_listener;
 #define NWQ_EOF 0
 #define NWQ_ERR (-1)
 #define NWQ_TIMEOUT (-2)
-#define NWQ_WOKEN (-3)
 
 nwq_conn *nwq_dial(const char *host, const char *port, const char *alpn, long timeout_ms, char *err, size_t errlen);
-long nwq_read(nwq_conn *c, void *buf, size_t len, long timeout_ms);
+long nwq_read(nwq_conn *c, void *buf, size_t len); // bytes read, or NWQ_EOF, NWQ_ERR, NWQ_TIMEOUT
+void nwq_set_read_deadline(nwq_conn *c, int64_t unix_ns); // 0 = none; ends or prolongs reads that wait
 typedef struct nwq_send nwq_send;
 nwq_send *nwq_send_start(nwq_conn *c, const void *buf, size_t len);
 int nwq_send_wait(nwq_send *s, long timeout_ms); // 1 sent, 0 not yet, -1 failed
 void nwq_send_free(nwq_send *s);
-void nwq_wake(nwq_conn *c);
 void nwq_cancel(nwq_conn *c);
 void nwq_free(nwq_conn *c);
 int nwq_local(nwq_conn *c, char *host, size_t hostlen, int *port);

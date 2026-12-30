@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 // SecIdentityCreate has been in Security.framework since macOS 10.12, and its
@@ -31,11 +32,12 @@ struct nwq_conn {
 	nw_connection_t conn;
 	dispatch_queue_t q;
 	pthread_mutex_t mu;
-	dispatch_semaphore_t rsem; // a receive landed, the state changed, or a waker
+	pthread_cond_t rcond;      // with mu: a receive landed, or the state or rdeadline changed
 	dispatch_semaphore_t ssem; // the state changed
 	int pending;               // a receive is outstanding
 	char *data;                // received bytes not read yet: data[off:len]
 	size_t len, off;
+	int64_t rdeadline; // the read deadline, Unix nanoseconds; 0 = none
 	int ready, waiting, fin, failed, cancelled, final, enqueued;
 	int refs; // the owner (Go), the state handler until its final call, each receive in flight
 	struct nwq_listener *listener; // set for accepted connections until enqueued
@@ -71,7 +73,7 @@ static nwq_conn *conn_new(nw_connection_t conn, dispatch_queue_t q) {
 	c->q = q;
 	dispatch_retain(q);
 	pthread_mutex_init(&c->mu, NULL);
-	c->rsem = dispatch_semaphore_create(0);
+	pthread_cond_init(&c->rcond, NULL);
 	c->ssem = dispatch_semaphore_create(0);
 	c->refs = 1; // the owner
 	return c;
@@ -116,9 +118,9 @@ static void conn_unref(nwq_conn *c) {
 		nw_release(c->group);
 	}
 	dispatch_release(c->q);
-	dispatch_release(c->rsem);
 	dispatch_release(c->ssem);
 	free(c->data);
+	pthread_cond_destroy(&c->rcond);
 	pthread_mutex_destroy(&c->mu);
 	free(c);
 }
@@ -173,7 +175,7 @@ static void install_state_handler(nwq_conn *c) {
 		if (st == nw_connection_state_cancelled) {
 			test_delay();
 		}
-		dispatch_semaphore_signal(c->rsem);
+		pthread_cond_broadcast(&c->rcond);
 		if (st == nw_connection_state_cancelled) {
 			test_passed();
 			conn_unref(c);
@@ -212,6 +214,21 @@ static nw_parameters_t quic_params(const char *alpn, sec_identity_t identity, di
 	return params;
 }
 
+// keep_alive makes the connection ping after a second without traffic. Without
+// it Network.framework can lose a message for good: it does not send a lost
+// packet again until a later one is acknowledged, and a side that waits for an
+// answer sends no later one. Seen on macOS 26 with the first message after the
+// handshake, in 1 of 8 dials over a line that loses 1 packet in 10.
+static void keep_alive(nw_connection_t conn) {
+	nw_protocol_definition_t quic = nw_protocol_copy_quic_definition();
+	nw_protocol_metadata_t meta = nw_connection_copy_protocol_metadata(conn, quic);
+	nw_release(quic);
+	if (meta) {
+		nw_quic_set_keepalive_interval(meta, 1);
+		nw_release(meta);
+	}
+}
+
 nwq_conn *nwq_dial(const char *host, const char *port, const char *alpn, long timeout_ms, char *err, size_t errlen) {
 	dispatch_queue_t q = dispatch_queue_create("kd.nwquic.conn", DISPATCH_QUEUE_SERIAL);
 	nw_parameters_t params = quic_params(alpn, NULL, q);
@@ -235,6 +252,7 @@ nwq_conn *nwq_dial(const char *host, const char *port, const char *alpn, long ti
 		int ready = c->ready, bad = c->waiting || c->failed;
 		pthread_mutex_unlock(&c->mu);
 		if (ready) {
+			keep_alive(conn);
 			return c;
 		}
 		if (bad) {
@@ -286,49 +304,76 @@ static void start_receive_locked(nwq_conn *c) {
 		}
 		pthread_mutex_unlock(&c->mu);
 		test_delay();
-		dispatch_semaphore_signal(c->rsem);
+		pthread_cond_broadcast(&c->rcond);
 		test_passed();
 		conn_unref(c);
 	});
 }
 
-long nwq_read(nwq_conn *c, void *buf, size_t len, long timeout_ms) {
+// left_ns is the time until a deadline: -1 without one, 0 once it has passed.
+static int64_t left_ns(int64_t deadline) {
+	if (deadline == 0) {
+		return -1;
+	}
+	int64_t left = deadline - (int64_t)clock_gettime_nsec_np(CLOCK_REALTIME);
+	return left > 0 ? left : 0;
+}
+
+// nwq_read waits for bytes, the end, an error or the deadline. Any number of
+// reads may wait at once: each event wakes them all, and each looks again at the
+// state and at the deadline in force. A semaphore would wake only one, and a
+// read whose wake another one took would wait past its deadline.
+long nwq_read(nwq_conn *c, void *buf, size_t len) {
+	long got = 0;
 	pthread_mutex_lock(&c->mu);
-	if (c->off < c->len) {
-		size_t n = c->len - c->off;
-		if (n > len) {
-			n = len;
+	for (;;) {
+		int64_t left = left_ns(c->rdeadline);
+		if (left == 0) {
+			got = NWQ_TIMEOUT; // a receive stays outstanding; its bytes wait in data
+			break;
 		}
-		memcpy(buf, c->data + c->off, n);
-		c->off += n;
-		if (c->off == c->len) {
-			free(c->data);
-			c->data = NULL;
-			c->len = c->off = 0;
+		if (c->off < c->len) {
+			size_t n = c->len - c->off;
+			if (n > len) {
+				n = len;
+			}
+			memcpy(buf, c->data + c->off, n);
+			c->off += n;
+			if (c->off == c->len) {
+				free(c->data);
+				c->data = NULL;
+				c->len = c->off = 0;
+			}
+			got = (long)n;
+			break;
 		}
-		pthread_mutex_unlock(&c->mu);
-		return (long)n;
-	}
-	if (c->fin) {
-		pthread_mutex_unlock(&c->mu);
-		return NWQ_EOF;
-	}
-	if (c->failed || c->cancelled) {
-		pthread_mutex_unlock(&c->mu);
-		return NWQ_ERR;
-	}
-	if (!c->pending) {
-		start_receive_locked(c);
+		if (c->fin) {
+			got = NWQ_EOF;
+			break;
+		}
+		if (c->failed || c->cancelled) {
+			got = NWQ_ERR;
+			break;
+		}
+		if (!c->pending) {
+			start_receive_locked(c);
+		}
+		if (left < 0) {
+			pthread_cond_wait(&c->rcond, &c->mu);
+		} else {
+			struct timespec rel = {.tv_sec = left / NSEC_PER_SEC, .tv_nsec = left % NSEC_PER_SEC};
+			pthread_cond_timedwait_relative_np(&c->rcond, &c->mu, &rel);
+		}
 	}
 	pthread_mutex_unlock(&c->mu);
-	if (timeout_ms == 0) {
-		return NWQ_TIMEOUT;
-	}
-	dispatch_time_t until = timeout_ms < 0 ? DISPATCH_TIME_FOREVER : dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * NSEC_PER_MSEC);
-	if (dispatch_semaphore_wait(c->rsem, until) != 0) {
-		return NWQ_TIMEOUT; // the receive stays outstanding; its bytes wait in data
-	}
-	return NWQ_WOKEN; // the caller looks again: bytes, EOF, an error, or a new deadline
+	return got;
+}
+
+void nwq_set_read_deadline(nwq_conn *c, int64_t unix_ns) {
+	pthread_mutex_lock(&c->mu);
+	c->rdeadline = unix_ns;
+	pthread_mutex_unlock(&c->mu);
+	pthread_cond_broadcast(&c->rcond);
 }
 
 // A send is two-phase so a write can stop waiting (deadline, close) while its
@@ -385,8 +430,6 @@ int nwq_send_wait(nwq_send *s, long timeout_ms) {
 
 void nwq_send_free(nwq_send *s) { send_unref(s); }
 
-void nwq_wake(nwq_conn *c) { dispatch_semaphore_signal(c->rsem); }
-
 void nwq_cancel(nwq_conn *c) {
 	pthread_mutex_lock(&c->mu);
 	int already = c->cancelled;
@@ -398,7 +441,7 @@ void nwq_cancel(nwq_conn *c) {
 			nw_connection_group_cancel(c->group); // one stream per QUIC connection on the lane
 		}
 	}
-	dispatch_semaphore_signal(c->rsem);
+	pthread_cond_broadcast(&c->rcond);
 }
 
 void nwq_free(nwq_conn *c) {
