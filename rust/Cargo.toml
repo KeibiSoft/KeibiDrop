@@ -8,7 +8,7 @@ env = "1.0.1"
 libc = "0.2"
 slint = { version = "~1.18.1", features = ["backend-winit", "unstable-winit-030"] }
 copypasta = "0.10"
-rfd = "0.15"
+rfd = "0.18"
 image = { version = "0.25", default-features = false, features = ["png"] }
 notify-rust = "4"
 # The engine's 0.6.0 exports answer JSON (invites, requests, offers).
