@@ -141,6 +141,12 @@ func getMountOptions(autoCache bool) []string {
 		// noappledouble removed: Finder needs .DS_Store writes to succeed
 		// for drag-and-drop. Peer sync filters .DS_Store out instead.
 		"-o", "iosize=524288", // 512KB: matches ChunkSize, best throughput in benchmarks.
+		// The kernel doubles its read-ahead up to 192 MB, and macFUSE fetches it
+		// inside the program's read: a film from a friend over 20 Mbit/s stood
+		// still for up to 28 s, now 2.5 s. Our own window (maybeReadAhead) reads
+		// ahead and holds no read up. The price: a program that reads 4 KB at a
+		// time gets 80 MB/s of a local file, not 880; 128 KB and up is the same.
+		"-o", "noreadahead",
 		// No call may freeze a program on this volume: past this many seconds
 		// macFUSE fails the call (ENOTCONN) and every later one, whatever this
 		// process does. A forced unmount from here does not free a stuck caller
