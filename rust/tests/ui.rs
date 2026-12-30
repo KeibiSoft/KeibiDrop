@@ -41,6 +41,15 @@ fn toggle(app: &MainWindow, label: &str) -> ElementHandle {
         .unwrap_or_else(|| panic!("no toggle labeled {:?}", label))
 }
 
+fn press_enter(app: &MainWindow) {
+    let enter: slint::SharedString = slint::platform::Key::Return.into();
+    app.window().dispatch_event(WindowEvent::KeyPressed {
+        text: enter.clone(),
+    });
+    app.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: enter });
+}
+
 fn assert_on_screen(el: &ElementHandle, what: &str) {
     let pos = el.absolute_position();
     let size = el.size();
@@ -184,12 +193,7 @@ fn settings_number_sends_its_value_on_enter() {
     let at = centre(&field);
     press(&app, at);
     release(&app, at);
-    let enter: slint::SharedString = slint::platform::Key::Return.into();
-    app.window().dispatch_event(WindowEvent::KeyPressed {
-        text: enter.clone(),
-    });
-    app.window()
-        .dispatch_event(WindowEvent::KeyReleased { text: enter });
+    press_enter(&app);
     assert_eq!(
         sent.borrow().last(),
         Some(&("read_ahead_window_mb".to_string(), "128".to_string()))
@@ -1594,9 +1598,11 @@ fn an_open_invite_is_shown_and_not_made_again() {
     assert_eq!(*seen.borrow(), vec!["copy", "cancel invite", "copy"]);
 }
 
-// One button: look the code up, connect, cancel, each when it is next.
+// One press reads the code and connects. Join only read it, and the same button
+// then said Connect: both people waited for the other (2026-12-30). A link that
+// the system opened is read already and waits for a press on Connect.
 #[test]
-fn join_connect_and_cancel_are_one_button() {
+fn join_connects_with_one_press_and_the_same_button_cancels() {
     let app = app();
     let seen = record_presses(&app);
     tap(&app, "Join"); // nothing typed
@@ -1608,7 +1614,135 @@ fn join_connect_and_cancel_are_one_button() {
     tap(&app, "Cancel");
     app.set_room_action(3); // disconnecting
     tap(&app, "Cancel");
-    assert_eq!(*seen.borrow(), vec!["look up", "connect", "cancel connect"]);
+    assert_eq!(*seen.borrow(), vec!["connect", "connect", "cancel connect"]);
+}
+
+#[test]
+fn enter_in_the_join_field_connects_too() {
+    let app = app();
+    let seen = record_presses(&app);
+    app.set_peer_code("K7Q2M4XP".into());
+    let join = one(&app, "Join");
+    let at = slint::LogicalPosition::new(
+        join.absolute_position().x - 60.0,
+        join.absolute_position().y + join.size().height / 2.0,
+    );
+    press(&app, at);
+    release(&app, at);
+    press_enter(&app);
+    assert_eq!(*seen.borrow(), vec!["connect"]);
+}
+
+// The friend is told to accept only when this screen shows their safety words.
+// They went away with the press on Connect, before the friend could ask.
+#[test]
+fn the_words_of_the_friend_stay_while_this_side_waits() {
+    let app = app();
+    app.set_peer_code_added(true);
+    app.set_join_fp("fp".into());
+    app.set_peer_code_hint("Found Kai. Safety words: pin food rack game.".into());
+    app.set_room_action(1);
+    app.set_connect_status("Waiting for Kai".into());
+    let line =
+        "Waiting for your friend to press Accept.\nFound Kai. Safety words: pin food rack game.";
+    assert_on_screen(&one(&app, line), "the words");
+    app.set_join_fp("".into()); // a long code: the engine's own words
+    assert_eq!(count(&app, "Waiting for Kai"), 1);
+    app.set_room_action(3);
+    assert_eq!(count(&app, "Disconnecting..."), 1);
+}
+
+// ---- Whose connect the screen shows -------------------------------------
+
+use keibidrop_rust::dial::{Dial, Show};
+
+// The engine's state as the window reads it, once a second.
+fn look(dial: &mut Dial, states: &[&str]) -> Vec<Show> {
+    states.iter().map(|s| dial.look(s, false)).collect()
+}
+
+const IDLE: &str = "idle";
+const WAITING: &str = "waiting_for_peer";
+const UP: &str = "connected";
+
+#[test]
+fn the_engines_own_connect_shows_lands_once_and_ends() {
+    let mut dial = Dial::default();
+    assert_eq!(
+        look(&mut dial, &[IDLE, WAITING, WAITING, UP, UP, IDLE]),
+        [
+            Show::Same,
+            Show::Connecting,
+            Show::Connecting,
+            Show::Session,
+            Show::Same,
+            Show::Same
+        ]
+    );
+    // It gave up; a connect faster than one look; a redial with no idle between.
+    assert_eq!(
+        look(&mut dial, &[WAITING, IDLE, UP, WAITING, UP]),
+        [
+            Show::Connecting,
+            Show::Ended,
+            Show::Session,
+            Show::Connecting,
+            Show::Session
+        ]
+    );
+}
+
+// A press that runs the connect itself also lands and ends it itself.
+#[test]
+fn a_press_that_connects_itself_is_left_alone() {
+    let mut dial = Dial::default();
+    for state in [WAITING, UP, IDLE, WAITING, UP] {
+        assert_eq!(dial.look(state, true), Show::Same, "{state}");
+    }
+    assert!(!dial.ends_with_words(IDLE, true));
+}
+
+// Until the answer is out the engine still says idle. The button said Connect
+// again in that second, and a second press answered "no request is waiting".
+#[test]
+fn an_answer_on_its_way_is_not_an_idle_screen() {
+    let mut dial = Dial::Answering;
+    assert_eq!(dial.look(IDLE, true), Show::Same);
+    assert_eq!(dial, Dial::Answering);
+    assert_eq!(dial.look(WAITING, true), Show::Connecting);
+    assert_eq!(dial.look(UP, true), Show::Session);
+
+    let mut fast = Dial::Answering;
+    assert_eq!(fast.look(UP, true), Show::Session);
+}
+
+// The engine needs a moment to stop, and the screen went back to Cancel.
+#[test]
+fn a_cancelled_connect_does_not_come_back() {
+    let mut dial = Dial::Cancelled;
+    assert_eq!(
+        look(&mut dial, &[WAITING, WAITING, IDLE, WAITING]),
+        [Show::Same, Show::Same, Show::Same, Show::Connecting]
+    );
+    // It was too late: the session is up, and the screen says so.
+    let mut late = Dial::Cancelled;
+    assert_eq!(look(&mut late, &[WAITING, UP]), [Show::Same, Show::Session]);
+}
+
+// The engine's words come as events: while it connects they say how far it is,
+// after it they say why there is no session. That reason was shown for less than
+// a second, because the screen still took it for progress.
+#[test]
+fn the_reason_of_a_failed_connect_is_told_from_progress() {
+    for mut dial in [Dial::Answering, Dial::Connecting, Dial::Idle] {
+        let was = dial;
+        let connecting = was != Dial::Idle;
+        assert!(!dial.ends_with_words(WAITING, connecting), "{was:?}");
+        assert_eq!(dial, was);
+        assert!(dial.ends_with_words(IDLE, connecting), "{was:?}");
+        assert_eq!(dial, Dial::Idle);
+        assert_eq!(dial.look(IDLE, false), Show::Same, "the reason stays");
+    }
 }
 
 // An invite needs one answer. "You both press Connect" is for the long codes of

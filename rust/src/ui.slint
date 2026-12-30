@@ -2031,13 +2031,7 @@ export component MainWindow inherits Window {
                 read-only: parent.connecting;
                 text <=> root.peer_code;
                 edited => { root.peer_code_edited(); }
-                accepted => {
-                    if (root.peer_code_added) {
-                        root.connect_pressed();
-                    } else {
-                        root.add_peer_code();
-                    }
-                }
+                accepted => { root.connect_pressed(); }
             }
             PillButton {
                 x: parent.left + 364px;
@@ -2049,14 +2043,13 @@ export component MainWindow inherits Window {
                 clicked => {
                     if (root.room_action != 0) {
                         root.cancel_connect_pressed();
-                    } else if (root.peer_code_added) {
-                        root.connect_pressed();
                     } else {
-                        root.add_peer_code();
+                        root.connect_pressed();
                     }
                 }
             }
-            // Two lines: who it is, the safety words, or what went wrong.
+            // Two lines: who it is, the safety words, or what went wrong. The
+            // friend accepts only if this screen shows their words.
             Label {
                 x: parent.left;
                 y: 85px;
@@ -2068,6 +2061,7 @@ export component MainWindow inherits Window {
                 style: Theme.card-line;
                 color: root.peer_code_error ? Theme.error : root.peer_code_added ? Theme.accent : Theme.muted;
                 text: root.room_action == 3 ? "Disconnecting..."
+                    : parent.connecting && root.join_fp != "" ? "Waiting for your friend to press Accept.\n" + root.peer_code_hint
                     : parent.connecting ? (root.connect_status != "" ? root.connect_status : "Connecting...")
                     : root.peer_code_hint + (parent.long-code ? " You both press Connect." : "");
             }

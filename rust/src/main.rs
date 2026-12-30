@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use keibidrop_rust::answer::{Answer, Queue, Waiting, NOT_WAITING};
+use keibidrop_rust::dial::{Dial, Show};
 use keibidrop_rust::*; // ui.slint components (MainWindow), compiled in lib.rs
 use slint::winit_030::WinitWindowAccessor;
 #[allow(deprecated)]
@@ -1017,16 +1018,21 @@ fn reminder_due(
     true
 }
 
-/// The engine's one line about the link, as the state timer shows it.
-fn engine_state_text() -> String {
+/// The engine's state and its one line about the link, as the state timer shows
+/// them.
+fn engine_state() -> (String, String) {
     unsafe {
         let p = bindings::KD_SessionStateLine();
         if p.is_null() {
-            return String::new();
+            return Default::default();
         }
         let line = CStr::from_ptr(p).to_string_lossy().to_string();
         libc::free(p as *mut libc::c_void);
-        line.split('\t').nth(1).unwrap_or("").to_string()
+        let mut parts = line.split('\t').map(str::to_string);
+        (
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+        )
     }
 }
 
@@ -1280,6 +1286,16 @@ fn files_label(count: u64, bytes: u64) -> String {
 /// and the in-app card all end here.
 fn answer(weak: &slint::Weak<MainWindow>, what: Answer, accept: bool) {
     let weak = weak.clone();
+    if let (Answer::Request(fp), true) = (&what, accept) {
+        // This friend is the one to connect with, not the one of a code that was
+        // read before.
+        let fp = fp.clone();
+        let _ = weak.upgrade_in_event_loop(move |app| {
+            if app.get_join_fp() != fp.as_str() {
+                drop_join(&app);
+            }
+        });
+    }
     std::thread::spawn(move || {
         let Ok(key) = CString::new(what.parts().1) else {
             return;
@@ -1331,6 +1347,12 @@ enum Resolved {
 
 // Whether a KD_InviteJoin is in flight: Add and Connect wait for it.
 static CHECKING_CODE: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    // The connect the engine runs for the connect screen (auto connect, a redial,
+    // an answered invite). The UI thread's own; the state timer looks after it.
+    static DIAL: std::cell::Cell<Dial> = const { std::cell::Cell::new(Dial::Idle) };
+}
 
 // Whether the app is in Local mode, so a connect error names the next step
 // for the mode the person is in (humanize_error).
@@ -1433,29 +1455,49 @@ fn resolve_peer_code(weak: &slint::Weak<MainWindow>, then_connect: bool) -> Reso
 /// The joiner's Connect for an invite: the engine posts the answer, saves the
 /// inviter with the proposed trust and connects in the background. A failure
 /// arrives as connect_status.
-fn accept_invite(weak: &slint::Weak<MainWindow>, fp: &str) {
-    if let Some(app) = weak.upgrade() {
-        app.set_error_message(slint::SharedString::default());
-        app.set_status_message("Connecting...".into());
-    }
+fn accept_invite(app: &MainWindow, fp: &str) {
     let Ok(c_fp) = CString::new(fp) else {
         return;
     };
-    let name = weak
-        .upgrade()
-        .map(|app| app.get_your_name().to_string())
-        .unwrap_or_default();
-    let weak = weak.clone();
+    // From this press on the screen connects: the button is Cancel.
+    DIAL.set(Dial::Answering);
+    app.set_room_action(1);
+    app.set_connect_status(slint::SharedString::default());
+    app.set_error_message(slint::SharedString::default());
+    app.set_status_message(slint::SharedString::default());
+    let name = app.get_your_name().to_string();
+    let weak = app.as_weak();
     std::thread::spawn(move || {
         save_own_name(&name);
         if unsafe { bindings::KD_AcceptRequest(c_fp.as_ptr() as *mut i8) } != 0 {
             let why = get_last_error();
-            let _ = weak.upgrade_in_event_loop(move |app| {
-                app.set_status_message(slint::SharedString::default());
-                app.set_error_message(why.into());
-            });
+            let _ = weak.upgrade_in_event_loop(move |app| connect_ended(&app, &why));
         }
     });
+}
+
+/// The connect the engine ran for the screen ended without a session: the screen
+/// is free again and says why. An invite whose answer went out is used up, so
+/// Connect stays for its friend; one that was never answered is read again.
+fn connect_ended(app: &MainWindow, why: &str) {
+    let unanswered = DIAL.replace(Dial::Idle) == Dial::Answering;
+    app.set_room_action(0);
+    app.set_connect_status(slint::SharedString::default());
+    app.set_status_message(slint::SharedString::default());
+    app.set_error_message(why.into());
+    let join_fp = app.get_join_fp();
+    if requests()
+        .iter()
+        .any(|r| r.source == "invite-join" && r.fingerprint == join_fp.as_str())
+    {
+        return; // the invite on the join card still waits: another connect failed
+    }
+    app.set_join_fp(slint::SharedString::default());
+    if unanswered {
+        app.set_peer_code_added(false);
+        app.set_peer_code_error(true);
+        app.set_peer_code_hint(why.into());
+    }
 }
 
 /// Shows the window and brings it to the front: the tray's Open, a link, a
@@ -1498,6 +1540,27 @@ fn apply_link(app: &MainWindow, url: &str) {
     app.set_peer_code_hint(slint::SharedString::default());
     app.set_join_from_link(true);
     resolve_peer_code(&app.as_weak(), false);
+}
+
+/// The first screen after a session, whoever ended it. A friend saved in the
+/// session is in the list at once: when the friend left first, it came with the
+/// next presence look, up to ten seconds later (2026-12-30).
+unsafe fn session_over(app: &MainWindow) {
+    let ptr = bindings::KD_Fingerprint();
+    if !ptr.is_null() {
+        let fp = CStr::from_ptr(ptr).to_string_lossy().to_string();
+        app.set_my_code(fp.into());
+    }
+    app.set_room_action(0);
+    app.set_peer_is_persistent(false);
+    if !app.get_incognito_mode() {
+        app.set_contacts(slint::ModelRc::from(load_contacts_model()));
+    }
+    // A link that arrived during the session.
+    let link = app.get_join_pending_link().to_string();
+    if !link.is_empty() {
+        apply_link(app, &link);
+    }
 }
 
 /// Forgets a code the person did not connect to: a pending invite is
@@ -1906,6 +1969,10 @@ fn humanize_error_in(msg: &str, local: bool) -> String {
     if lower.contains("connecting with someone else") {
         return "The other device is connecting with someone else. Try again in a moment.".into();
     }
+    // The friend a contact's Connect called is in a session (ErrFriendBusy).
+    if lower.contains("connected with someone else") {
+        return "Your friend is connected with someone else. Try again later.".into();
+    }
     // Windows words a timeout as "did not properly respond after a period of
     // time".
     if lower.contains("timeout")
@@ -2053,8 +2120,13 @@ fn connect_room_auto(
     save_path: String,
     current_folder: Arc<Mutex<String>>,
     target_screen: i32,
+    contact: Option<(CString, String)>, // its code and name: the engine calls it first
 ) {
     println!("Connecting (auto role)...");
+    let who = match &contact {
+        Some((_, name)) => name.clone(),
+        None => "your friend".to_string(),
+    };
 
     let weak_pre = weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
@@ -2079,10 +2151,7 @@ fn connect_room_auto(
             let remaining = total_secs - elapsed;
             let mins = remaining / 60;
             let secs = remaining % 60;
-            let msg = format!(
-                "Waiting for your friend... ({}:{:02} remaining)",
-                mins, secs
-            );
+            let msg = format!("Waiting for {who}... ({mins}:{secs:02} remaining)");
             let w = countdown_weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = w.upgrade() {
@@ -2095,7 +2164,10 @@ fn connect_room_auto(
     });
 
     std::thread::spawn(move || unsafe {
-        let res = bindings::KD_Connect();
+        let res = match &contact {
+            Some((fp, _)) => bindings::KD_ConnectToContact(fp.as_ptr() as *mut i8),
+            None => bindings::KD_Connect(),
+        };
         countdown_running.store(false, Ordering::Relaxed);
 
         if res != 0 {
@@ -2123,6 +2195,32 @@ fn connect_room_auto(
             target_screen,
         );
     });
+}
+
+/// The connected friend, a contact here (KD_PeerInfo).
+#[derive(Deserialize, Default)]
+struct Friend {
+    /// What it calls itself.
+    #[serde(default)]
+    name: String,
+    /// What it is called in the contacts here.
+    #[serde(default)]
+    label: String,
+}
+
+impl Friend {
+    /// Who the session is with and where to find them again. The two names can
+    /// differ, and a person looked for the one they did not see (2026-12-30).
+    fn connected(&self) -> String {
+        if self.name.is_empty() || self.name == self.label {
+            format!("Connected to {} (in your contacts).", self.label)
+        } else {
+            format!(
+                "Connected to {} ({} in your contacts).",
+                self.name, self.label
+            )
+        }
+    }
 }
 
 /// The post-connect tail every session gets, whoever started it: wire the
@@ -2154,6 +2252,10 @@ unsafe fn finish_connect_ui(
     // unless the person said No thanks to this friend before.
     let offer_contact =
         peer_persistent && !peer_already_contact && !contact_offer_declined(&peer_fingerprint());
+    if peer_already_contact {
+        let friend: Friend = c_json(bindings::KD_PeerInfo()).unwrap_or_default();
+        show_toast(&weak, &friend.connected());
+    }
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(app) = weak.upgrade() {
             app.set_room_action(0);
@@ -2928,13 +3030,6 @@ fn main() {
         // Create/Join Room setup
         let watcher_running = Arc::new(AtomicBool::new(false));
         let disconnecting = Arc::new(AtomicBool::new(false));
-        // The engine's own connects (auto-connect on start, the redial after a
-        // give-up) never set room_action, so the connect screen showed an idle
-        // Connect button while the engine dialed and did not change when it
-        // connected (2026-09-16: that button opened a second bridge leg). The
-        // state timer mirrors the engine on the connect screen; this says the
-        // mirror owns room_action right now.
-        let engine_connecting = std::rc::Rc::new(std::cell::Cell::new(false));
         let watcher_running_disconnect = watcher_running.clone();
         let disconnecting_disconnect = disconnecting.clone();
 
@@ -3018,7 +3113,7 @@ fn main() {
             // connects.
             let join_fp = app.get_join_fp().to_string();
             if !join_fp.is_empty() {
-                accept_invite(&weak_connect, &join_fp);
+                accept_invite(&app, &join_fp);
                 return;
             }
             let screen = if app.get_fuse_mode() { 2 } else { 1 };
@@ -3029,16 +3124,19 @@ fn main() {
                 save_path_connect.clone(),
                 current_folder_connect.clone(),
                 screen,
+                None,
             );
         });
 
         // Handle Cancel (abort room creation/join)
         let weak_cancel = app.as_weak();
-        let engine_connecting_cancel = engine_connecting.clone();
         app.on_cancel_connect_pressed(move || {
             // Cancelling the engine's own dial parks the watchdog until the
             // next session: the person's word stands over the retry loop.
-            if engine_connecting_cancel.replace(false) {
+            if matches!(
+                DIAL.replace(Dial::Cancelled),
+                Dial::Answering | Dial::Connecting
+            ) {
                 bindings::KD_PauseAutoConnect();
             }
             if let Some(app) = weak_cancel.upgrade() {
@@ -3111,24 +3209,10 @@ fn main() {
                 let _ = slint::invoke_from_event_loop(move || {
                     disc_done.store(false, Ordering::Relaxed);
                     if let Some(app) = weak_bg.upgrade() {
-                        let ptr = bindings::KD_Fingerprint();
-                        if !ptr.is_null() {
-                            let new_fp = CStr::from_ptr(ptr).to_string_lossy().to_string();
-                            app.set_my_code(slint::SharedString::from(new_fp));
-                        }
-                        app.set_room_action(0);
                         app.set_status_message(
                             session_ended_text(false, app.get_fuse_mode()).into(),
                         );
-                        app.set_peer_is_persistent(false);
-                        if !app.get_incognito_mode() {
-                            app.set_contacts(slint::ModelRc::from(load_contacts_model()));
-                        }
-                        // A link that arrived during the session.
-                        let link = app.get_join_pending_link().to_string();
-                        if !link.is_empty() {
-                            apply_link(&app, &link);
-                        }
+                        session_over(&app);
                     }
                 });
             });
@@ -3894,46 +3978,26 @@ fn main() {
         let save_path_cc = to_save.clone();
         let current_folder_cc = current_folder.clone();
         app.on_connect_to_contact(move |idx| {
-            if let Some(app) = weak_connect_contact.upgrade() {
-                if app.get_room_action() != 0 {
-                    return;
-                }
-            }
-            let fp_ptr = bindings::KD_GetContactFingerprint(idx);
-            if fp_ptr.is_null() {
+            let Some(app) = weak_connect_contact.upgrade() else {
+                return;
+            };
+            if app.get_room_action() != 0 || CHECKING_CODE.load(Ordering::SeqCst) {
                 return;
             }
-            let fp = CStr::from_ptr(fp_ptr).to_string_lossy().to_string();
+            let (fp_ptr, name_ptr) = (
+                bindings::KD_GetContactFingerprint(idx),
+                bindings::KD_GetContactName(idx),
+            );
+            if fp_ptr.is_null() || name_ptr.is_null() {
+                return;
+            }
+            let fp = CStr::from_ptr(fp_ptr).to_owned();
             if fp.is_empty() {
                 return;
             }
-
-            // Register the fingerprint with the session (required before Connect)
-            let c_fp = CString::new(fp.clone()).unwrap();
-            let res = bindings::KD_AddPeerFingerprint(c_fp.as_ptr() as *mut i8);
-            if res != 0 {
-                let err = get_last_error();
-                if let Some(app) = weak_connect_contact.upgrade() {
-                    app.set_error_message(slint::SharedString::from(err));
-                }
-                return;
-            }
-
-            if let Some(app) = weak_connect_contact.upgrade() {
-                app.set_peer_code(slint::SharedString::from(fp.clone()));
-                app.set_peer_code_added(true);
-            }
-
-            let screen = if let Some(app) = weak_connect_contact.upgrade() {
-                if app.get_fuse_mode() {
-                    2
-                } else {
-                    1
-                }
-            } else {
-                1
-            };
-
+            let name = CStr::from_ptr(name_ptr).to_string_lossy().to_string();
+            drop_join(&app); // a code read before this is not who is called
+            let screen = if app.get_fuse_mode() { 2 } else { 1 };
             connect_room_auto(
                 weak_connect_contact.clone(),
                 watcher_running_cc.clone(),
@@ -3941,6 +4005,7 @@ fn main() {
                 save_path_cc.clone(),
                 current_folder_cc.clone(),
                 screen,
+                Some((fp, name)),
             );
         });
 
@@ -4445,8 +4510,6 @@ fn main() {
         let _state_timer = {
             let timer = slint::Timer::default();
             let weak_state = app.as_weak();
-            let engine_connecting_state = engine_connecting.clone();
-            let tail_spawned = std::rc::Rc::new(std::cell::Cell::new(false));
             let disconnecting_state = disconnecting.clone();
             let watcher_running_state = watcher_running.clone();
             let downloads_state = downloads.clone();
@@ -4492,50 +4555,45 @@ fn main() {
                                                 // The connect screen mirrors a connect the engine runs on
                                                 // its own. The manual paths own room_action while they
                                                 // run and land the screen themselves.
-                        let disconnecting_now = disconnecting_state.load(Ordering::Relaxed);
-                        match state.as_str() {
-                            "waiting_for_peer" if !disconnecting_now => {
-                                if app.get_room_action() == 0 && !engine_connecting_state.get() {
-                                    engine_connecting_state.set(true);
+                        let engine = if disconnecting_state.load(Ordering::Relaxed) {
+                            "idle"
+                        } else {
+                            state.as_str()
+                        };
+                        let mut dial = DIAL.get();
+                        let show = dial.look(engine, app.get_room_action() != 0);
+                        DIAL.set(dial);
+                        match show {
+                            Show::Same => {}
+                            Show::Connecting => {
+                                if app.get_room_action() == 0 {
                                     app.set_room_action(1);
                                     app.set_error_message(slint::SharedString::default());
                                     app.set_status_message(slint::SharedString::default());
                                 }
-                                if engine_connecting_state.get() {
-                                    app.set_connect_status(slint::SharedString::from(text.clone()));
-                                }
+                                app.set_connect_status(slint::SharedString::from(text.clone()));
                             }
-                            "connected" if !disconnecting_now => {
-                                // The engine's session, or one it finished before
-                                // this tick. Land it once.
-                                if (engine_connecting_state.get() || app.get_room_action() == 0)
-                                    && !tail_spawned.replace(true)
-                                {
-                                    engine_connecting_state.set(false);
-                                    let target = if app.get_fuse_mode() { 2 } else { 1 };
-                                    let weak = weak_state.clone();
-                                    let running = watcher_running_state.clone();
-                                    let downloads = downloads_state.clone();
-                                    let save_path = to_save_state.clone();
-                                    let current_folder = current_folder_state.clone();
-                                    std::thread::spawn(move || {
-                                        finish_connect_ui(
-                                            weak,
-                                            running,
-                                            downloads,
-                                            save_path,
-                                            current_folder,
-                                            target,
-                                        );
-                                    });
-                                }
+                            Show::Session => {
+                                let target = if app.get_fuse_mode() { 2 } else { 1 };
+                                let weak = weak_state.clone();
+                                let running = watcher_running_state.clone();
+                                let downloads = downloads_state.clone();
+                                let save_path = to_save_state.clone();
+                                let current_folder = current_folder_state.clone();
+                                std::thread::spawn(move || {
+                                    finish_connect_ui(
+                                        weak,
+                                        running,
+                                        downloads,
+                                        save_path,
+                                        current_folder,
+                                        target,
+                                    );
+                                });
                             }
-                            _ => {
-                                if engine_connecting_state.replace(false) {
-                                    app.set_room_action(0);
-                                    app.set_connect_status(slint::SharedString::default());
-                                }
-                                tail_spawned.set(false);
+                            Show::Ended => {
+                                app.set_room_action(0);
+                                app.set_connect_status(slint::SharedString::default());
                             }
                         }
                         // Idle in Local mode, nearby list showing: wait for a
@@ -4654,26 +4712,26 @@ fn main() {
 
                         // Connect status events: the engine's progress words
                         // while a connect runs, or why an accept or a pairing
-                        // failed.
-                        if let Some(status) = evt.strip_prefix("connect_status:") {
+                        // failed. A cancel is the person's own press.
+                        if let Some(status) = evt
+                            .strip_prefix("connect_status:")
+                            .filter(|s| !s.ends_with("connect cancelled"))
+                        {
                             if let Some(app) = weak_evt.upgrade() {
-                                // Nothing dialing on the connect screen: the
-                                // words say why an accept failed, in plain
-                                // form.
-                                let idle = app.get_current_screen() == 0 && app.get_room_action() == 0;
-                                let display = match status {
-                                    "peer_not_ready" => {
-                                        "Your friend is not there yet. Make sure they pressed Connect.".to_string()
-                                    }
-                                    s if idle => humanize_error(s),
-                                    // The engine's progress words say "peer".
-                                    s => s.replace("peer", "friend"),
-                                };
-                                if idle {
-                                    app.set_status_message(slint::SharedString::default());
-                                    app.set_error_message(display.as_str().into());
+                                let mut dial = DIAL.get();
+                                if app.get_current_screen() == 0
+                                    && dial.ends_with_words(&engine_state().0, app.get_room_action() != 0)
+                                {
+                                    connect_ended(&app, &humanize_error(status));
+                                } else {
+                                    app.set_connect_status(match status {
+                                        "peer_not_ready" => {
+                                            "Your friend is not there yet. Make sure they pressed Connect.".into()
+                                        }
+                                        // The engine's progress words say "peer".
+                                        s => s.replace("peer", "friend").into(),
+                                    });
                                 }
-                                app.set_connect_status(display.into());
                             }
                         }
 
@@ -4863,7 +4921,7 @@ fn main() {
                             }
                         } else if evt.starts_with("reconnecting:") {
                             if !away_notified.replace(true) {
-                                let text = engine_state_text();
+                                let text = engine_state().1;
                                 system_notify(if text.is_empty() {
                                     "The other side is away. Reconnecting."
                                 } else {
@@ -4928,21 +4986,10 @@ fn main() {
                                 bindings::KD_Disconnect();
                                 let _ = slint::invoke_from_event_loop(move || {
                                     disc_done.store(false, Ordering::Relaxed);
+                                    // The notice (session_ended_text) stays
+                                    // until the next connect.
                                     if let Some(app) = weak_bg.upgrade() {
-                                        let ptr = bindings::KD_Fingerprint();
-                                        if !ptr.is_null() {
-                                            let fp = CStr::from_ptr(ptr)
-                                                .to_string_lossy()
-                                                .to_string();
-                                            app.set_my_code(slint::SharedString::from(fp));
-                                        }
-                                        // The notice (session_ended_text) stays
-                                        // until the next connect.
-                                        app.set_room_action(0);
-                                        let link = app.get_join_pending_link().to_string();
-                                        if !link.is_empty() {
-                                            apply_link(&app, &link);
-                                        }
+                                        session_over(&app);
                                     }
                                 });
                             });
@@ -5254,6 +5301,29 @@ mod tests {
                 "join-room: failed to read peer key exchange: {busy}"
             )),
             busy
+        );
+    }
+
+    #[test]
+    fn a_friend_in_another_session_reads_plainly() {
+        assert_eq!(
+            super::humanize_error("the friend is connected with someone else"),
+            "Your friend is connected with someone else. Try again later."
+        );
+    }
+
+    #[test]
+    fn a_connected_friend_is_named_with_the_name_in_the_contacts() {
+        let friend = |name: &str, label: &str| super::Friend {
+            name: name.into(),
+            label: label.into(),
+        };
+        let kai = "Connected to Kai's laptop (in your contacts).";
+        assert_eq!(friend("Kai's laptop", "Kai's laptop").connected(), kai);
+        assert_eq!(friend("", "Kai's laptop").connected(), kai);
+        assert_eq!(
+            friend("Kai's laptop", "kai").connected(),
+            "Connected to Kai's laptop (kai in your contacts)."
         );
     }
 

@@ -4,6 +4,7 @@ slint::include_modules!();
 
 pub mod answer;
 pub mod backdrop;
+pub mod dial;
 pub mod sendqueue;
 
 use slint::ComponentHandle;
