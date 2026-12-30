@@ -38,7 +38,7 @@ RUN go build -trimpath -buildvcs=false \
       -ldflags="-s -w -X github.com/KeibiSoft/KeibiDrop/pkg/logic/common.Version=${VERSION} -X github.com/KeibiSoft/KeibiDrop/pkg/logic/common.CommitHash=${COMMIT}" \
       -o /out/kd ./cmd/kd
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
