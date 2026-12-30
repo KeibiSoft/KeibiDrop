@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -349,4 +350,21 @@ func statFromFileInfo(info os.FileInfo) winfuse.Stat_t {
 	st.Blksize = int64(FilesystemBlockSize)
 	st.Blocks = (st.Size + 511) / 512
 	return st
+}
+
+// hasHoles reports that some part of the file was never written. Windows fills a
+// file to its full size with zeros, so an end that is all zeros stands for it.
+func hasHoles(real string, size int64) bool {
+	f, err := os.Open(real) // #nosec G304 -- a path in the save folder
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	end := make([]byte, min(size, 4096))
+	for _, at := range []int64{0, size - int64(len(end))} {
+		if _, err := f.ReadAt(end, at); err == nil && !slices.ContainsFunc(end, func(b byte) bool { return b != 0 }) {
+			return true
+		}
+	}
+	return false
 }

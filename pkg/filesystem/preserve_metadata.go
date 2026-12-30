@@ -78,8 +78,8 @@ func (f *File) endDiskWriter(d *Dir, realPath string) {
 	if f.Bitmap == nil || !f.Bitmap.IsComplete() {
 		return
 	}
-	if f.HadEdits || f.LocalNewer {
-		// Local edits own the file's times now.
+	if f.HadEdits || f.LocalNewer || f.localGone {
+		// Local edits own the file's times now, or the name is another file's.
 		return
 	}
 	applyOriginMetaLocked(f, realPath)

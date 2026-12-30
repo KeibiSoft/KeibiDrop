@@ -83,6 +83,8 @@ type FS struct {
 	// one peer's artifacts never leak to the next. The same peer on reconnect
 	// or resume keeps the cache: no re-fetch, files still there.
 	cacheOwnerFP string
+	// cacheOwner is that peer's tag, which its copies on disk carry.
+	cacheOwner   FriendTag
 	cacheOwnerMu sync.Mutex
 }
 
@@ -220,6 +222,11 @@ func (fs *FS) Mount(mountPoint string, isSecond bool, downloadPath string) error
 	}
 
 	root.Root = root
+	fs.cacheOwnerMu.Lock()
+	if fs.cacheOwnerFP != "" {
+		root.setFriend(fs.cacheOwner)
+	}
+	fs.cacheOwnerMu.Unlock()
 	root.TieBreakPeerWins.Store(fs.TieBreakPeerWins.Load())
 	root.warmDisabled = os.Getenv("KEIBIDROP_WARM_SIBLINGS") == "0"
 	root.warmHeadsOn = os.Getenv("KEIBIDROP_WARM_HEADS") == "1"
@@ -421,7 +428,10 @@ func (fs *FS) Unmount() {
 		}
 	}
 	if root != nil {
-		root.flushPendingSidecars()
+		// Every copy with chunks missing, not only the sidecars that wait on
+		// their timer: the next start would take one without a sidecar for a
+		// local file, holes included.
+		root.flushSidecarsOfCopies()
 	}
 	fs.root.Store(nil)
 	fs.logger.Warn("FUSE Unmount completed")
@@ -452,9 +462,12 @@ func (fs *FS) IsMounted() bool {
 	return fs.host.Load() != nil && fs.root.Load() != nil
 }
 
-// ClearFiles cancels in-flight operations and clears all file/dir maps.
-// The mount stays alive as an empty folder, so a reconnect after disconnect
-// reuses it (cgofuse allows only one mount per process).
+// ClearFiles cancels in-flight operations and forgets the peer's files, for a
+// switch to a different peer (EnsurePeerScope). What this side wrote stays known:
+// forgotten, a file of the next peer under the same name would overwrite it. The
+// mount stays alive, so the next session reuses it (cgofuse allows only one mount
+// per process). A disconnect uses CancelInFlight: the same peer finds its files, and
+// programs keep the files they have open.
 func (fs *FS) ClearFiles() {
 	fs.ctxMu.Lock()
 	cancel := fs.cancel
@@ -465,9 +478,15 @@ func (fs *FS) ClearFiles() {
 		fs.drainInFlightOperations()
 		// A stat or open before the friend's next announce knows a cache copy
 		// by its sidecar alone: without one it is a local file, holes included.
-		root.flushSidecarsBeforeClear()
+		root.flushSidecarsOfCopies()
 		root.AfmLock.Lock()
-		root.AllFileMap = make(map[string]*File)
+		own := make(map[string]*File)
+		for path, f := range root.AllFileMap {
+			if f.wroteHere() {
+				own[path] = f
+			}
+		}
+		root.AllFileMap = own
 		root.AfmLock.Unlock()
 		root.Adm.Lock()
 		root.AllDirMap = make(map[string]*Dir)
@@ -519,20 +538,25 @@ func (fs *FS) CancelInFlight() {
 // never leak to the next. The same peer (reconnect or later session) keeps
 // the cache with no re-fetch. The first peer adopts the empty cache without
 // a clear. Repeat calls are idempotent and cheap. fp is the peer's actual
-// verified fingerprint, so this is correct in TOFU mode too.
-func (fs *FS) EnsurePeerScope(fp string) {
+// verified fingerprint, so this is correct in TOFU mode too, and tag is what its
+// copies on disk carry (friend_scope.go). It returns the peer whose files went.
+func (fs *FS) EnsurePeerScope(fp string, tag FriendTag) (left string) {
 	if fp == "" {
-		return // Unknown identity: never risk a spurious wipe.
+		return "" // Unknown identity: never risk a spurious wipe.
 	}
 	fs.cacheOwnerMu.Lock()
 	defer fs.cacheOwnerMu.Unlock()
-	if fs.cacheOwnerFP == fp {
-		return // Same peer: keep the cache.
+	if fs.cacheOwnerFP != fp {
+		if left = fs.cacheOwnerFP; left != "" {
+			fs.ClearFiles() // Different peer: drop the previous peer's view.
+		}
+		fs.cacheOwnerFP = fp
 	}
-	if fs.cacheOwnerFP != "" {
-		fs.ClearFiles() // Different peer: drop the previous peer's view.
+	fs.cacheOwner = tag
+	if root := fs.root.Load(); root != nil {
+		root.setFriend(tag)
 	}
-	fs.cacheOwnerFP = fp
+	return left
 }
 
 // SetTieBreakPeerWins records the tie rank: a later root inherits it, a
@@ -572,10 +596,7 @@ func (fs *FS) drainInFlightOperations() {
 	//    stream from the peer via gRPC).
 	root.AfmLock.RLock()
 	for _, f := range root.AllFileMap {
-		if f.PrefetchCancel != nil {
-			f.PrefetchCancel()
-			f.PrefetchCancel = nil
-		}
+		f.StopFill()
 	}
 	root.AfmLock.RUnlock()
 

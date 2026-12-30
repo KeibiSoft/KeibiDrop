@@ -212,7 +212,7 @@ func (kd *KeibiDrop) dialBridgeAddr(addr, direction string, logger *slog.Logger)
 	}
 
 	ownFP := kd.session.OwnFingerprint
-	peerFP := kd.session.ExpectedPeerFingerprint
+	peerFP := kd.session.PeerFingerprint()
 	token := bridgeRoomToken(ownFP, peerFP, direction)
 
 	ts := kd.tokenSessionFor(addr, logger)

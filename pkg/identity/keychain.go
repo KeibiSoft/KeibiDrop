@@ -10,6 +10,7 @@
 package identity
 
 import (
+	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -22,8 +23,8 @@ const (
 	keychainAccountIdentityMasterV1 = "identity-master-key-v1"
 )
 
-// keychainProbeAccount is a throwaway account for the IsKeychainAvailable roundtrip test.
-// It never touches real data.
+// keychainProbeAccount starts the name of the throwaway account that
+// IsKeychainAvailable writes, reads and deletes. It never touches real data.
 const keychainProbeAccount = "identity-availability-probe"
 
 // KeychainGet returns the base64-decoded bytes stored under account.
@@ -64,12 +65,14 @@ func KeychainDelete(account string) error {
 
 // IsKeychainAvailable probes the OS keychain with a set/get/delete roundtrip on a test value.
 // It returns false on any error, such as no D-Bus session or an unsupported platform.
+// Each probe has a name of its own: with one name, two programs that started
+// together deleted each other's value, and one of them took the keychain for missing.
 func IsKeychainAvailable() bool {
-	probe := []byte("probe")
-	if err := KeychainSet(keychainProbeAccount, probe); err != nil {
+	account := keychainProbeAccount + "-" + rand.Text()
+	if err := keychainSet(account, []byte("probe")); err != nil {
 		return false
 	}
-	_, err := KeychainGet(keychainProbeAccount)
-	_ = KeychainDelete(keychainProbeAccount)
+	_, err := keychainGet(account)
+	_ = keychainDelete(account)
 	return err == nil
 }

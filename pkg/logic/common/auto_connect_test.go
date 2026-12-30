@@ -11,6 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -34,6 +37,16 @@ func newBareKD(opts ...func(*KeibiDrop)) *KeibiDrop {
 		o(kd)
 	}
 	return kd
+}
+
+// relayedBy gives an engine a relay that answer speaks for.
+func relayedBy(t *testing.T, answer http.HandlerFunc) func(*KeibiDrop) {
+	t.Helper()
+	srv := httptest.NewServer(answer)
+	t.Cleanup(srv.Close)
+	relay, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	return func(kd *KeibiDrop) { kd.RelayEndoint, kd.relayClient = relay, srv.Client() }
 }
 
 func newAutoConnectTestKD(t *testing.T) *KeibiDrop {
@@ -132,6 +145,49 @@ func TestAutoConnectLoop_RetriesUntilPeerAppears(t *testing.T) {
 
 	cancel()
 	<-done
+}
+
+// A friend that is online but connected with someone else can be free at any
+// moment: the pause between dials stays at its first value. For any other
+// failure it doubles.
+func TestAutoConnectLoop_ABusyFriendIsAskedAgainSoon(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		soon bool
+	}{{"online, with no room", fmt.Errorf("dial: %w", errOnlineNoRoom), true}, {"offline", ErrPeerNotOnRelay, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			tun := fastTuning
+			tun.initialBackoff, tun.maxBackoff = time.Millisecond, time.Hour
+			var dials atomic.Int32
+			dial := func() error { dials.Add(1); return tc.err }
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				newBareKD().autoConnectLoop(ctx, tun, dial, func() bool { return false }, func() bool { return false })
+			}()
+			// Doubled from 1 ms, the twelfth dial comes after 2 s.
+			err := testkit.Poll(time.Second, time.Millisecond, func() bool { return dials.Load() >= 12 }, "twelve dials")
+			require.Equal(t, tc.soon, err == nil, "%d dials in a second", dials.Load())
+			cancel()
+			<-done
+		})
+	}
+}
+
+func TestNoRoomYet_OnlyWhenTheRelaySeesTheFriend(t *testing.T) {
+	kd, rel := newPresenceKD(t)
+	noRoom := fmt.Errorf("%w after 34 attempts", ErrPeerNotOnRelay)
+	require.Equal(t, noRoom, kd.noRoomYet(gatePeerFP, noRoom), "away: the pause may grow")
+	rel.present.Store(true)
+	err := kd.noRoomYet(gatePeerFP, noRoom)
+	require.ErrorIs(t, err, errOnlineNoRoom)
+	require.ErrorIs(t, err, ErrPeerNotOnRelay)
+	busy := fmt.Errorf("call: %w", ErrFriendBusy)
+	require.Equal(t, busy, kd.noRoomYet(gatePeerFP, busy), "an own device that says busy knocks when it is free")
+	require.NoError(t, kd.noRoomYet(gatePeerFP, nil))
 }
 
 // TestAutoConnectLoop_RearmsAfterTeardown: after a session existed and went

@@ -51,6 +51,7 @@ var rtcInboundWait = 2 * bridgeRoundWait.Load()
 type rtcLegHolder struct {
 	mu      sync.Mutex
 	owner   *inflightConnect
+	peer    string // whose queue the leg reads: the friend of this connect, also after a new one displaced it
 	cursor  uint64
 	legs    *rtc.Legs
 	won     bool
@@ -185,21 +186,22 @@ func (kd *KeibiDrop) rtcPeerMayBeBrowser() bool {
 		return true
 	}
 	if kd.AddressBook != nil && kd.session != nil {
-		if c := kd.AddressBook.Lookup(kd.session.ExpectedPeerFingerprint); c != nil && c.Kind != "" && c.Kind != session.KindBrowser {
+		if c := kd.AddressBook.Lookup(kd.session.PeerFingerprint()); c != nil && c.Kind != "" && c.Kind != session.KindBrowser {
 			return false
 		}
 	}
 	return true
 }
 
-// rtcSignaler is the pair's view of the relay's rtc queues, with a client
-// that outlives the relay's 25 s hold (kd.relayClient gives up at 10 s).
-func (kd *KeibiDrop) rtcSignaler() (*rtc.Signaler, error) {
+// rtcSignaler is the view of the relay's rtc queues that this device and peer
+// have, with a client that outlives the relay's 25 s hold (kd.relayClient gives
+// up at 10 s).
+func (kd *KeibiDrop) rtcSignaler(peer string) (*rtc.Signaler, error) {
 	s := kd.session
 	if s == nil || kd.RelayEndoint == nil {
 		return nil, ErrNilPointer
 	}
-	return rtc.NewSignaler(&http.Client{Timeout: rtc.PollTimeout}, kd.RelayEndoint.String(), s.OwnFingerprint, s.ExpectedPeerFingerprint)
+	return rtc.NewSignaler(&http.Client{Timeout: rtc.PollTimeout}, kd.RelayEndoint.String(), s.OwnFingerprint, peer)
 }
 
 // rtcConfig is the ICE configuration. KD_STUN names the servers ("off" for
@@ -250,7 +252,8 @@ func (kd *KeibiDrop) rtcHolder() *rtcLegHolder {
 	if h == nil || h.owner != owner {
 		// A new create continues from where the last one with this peer
 		// left the queue: an offer read once is never answered twice.
-		h = &rtcLegHolder{owner: owner, cursor: kd.rtcCursors[kd.session.ExpectedPeerFingerprint]}
+		peer := kd.session.PeerFingerprint()
+		h = &rtcLegHolder{owner: owner, peer: peer, cursor: kd.rtcCursors[peer]}
 		kd.rtcLeg = h
 	}
 	kd.mu.Unlock()
@@ -278,7 +281,8 @@ func (kd *KeibiDrop) rtcRemember(peer string, seq uint64) {
 // from the relay and hands the conn to the round once the channels open. It
 // sends one arrival: the conn, or why there is none.
 func (kd *KeibiDrop) watchRTCLeg(ctx context.Context, logger *slog.Logger, holder *rtcLegHolder, window time.Duration, arrivals chan<- roundArrival) {
-	sig, err := kd.rtcSignaler()
+	peer := holder.peer
+	sig, err := kd.rtcSignaler(peer)
 	if err != nil {
 		arrivals <- roundArrival{via: viaRTC, err: err}
 		return
@@ -287,7 +291,6 @@ func (kd *KeibiDrop) watchRTCLeg(ctx context.Context, logger *slog.Logger, holde
 	cursor := holder.cursor
 	holder.mu.Unlock()
 	waitCtx, cancel := context.WithTimeout(ctx, window)
-	peer := kd.session.ExpectedPeerFingerprint
 	offer, cursor, err := rtc.AwaitOffer(waitCtx, sig, cursor)
 	cancel()
 	holder.mu.Lock()
@@ -351,7 +354,7 @@ func (kd *KeibiDrop) tryRTCJoin(logger *slog.Logger) (bool, error) {
 	if !kd.rtcEnabled() || !kd.rtcPeerIsBrowser() {
 		return false, nil
 	}
-	sig, err := kd.rtcSignaler()
+	sig, err := kd.rtcSignaler(kd.session.PeerFingerprint())
 	if err != nil {
 		return false, nil
 	}
@@ -526,11 +529,11 @@ func (kd *KeibiDrop) rtcReoffer(h *rtcLegHolder, offerer bool) {
 	if base == nil {
 		base = context.Background()
 	}
-	sig, err := kd.rtcSignaler()
+	peer := sess.PeerFingerprint()
+	sig, err := kd.rtcSignaler(peer)
 	if err != nil {
 		return
 	}
-	peer := sess.ExpectedPeerFingerprint
 	var legs *rtc.Legs
 	if offerer {
 		logger.Info("Back on the bridge after a reconnect; offering the WebRTC lane again")

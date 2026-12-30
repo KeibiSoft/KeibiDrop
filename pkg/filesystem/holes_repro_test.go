@@ -249,7 +249,7 @@ func TestMarkCached_NeverOverwritesPresentChunk(t *testing.T) {
 	bm.SetHash(1, xxh3.Hash(local))
 
 	fetched := bytes.Repeat([]byte{0x11}, int(size))
-	n, err := markCached(fh, bm, fetched, 0, size)
+	n, err := (&File{Bitmap: bm}).markCached(fh, bm, fetched, 0, size)
 	require.NoError(t, err)
 	require.Equal(t, int(size)-ChunkSize, n, "the present chunk is skipped")
 	require.True(t, bm.IsComplete())

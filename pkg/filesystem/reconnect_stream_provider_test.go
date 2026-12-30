@@ -10,11 +10,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
 	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
+	"github.com/stretchr/testify/require"
 )
 
 // errClientClosing is what grpc-go returns on a ClientConn that was closed.
@@ -130,4 +133,83 @@ func TestRead_RetryOnAFreshPoolDoesNotWait(t *testing.T) {
 	if len(slept) != 0 {
 		t.Fatalf("the retry slept %v before using the fresh pool", slept)
 	}
+}
+
+// relinkingFile is an on-demand file whose link is down while a reconnect is at
+// work: the session is still there, its clients are closed. back runs in place
+// of each pause of a waiting read, with their number so far and the call that
+// lands the reconnect.
+func relinkingFile(t *testing.T, back func(pauses int, land func())) (*Dir, uint64, []byte, *int) {
+	t.Helper()
+	root, fh, _, content := fileMadeBeforeReconnect(t, true, nil)
+	var lanes atomic.Uint64
+	lanes.Store(1)
+	root.SetLaneGen(&lanes)
+	var link types.FileStreamProvider = deadProvider{}
+	root.SetStreamProvider(func() types.FileStreamProvider { return link })
+	pauses := new(int)
+	testkit.Swap(t, readRetrySleep, func(time.Duration) {
+		*pauses++
+		back(*pauses, func() { link = &countingProvider{content: content}; lanes.Add(1) })
+	})
+	return root, fh, content, pauses
+}
+
+// A reconnect takes a second or more from another continent. The read made three
+// tries in three seconds, opened the stream on the new link at the third, and
+// failed without using it: a copy over a 1.3 s blip ended with an I/O error
+// (Singapore, 2026-12-30).
+func TestRead_WaitsForTheReconnect(t *testing.T) {
+	root, fh, content, pauses := relinkingFile(t, func(n int, land func()) {
+		if n == 40 {
+			land()
+		}
+	})
+	requireServed(t, root, fh, content)
+	require.Equal(t, 40, *pauses, "served as soon as the link is back")
+}
+
+// The QUIC lane goes down with the link, which is a lane change as well. It
+// brings no link, so the wait goes on.
+func TestRead_WaitsThroughALaneChangeThatBringsNoLink(t *testing.T) {
+	var root *Dir
+	root, fh, content, _ := relinkingFile(t, func(n int, land func()) {
+		switch {
+		case n%10 == 0 && n < 50:
+			root.laneGen.Load().Add(1)
+		case n == 55:
+			land()
+		}
+	})
+	requireServed(t, root, fh, content)
+}
+
+// A link that stays down is an error in the end, well inside the time a call
+// may take (macDaemonTimeoutSeconds), also when lanes come and go meanwhile.
+func TestRead_ALinkThatStaysDownIsAnErrorInTime(t *testing.T) {
+	testkit.Swap(t, relinkWait, 50*time.Millisecond)
+	var root *Dir
+	root, fh, _, _ := relinkingFile(t, func(n int, _ func()) {
+		time.Sleep(time.Millisecond)
+		if n%5 == 0 {
+			root.laneGen.Load().Add(1)
+		}
+	})
+	require.NoError(t, testkit.Within(5*time.Second, "the read", func() error {
+		require.Equal(t, -winfuse.EIO, root.Read("/f.bin", make([]byte, 4096), 3*ChunkSize, fh))
+		return nil
+	}))
+}
+
+// The friend said goodbye, or the session ended: there is no link to wait for.
+func TestRead_AnEndedSessionEndsTheWait(t *testing.T) {
+	ctx, end := context.WithCancel(t.Context())
+	root, fh, _, pauses := relinkingFile(t, func(n int, _ func()) {
+		if n == 3 {
+			end()
+		}
+	})
+	root.SetCtx(ctx)
+	require.Equal(t, -winfuse.EIO, root.Read("/f.bin", make([]byte, 4096), 3*ChunkSize, fh))
+	require.Equal(t, 3, *pauses)
 }

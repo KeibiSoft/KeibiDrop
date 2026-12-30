@@ -20,11 +20,14 @@ import (
 
 const identityFile = "identity.enc"
 
-// CurrentIdentitySchemaVersion is the schema_version written by this build.
-// Version 2 (0.6.0) adds the display name and the device kind. A version 1
-// envelope reads as before, with both empty; it is written back as version 2
-// at the next Save.
+// CurrentIdentitySchemaVersion is the newest schema_version this build reads.
+// Version 2 came with the display name and the device kind.
 const CurrentIdentitySchemaVersion = 2
+
+// writtenIdentitySchemaVersion is what Save writes. The name and the kind are
+// optional and 0.5.1 skips fields it does not know, but it refuses a higher
+// version: a person who set a name and went back to 0.5.1 lost their code.
+const writtenIdentitySchemaVersion = 1
 
 type DeviceIdentity struct {
 	Fingerprint string
@@ -121,7 +124,7 @@ func Load(configDir string, src MasterKeySource) (*DeviceIdentity, error) {
 // Save encrypts and writes the identity to configDir using src.
 func (d *DeviceIdentity) Save(configDir string, src MasterKeySource) error {
 	s := serializedIdentity{
-		SchemaVersion: CurrentIdentitySchemaVersion,
+		SchemaVersion: writtenIdentitySchemaVersion,
 		X25519Seed:    d.Keys.X25519Private.Bytes(),
 		MLKEMSeed:     d.Keys.MlKemPrivate.Bytes(),
 		CreatedAt:     d.CreatedAt,
@@ -228,12 +231,20 @@ func fromSerialized(s *serializedIdentity) (*DeviceIdentity, error) {
 }
 
 // derivePerFileKey returns the per-file AEAD key for an envelope, using the
-// appropriate KDF for the envelope's kdf_id.
+// appropriate KDF for the envelope's kdf_id. A file sealed with a passphrase and
+// a source without one, or the reverse, is said as such: the decryption would only
+// say that the message authentication failed.
 func derivePerFileKey(
 	src MasterKeySource,
 	header EnvelopeHeader,
 	info string,
 ) ([]byte, error) {
+	switch sealed, given := header.KDFID == KDFPassphrase, src.KDFID() == KDFPassphrase; {
+	case sealed && !given:
+		return nil, ErrIdentityNeedsPassphrase
+	case given && !sealed:
+		return nil, ErrIdentityHasNoPassphrase
+	}
 	masterKey, err := src.Master()
 	if err != nil {
 		return nil, fmt.Errorf("master key: %w", err)

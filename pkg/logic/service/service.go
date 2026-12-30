@@ -57,6 +57,9 @@ type KeibidropServiceImpl struct {
 	// PeerCodec is what this side may pack for the connected peer, derived from
 	// the handshake. Nil means raw frames.
 	PeerCodec func() codec.Policy
+	// OthersOnly reports a Teleport file of this side that only other friends
+	// were offered: it does not exist for the friend who asks. Nil means none.
+	OthersOnly func(path string) bool
 
 	// ShareReadOnly rejects every inbound mutation (add/edit/remove/rename,
 	// file or dir) before it touches disk or the tracker. The origin-side
@@ -236,6 +239,7 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 				existing.LastEditTime = req.Attr.ModificationTime
 				existing.Atime = req.Attr.AccessTime
 				existing.Mode = req.Attr.Mode
+				existing.BaseMtimeNs = req.BaseMtimeNs
 				logger.Info("Updated existing remote file", "path", req.Path, "newSize", req.Attr.Size)
 				return &bindings.NotifyResponse{}, nil
 			}
@@ -248,6 +252,7 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 				CreatedTime:  req.Attr.BirthTime,
 				Atime:        req.Attr.AccessTime,
 				Mode:         req.Attr.Mode,
+				BaseMtimeNs:  req.BaseMtimeNs,
 			}
 
 			if kd.OnEvent != nil {
@@ -315,6 +320,7 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 					CreatedTime:  req.Attr.BirthTime,
 					Atime:        req.Attr.AccessTime,
 					Mode:         req.Attr.Mode,
+					BaseMtimeNs:  req.BaseMtimeNs,
 				}
 			} else {
 				f.Name = req.Name
@@ -324,6 +330,7 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 				f.CreatedTime = req.Attr.BirthTime
 				f.Atime = req.Attr.AccessTime
 				f.Mode = req.Attr.Mode
+				f.BaseMtimeNs = req.BaseMtimeNs
 			}
 
 			if kd.OnEvent != nil {
@@ -396,6 +403,18 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 			if r.CaseClash(req.Path, req.OldPath) != "" {
 				return &bindings.NotifyResponse{}, nil
 			}
+			// The same for a source that another friend's copy holds here, and
+			// such a copy leaves the target's name first.
+			if r.OthersCopy(req.OldPath) {
+				if req.Attr != nil {
+					_ = r.AddRemoteFileWithBase(logger, req.Path, filepath.Base(req.Path), statFromAttr(req.Attr), req.BaseMtimeNs)
+				}
+				return &bindings.NotifyResponse{}, nil
+			}
+			if err := r.MakeRoom(req.Path); err != nil {
+				logger.Error("Another friend's copy could not be moved aside, so the rename stays out", "path", req.Path, "error", err)
+				return &bindings.NotifyResponse{}, nil
+			}
 			defer r.CaseUnclaim(req.Path)
 			defer r.CaseRenamed(req.Path)
 			oldDiskPath := filepath.Clean(filepath.Join(kd.FS().Root().RealPathOfFile, req.OldPath))
@@ -446,6 +465,7 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 						logger.Warn("Disk rename failed", "from", oldDiskPath, "to", newDiskPath, "error", err)
 					}
 				} else {
+					filesystem.MoveSidecar(oldDiskPath, newDiskPath)
 					logger.Info("Renamed file on disk", "from", oldDiskPath, "to", newDiskPath)
 				}
 			}
@@ -469,10 +489,7 @@ func (kd *KeibidropServiceImpl) Notify(_ context.Context, req *bindings.NotifyRe
 			collision := exists && ((targetTracked && target != file) ||
 				(hasLocalTarget && localTarget != file))
 			if exists {
-				if file.PrefetchCancel != nil {
-					file.PrefetchCancel()
-					file.PrefetchCancel = nil
-				}
+				file.StopFill()
 				delete(kd.FS().Root().RemoteFiles, req.OldPath)
 				if !collision {
 					file.RelativePath = req.Path
@@ -976,6 +993,10 @@ func (kd *KeibidropServiceImpl) executeRemove(path string, baseMtimeNs int64, lo
 		if alias {
 			logger.Info("Remove of a name that is not an entry here: it folds onto another entry, whose file stays", "path", path)
 		}
+		if root.OthersCopy(fusePath) {
+			logger.Info("Remove of a name that another friend's copy holds here: the copy stays", "path", path)
+			return
+		}
 		if st, err := os.Stat(cachePath); err == nil && !armedAt.IsZero() && st.ModTime().After(armedAt) {
 			// A read also makes and fills the cache file. Only a write of
 			// this peer outranks the delete: a newer mtime alone kept a
@@ -989,9 +1010,9 @@ func (kd *KeibidropServiceImpl) executeRemove(path string, baseMtimeNs int64, lo
 		// disk). Without one, the friend deleted a file before this side heard
 		// of it: nothing is stale, so nothing refreshes.
 		held := false
-		// A delete below local authority raced an unseen edit: preserve as
-		// a sibling first. Base 0 keeps the plain delete.
-		if baseMtimeNs != 0 && root.SwapWouldConflict(fusePath, baseMtimeNs) {
+		// A delete by a friend that never saw the version here: preserve it as
+		// a sibling first.
+		if !alias && root.SwapWouldConflict(fusePath, baseMtimeNs) {
 			if _, pErr := root.PreserveConflictSiblingForDelete(logger, fusePath); pErr != nil {
 				logger.Error("Delete raced a local edit and preservation failed, refusing the delete",
 					"path", path, "error", pErr)
@@ -1028,10 +1049,7 @@ func (kd *KeibidropServiceImpl) executeRemove(path string, baseMtimeNs int64, lo
 		root.RemoteFilesLock.Lock()
 		if rf, rfOk := root.RemoteFiles[fusePath]; rfOk {
 			held = true
-			if rf.PrefetchCancel != nil {
-				rf.PrefetchCancel()
-				rf.PrefetchCancel = nil
-			}
+			rf.StopFill()
 			delete(root.RemoteFiles, fusePath)
 		}
 		root.RemoteFilesLock.Unlock()
@@ -1081,6 +1099,7 @@ func (kd *KeibidropServiceImpl) upsertRemoteInTracker(req *bindings.NotifyReques
 		f.CreatedTime = req.Attr.BirthTime
 		f.Atime = req.Attr.AccessTime
 		f.Mode = req.Attr.Mode
+		f.BaseMtimeNs = req.BaseMtimeNs
 		return
 	}
 	kd.SyncTracker.RemoteFiles[req.Path] = &synctracker.File{
@@ -1091,6 +1110,7 @@ func (kd *KeibidropServiceImpl) upsertRemoteInTracker(req *bindings.NotifyReques
 		CreatedTime:  req.Attr.BirthTime,
 		Atime:        req.Attr.AccessTime,
 		Mode:         req.Attr.Mode,
+		BaseMtimeNs:  req.BaseMtimeNs,
 	}
 }
 
@@ -1108,6 +1128,9 @@ func (kd *KeibidropServiceImpl) resolveFUSEPath(path string) string {
 	root.AfmLock.RLock()
 	f, ok := root.AllFileMap[fuseKey]
 	root.AfmLock.RUnlock()
+	if ok && (root.OthersCopy(fuseKey) || kd.OthersOnly != nil && kd.OthersOnly(fuseKey)) {
+		ok = false
+	}
 	if ok && !root.HoldsPeersCopy(fuseKey) {
 		return f.RealPathOfFile
 	}

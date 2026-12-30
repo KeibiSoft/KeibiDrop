@@ -85,7 +85,7 @@ func (r *roomSocket) pair(ctx context.Context, s *session.Session, logger *slog.
 	}
 	logger = logger.With("dir", r.direction, "local_port", localPort)
 
-	token := bridgeRoomToken(s.OwnFingerprint, s.ExpectedPeerFingerprint, r.direction)
+	token := bridgeRoomToken(s.OwnFingerprint, s.PeerFingerprint(), r.direction)
 	reg := append(append([]byte(nil), udpRelayMagic...), token[:]...)
 	if ts := r.kd.currentTokenSession(); ts != nil {
 		// Funded session: the anchor rides the registration so the UDP lane

@@ -216,6 +216,10 @@ type Dir struct {
 	// PreserveMetadata is set on the ROOT dir: when a remote file's content
 	// completes on disk, apply the origin's mode and times to the saved file.
 	PreserveMetadata bool
+	// friendNow, ROOT only: the friend whose files the mount shows, nil before
+	// the first session (friend_scope.go).
+	friendNow atomic.Pointer[FriendTag]
+
 	// TieBreakPeerWins, ROOT only: on an exact stamp tie with a dirty local
 	// write the peer wins. Atomic: reconnects update it under readers.
 	TieBreakPeerWins atomic.Bool
@@ -472,6 +476,10 @@ type File struct {
 
 	HadEdits bool
 
+	// friend is who announced the file this is a copy of (friend_scope.go);
+	// zero for a file of this side. Guarded by metaMu.
+	friend FriendTag
+
 	// RemoteMtimeNs is the newest peer-announced mtime (UnixNano). Only
 	// notifications set it, under RemoteFilesLock. Local ops overwrite
 	// stat.Mtim and must not join the staleness comparison.
@@ -515,12 +523,6 @@ type File struct {
 	// its own file cannot be proved.
 	LastAnnouncedMtimeNs int64
 
-	// WasTruncatedToZero records an explicit Truncate(size=0) call. With
-	// HadEdits, it separates legitimate empty files from transient states. A
-	// cache copy truncated to zero holds no unfetched bytes any more: every
-	// byte on disk from then on is the app's, so a write needs no fill.
-	WasTruncatedToZero bool
-
 	// AnnounceAfterFill is set by Release when the edited file still has
 	// chunks never fetched (A6, swap-save-stamps 2026-10-01): the announce
 	// would present the holes as content, so it waits for the background
@@ -536,16 +538,21 @@ type File struct {
 	// AfmLock or RemoteFilesLock, readers hold none.
 	PeerStoppedSharing atomic.Bool
 	// localGone: a local unlink or a rename over this object's path replaced
-	// it, so no warm landing may write it (landWarmFile). Guarded by metaMu.
+	// it, so nothing may land there by its name (markLocalGone). Guarded by
+	// metaMu.
 	localGone bool
+	// sidecarSave is held while the sidecar is written, and while its file is
+	// renamed, emptied or replaced: no record is left beside another file.
+	// Comes before metaMu.
+	sidecarSave sync.Mutex
 
 	openFileCounter OpenFileCounter
 
 	StreamProvider types.FileStreamProvider
 	StreamPool     *StreamPool        // Pool of parallel gRPC streams for on-demand reads.
 	StreamCancel   context.CancelFunc // Cancel function for the stream context.
-	CacheFD        *os.File           // Persistent cache file descriptor for on-demand writes.
-	CacheWg        sync.WaitGroup     // Tracks in-flight async cache writes. Release waits for them.
+	CacheFD        *os.File           // Persistent cache file descriptor for on-demand writes (closeCache).
+	CacheWg        landings           // In-flight async cache writes. Release waits for them.
 
 	// fetchMu guards inflight: in-flight read-ahead block fetches keyed by block
 	// start offset. Concurrent reads of the same block coalesce onto the leader's
@@ -608,7 +615,8 @@ type File struct {
 	// for a local-origin file. Guarded by metaMu like Bitmap; reset with it.
 	Ledger *ChunkLedger
 
-	// PrefetchCancel cancels the background prefetch goroutine for this file.
+	// PrefetchCancel cancels the background prefetch goroutine for this file
+	// (StopFill). Guarded by metaMu.
 	PrefetchCancel context.CancelFunc
 	// fillActive is set while a prefetchFile goroutine runs. The gates that
 	// start a fill (Release, OpenEx, the announce resume) read it, so a fill
@@ -652,10 +660,46 @@ func (f *File) CountOpenDescriptors() uint64 {
 // The package does not enforce this: it keeps no package globals; state
 // passes down the call chain from the program entrypoint.
 
+// landings counts the writes of fetched bytes that are under way. New ones may start
+// while somebody waits: reads and writes of one file run side by side. A
+// sync.WaitGroup panics then ("reused before previous Wait has returned"), and a
+// write of the app failed with EIO.
+type landings struct {
+	mu   sync.Mutex
+	n    int
+	idle chan struct{} // closed when n comes to zero; nil while nobody waits
+}
+
+func (l *landings) Add(n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.n += n; l.n == 0 && l.idle != nil {
+		close(l.idle)
+		l.idle = nil
+	}
+}
+
+func (l *landings) Done() { l.Add(-1) }
+
+// Wait returns when no write is under way, now or at some moment after the call.
+func (l *landings) Wait() {
+	l.mu.Lock()
+	if l.n == 0 {
+		l.mu.Unlock()
+		return
+	}
+	if l.idle == nil {
+		l.idle = make(chan struct{})
+	}
+	idle := l.idle
+	l.mu.Unlock()
+	<-idle
+}
+
 // OpenFileCounter counts open file handles.
 // Each Create and Open call must have a matching Release call.
 type OpenFileCounter struct {
-	mu      *sync.Mutex
+	mu      sync.Mutex
 	counter uint64
 }
 

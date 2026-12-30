@@ -146,7 +146,7 @@ func (kd *KeibiDrop) InitConnectionResilience() error {
 
 	// Restore shared files when the same peer reconnects.
 	if kd.lastSharedFiles != nil && kd.lastSharedPeerFP != "" &&
-		kd.session.ExpectedPeerFingerprint == kd.lastSharedPeerFP {
+		kd.session.PeerFingerprint() == kd.lastSharedPeerFP {
 		kd.SyncTracker.LocalFilesMu.Lock()
 		for k, v := range kd.lastSharedFiles {
 			kd.SyncTracker.LocalFiles[k] = v
@@ -155,7 +155,7 @@ func (kd *KeibiDrop) InitConnectionResilience() error {
 		logger.Info("Restored shared files for same peer (memory)", "count", len(kd.lastSharedFiles))
 		go kd.notifyRestoredFiles(logger)
 	} else if kd.sharedStore != nil && kd.dlRegistry != nil {
-		tag := kd.dlRegistry.peerTag(kd.session.ExpectedPeerFingerprint, kd.registryKey)
+		tag := kd.dlRegistry.peerTag(kd.session.PeerFingerprint(), kd.registryKey)
 		entries := kd.sharedStore.Load()
 		var restored int
 		kd.SyncTracker.LocalFilesMu.Lock()
@@ -618,6 +618,9 @@ func (kd *KeibiDrop) announceLocalConflictSiblings(logger *slog.Logger) {
 		if ctx.Err() != nil {
 			return
 		}
+		if kd.offeredOnlyElsewhere(s[0]) {
+			continue // it came out of a session with another friend
+		}
 		info, err := os.Stat(filepath.Clean(s[1]))
 		if err != nil {
 			continue
@@ -773,7 +776,7 @@ func (kd *KeibiDrop) resumePartialDownloads(logger *slog.Logger) {
 	if kd.dlRegistry == nil || sess == nil || kd.SyncTracker == nil {
 		return
 	}
-	tag := kd.dlRegistry.peerTag(sess.ExpectedPeerFingerprint, kd.registryKey)
+	tag := kd.dlRegistry.peerTag(sess.PeerFingerprint(), kd.registryKey)
 	paths := kd.dlRegistry.ForPeer(tag)
 	if len(paths) == 0 {
 		return

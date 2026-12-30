@@ -40,6 +40,9 @@ type MockRelay struct {
 	knockPolls    atomic.Int64
 	knockPosts    atomic.Int64
 	inviteAnswers atomic.Int64
+	invitePolls   atomic.Int64
+	// RefuseAnswers makes the next posts of an invite answer fail with 503.
+	RefuseAnswers atomic.Int32
 	presenceGets  atomic.Int64
 }
 
@@ -98,6 +101,9 @@ func (mr *MockRelay) KnockPolls() int64 { return mr.knockPolls.Load() }
 
 // KnockPosts returns how many POST /knock the relay saw.
 func (mr *MockRelay) KnockPosts() int64 { return mr.knockPosts.Load() }
+
+// InvitePolls returns how many GET /invite/answer the relay saw.
+func (mr *MockRelay) InvitePolls() int64 { return mr.invitePolls.Load() }
 
 // InviteAnswers returns how many POST /invite/answer the relay accepted.
 func (mr *MockRelay) InviteAnswers() int64 { return mr.inviteAnswers.Load() }
@@ -190,6 +196,11 @@ func (mr *MockRelay) handleInviteAnswer(w http.ResponseWriter, r *http.Request) 
 	}
 	switch r.Method {
 	case http.MethodPost:
+		if mr.RefuseAnswers.Add(-1) >= 0 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		mr.RefuseAnswers.Store(0)
 		blob, _, ok := readBlobBody(r, 8<<10)
 		if !ok {
 			w.WriteHeader(http.StatusBadRequest)
@@ -211,6 +222,7 @@ func (mr *MockRelay) handleInviteAnswer(w http.ResponseWriter, r *http.Request) 
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte("{}"))
 	case http.MethodGet:
+		mr.invitePolls.Add(1)
 		deadline := time.Now().Add(mr.Hold)
 		for {
 			mr.mu.Lock()

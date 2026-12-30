@@ -355,7 +355,7 @@ func (kd *KeibiDrop) updateSharedEntries(sess *session.Session, files []*synctra
 	if len(files) == 0 || sess == nil || kd.sharedStore == nil || kd.dlRegistry == nil {
 		return
 	}
-	tag := kd.dlRegistry.peerTag(sess.ExpectedPeerFingerprint, kd.registryKey)
+	tag := kd.dlRegistry.peerTag(sess.PeerFingerprint(), kd.registryKey)
 	entries := kd.sharedStore.Load()
 	for _, f := range files {
 		found := false

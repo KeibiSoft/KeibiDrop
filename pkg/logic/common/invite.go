@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/KeibiSoft/KeibiDrop/internal/seam"
 	"github.com/KeibiSoft/KeibiDrop/pkg/crypto"
 	"github.com/KeibiSoft/KeibiDrop/pkg/identity"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
@@ -49,6 +50,10 @@ const (
 	inviteMarker = "i="
 	// inviteLongPoll bounds one GET /invite/answer; the relay holds 25 s.
 	inviteLongPoll = 40 * time.Second
+	// inviteClosedBlob is what the inviter answers its own invite with to close
+	// it on the relay: the relay takes one answer, so a friend who opens the
+	// link or types the code after that is refused at once.
+	inviteClosedBlob = "closed"
 )
 
 // User-facing sentences for the invite routes.
@@ -56,7 +61,7 @@ const (
 //nolint:staticcheck // ST1005: user-facing sentences, shown as is.
 var (
 	ErrInviteExpired   = errors.New("This invite has expired. Ask your friend for a new one.")
-	ErrInviteUsed      = errors.New("This invite was already used. Ask your friend for a new one.")
+	ErrInviteUsed      = errors.New("This invite is closed: it was used, or your friend made a newer one. Ask them for a new one.")
 	ErrInviteDelivered = errors.New("This invite was answered and the answer was already read.")
 	ErrOwnCode         = errors.New("This is your own code. Send it to a friend, or open the one they sent you.")
 	ErrNotAnInvite     = errors.New("This is not an invite. Paste the link or the code your friend sent.")
@@ -104,6 +109,11 @@ type Invite struct {
 	QR        string    `json:"qr"`
 	Trust     string    `json:"trust"`
 	ExpiresAt time.Time `json:"expires_at"`
+	// Note is who the invite is for, in the words of the person who made it
+	// (InviteSetNote). It stays on this device.
+	Note string `json:"note,omitempty"`
+	// Replaced are the ids of the invites InviteCreate closed for this one.
+	Replaced []string `json:"replaced,omitempty"`
 }
 
 // InviteOffer is what InviteJoin learned about the inviter for the Connect
@@ -156,6 +166,7 @@ type inviteState struct {
 	trust     string
 	blob      string // the ciphertext posted, re-posted as is on a lost response
 	expiresAt time.Time
+	note      string // Invite.Note
 	// in is the secret in its input form (a link secret or a typed code):
 	// what the invites file keeps, and what the links are rebuilt from.
 	in PeerInput
@@ -178,6 +189,7 @@ type inviteRecord struct {
 	Secret    string    `json:"secret"` // the link secret, or the typed code without its dash
 	Trust     string    `json:"trust"`
 	ExpiresAt time.Time `json:"expires_at"`
+	Note      string    `json:"note,omitempty"`
 }
 
 // PeerInput kinds, from ParsePeerInput.
@@ -470,16 +482,52 @@ func (kd *KeibiDrop) inviteRequest(ctx context.Context, client *http.Client, met
 	return resp, nil
 }
 
+// inviteRetryPause is the wait after the relay refused a request as one too many
+// from this address: it takes ten at once, then one every two seconds.
+var inviteRetryPause = seam.New(3 * time.Second)
+
+// inviteCall is inviteRequest for one that has to get through: while the relay
+// refuses it as one too many, it asks again as long as limit lasts. It returns
+// the body. Two people in one home share an address, and the friend's answer was
+// dropped for good when it was the eleventh request of that address (2026-12-30).
+func (kd *KeibiDrop) inviteCall(ctx context.Context, limit time.Duration, method, sub, id string, body any) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	var refused error
+	for {
+		resp, err := kd.inviteRequest(ctx, kd.relayClient, method, sub, id, body)
+		if err == nil {
+			defer resp.Body.Close()
+			return io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		}
+		if errors.Is(err, ErrRateLimitHit) || errors.Is(err, ErrServerAtCapacity) {
+			refused = err
+			if sleepCtx(ctx, inviteRetryPause.Load()) {
+				continue
+			}
+		}
+		if refused != nil && ctx.Err() != nil {
+			return nil, refused // the reason, also when the time ran out in a try
+		}
+		return nil, err
+	}
+}
+
 // readBlob reads a {"blob": ...} answer and closes the body.
 func readBlob(resp *http.Response) (string, error) {
 	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return "", ErrInvalidResponse
+	}
+	return blobIn(raw)
+}
+
+func blobIn(raw []byte) (string, error) {
 	var out struct {
 		Blob string `json:"blob"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
-		return "", ErrInvalidResponse
-	}
-	if out.Blob == "" {
+	if err := json.Unmarshal(raw, &out); err != nil || out.Blob == "" {
 		return "", ErrInvalidResponse
 	}
 	return out.Blob, nil
@@ -487,7 +535,9 @@ func readBlob(resp *http.Response) (string, error) {
 
 // InviteCreate makes an invite in form for a device trusted at trust
 // (TrustMine, TrustFriend, else the usage default) and posts its blob to the
-// relay. It needs a persistent identity and a relay.
+// relay. It needs a persistent identity and a relay. A device has one open
+// invite: the ones before it are closed, here and for the friend
+// (closeInvitesExcept), and Replaced names them.
 func (kd *KeibiDrop) InviteCreate(form, trust string) (*Invite, error) {
 	if kd.Incognito || kd.Identity == nil {
 		return nil, ErrNoIdentity
@@ -536,10 +586,8 @@ func (kd *KeibiDrop) InviteCreate(form, trust string) (*Invite, error) {
 		if err != nil {
 			return nil, err
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		resp, err := kd.inviteRequest(ctx, kd.relayClient, http.MethodPost, "invite", st.id,
+		_, err = kd.inviteCall(context.Background(), 15*time.Second, http.MethodPost, "invite", st.id,
 			map[string]any{"blob": blob, "ttl_s": int(ttl.Seconds())})
-		cancel()
 		if errors.Is(err, ErrInviteUsed) && attempt == 0 {
 			logger.Info("Relay id in use, drawing another secret")
 			continue
@@ -553,8 +601,6 @@ func (kd *KeibiDrop) InviteCreate(form, trust string) (*Invite, error) {
 			logger.Error("Failed to post the invite", "error", err)
 			return nil, err
 		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
 
 		st.blob = blob
 		kd.mu.Lock()
@@ -563,16 +609,36 @@ func (kd *KeibiDrop) InviteCreate(form, trust string) (*Invite, error) {
 		}
 		kd.invites[st.id] = st
 		kd.mu.Unlock()
+		kd.wakeInviteAwait()
+		inv.Replaced = kd.closeInvitesExcept(st.id)
 		kd.saveInvites()
-		logger.Info("Invite posted", "expires", inv.ExpiresAt.Format(time.RFC3339))
+		logger.Info("Invite posted", "expires", inv.ExpiresAt.Format(time.RFC3339), "replaced", len(inv.Replaced))
 		return &inv, nil
 	}
 	return nil, ErrInviteUsed
 }
 
-// InviteCancel forgets an invite this device created. The relay keeps the
-// blob until it expires; nobody can answer into a device that stopped waiting.
+// InviteCancel closes an invite this device created: nothing answers it here
+// any more, and the relay is told in the background, so a friend who still has
+// the link or the code hears that it is closed.
 func (kd *KeibiDrop) InviteCancel(id string) {
+	kd.mu.Lock()
+	st := kd.invites[id]
+	kd.mu.Unlock()
+	kd.dropInvite(id)
+	if st == nil || st.joined {
+		return
+	}
+	go func() {
+		if err := kd.closeInviteOnRelay(id); err != nil {
+			kd.logger.Info("A cancelled invite stays on the relay until it expires", "method", "invite-cancel", "error", err)
+		}
+	}()
+}
+
+// dropInvite forgets an invite here and leaves the relay alone: it was
+// answered or it expired.
+func (kd *KeibiDrop) dropInvite(id string) {
 	kd.mu.Lock()
 	_, held := kd.invites[id]
 	delete(kd.invites, id)
@@ -580,6 +646,52 @@ func (kd *KeibiDrop) InviteCancel(id string) {
 	if held {
 		kd.saveInvites()
 	}
+}
+
+// closeInvitesExcept closes every open invite of this device but keep and
+// returns the ids it closed. One that has an answer stays: its poll is about to
+// bring that friend. One the relay could not be told about stays as well, and
+// still works.
+func (kd *KeibiDrop) closeInvitesExcept(keep string) []string {
+	var closed []string
+	for _, id := range kd.OpenInvites() {
+		if id == keep {
+			continue
+		}
+		switch err := kd.closeInviteOnRelay(id); {
+		case err == nil:
+			closed = append(closed, id)
+			kd.dropInvite(id)
+		case errors.Is(err, ErrInviteExpired), errors.Is(err, ErrInviteDelivered):
+			kd.dropInvite(id)
+		case errors.Is(err, ErrInviteUsed):
+			kd.logger.Info("An older invite has an answer, so it stays open", "method", "invite-create")
+		default:
+			kd.logger.Warn("An older invite could not be closed, so it stays open", "method", "invite-create", "error", err)
+		}
+	}
+	return closed
+}
+
+// closeInviteOnRelay uses up the one answer the relay takes for an invite.
+func (kd *KeibiDrop) closeInviteOnRelay(id string) error {
+	_, err := kd.inviteCall(context.Background(), 5*time.Second, http.MethodPost, "invite/answer", id, map[string]any{"blob": inviteClosedBlob})
+	return err
+}
+
+// InviteSetNote keeps who an open invite is for. Neither the relay nor the
+// friend sees it.
+func (kd *KeibiDrop) InviteSetNote(id, note string) error {
+	kd.mu.Lock()
+	st := kd.invites[id]
+	if st == nil || st.joined {
+		kd.mu.Unlock()
+		return fmt.Errorf("no open invite with this id")
+	}
+	st.note = session.CleanPeerName(note)
+	kd.mu.Unlock()
+	kd.saveInvites()
+	return nil
 }
 
 // OpenInvites returns the ids of the invites this device created and still
@@ -644,13 +756,13 @@ func inviteStateFrom(r inviteRecord) (*inviteState, error) {
 	if !identity.ValidTrust(trust) {
 		trust = identity.TrustFriend
 	}
-	return &inviteState{id: base64.RawURLEncoding.EncodeToString(id), key: key, form: form, trust: trust, expiresAt: r.ExpiresAt, in: in}, nil
+	return &inviteState{id: base64.RawURLEncoding.EncodeToString(id), key: key, form: form, trust: trust, expiresAt: r.ExpiresAt, note: r.Note, in: in}, nil
 }
 
 // inviteFromState is the invite as a surface shows it: the typed code in its
 // display form, or the secret with its three links (the QR is the page link).
 func inviteFromState(st *inviteState) Invite {
-	inv := Invite{ID: st.id, Form: st.form, Trust: st.trust, ExpiresAt: st.expiresAt}
+	inv := Invite{ID: st.id, Form: st.form, Trust: st.trust, ExpiresAt: st.expiresAt, Note: st.note}
 	if st.form == InviteFormCode {
 		inv.Code = DisplayTypedCode(st.in.Value)
 		inv.Secret = inv.Code
@@ -678,7 +790,7 @@ func (kd *KeibiDrop) saveInvites() {
 		if st.joined || st.in.Kind == "" || time.Now().After(st.expiresAt) {
 			continue
 		}
-		recs = append(recs, inviteRecord{Kind: st.in.Kind, Secret: st.in.Value, Trust: st.trust, ExpiresAt: st.expiresAt})
+		recs = append(recs, inviteRecord{Kind: st.in.Kind, Secret: st.in.Value, Trust: st.trust, ExpiresAt: st.expiresAt, Note: st.note})
 	}
 	kd.mu.Unlock()
 	logger := kd.logger.With("method", "invites-file")
@@ -750,9 +862,10 @@ func (kd *KeibiDrop) loadInvites() {
 	}
 }
 
-// InviteAwait long-polls the relay for an answer to any open invite and checks
-// the device's keys against its code. A device of mine over a link connects at
-// once; anything else raises a connect_request. The other invites stay open.
+// InviteAwait long-polls the relay for an answer to any open invite, one made
+// during the wait included, and checks the device's keys against its code. A
+// device of mine over a link connects at once; anything else raises a
+// connect_request. Any other open invite stays open.
 func (kd *KeibiDrop) InviteAwait(ctx context.Context) (*InviteAnswer, error) {
 	if len(kd.OpenInvites()) == 0 {
 		return nil, fmt.Errorf("no invite is waiting: call InviteCreate first")
@@ -786,7 +899,12 @@ func (kd *KeibiDrop) InviteAwait(ctx context.Context) (*InviteAnswer, error) {
 			}
 			// An invite that expired or was consumed ends; the others go on.
 			lastErr = p.err
-			kd.InviteCancel(id)
+			kd.dropInvite(id)
+			continue
+		}
+		if p.blob == inviteClosedBlob {
+			// This device closed it (closeInviteOnRelay): nobody answered.
+			kd.dropInvite(id)
 			continue
 		}
 		kd.mu.Lock()
@@ -798,10 +916,10 @@ func (kd *KeibiDrop) InviteAwait(ctx context.Context) (*InviteAnswer, error) {
 		peer, err := openInviteBlob(st.key, p.blob)
 		if err != nil {
 			logger.Warn("Answer refused", "error", err)
-			kd.InviteCancel(id)
+			kd.dropInvite(id)
 			return nil, err
 		}
-		kd.InviteCancel(id)
+		kd.dropInvite(id)
 		if peer.Fingerprint == kd.Identity.Fingerprint {
 			return nil, ErrOwnCode
 		}
@@ -828,21 +946,43 @@ func (kd *KeibiDrop) takeInvitePoll(parent context.Context, ids []string) (strin
 	defer kd.mu.Unlock()
 	if kd.invitePolls == nil {
 		kd.invitePolls = make(map[string]*invitePoll)
-		kd.invitePollEnded = make(chan struct{}, 1)
 	}
+	ended := kd.inviteWakeLocked()
 	for _, id := range ids {
 		p := kd.invitePolls[id]
 		switch {
 		case p == nil:
 			p = &invitePoll{}
 			kd.invitePolls[id] = p
-			go kd.runInvitePoll(parent, id, p, kd.invitePollEnded)
+			go kd.runInvitePoll(parent, id, p, ended)
 		case p.done:
 			delete(kd.invitePolls, id)
 			return id, p, nil
 		}
 	}
-	return "", nil, kd.invitePollEnded
+	return "", nil, ended
+}
+
+// inviteWakeLocked is the channel InviteAwait waits on, made on first use so
+// that a wake before the first wait is kept. Under kd.mu.
+func (kd *KeibiDrop) inviteWakeLocked() chan struct{} {
+	if kd.invitePollEnded == nil {
+		kd.invitePollEnded = make(chan struct{}, 1)
+	}
+	return kd.invitePollEnded
+}
+
+// wakeInviteAwait makes a running InviteAwait look at the open invites again.
+// It starts a poll for each, and one made during the wait had none: its answer
+// stayed on the relay until an older invite ended (2026-12-29).
+func (kd *KeibiDrop) wakeInviteAwait() {
+	kd.mu.Lock()
+	wake := kd.inviteWakeLocked()
+	kd.mu.Unlock()
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
 }
 
 // runInvitePoll polls for id's answer until the answer, an end state, the
@@ -894,7 +1034,7 @@ func (kd *KeibiDrop) pollInviteAnswer(ctx context.Context, id string) (string, e
 		case errors.Is(err, ErrInviteExpired), errors.Is(err, ErrInviteDelivered), errors.Is(err, ErrInviteUsed):
 			return "", err
 		case errors.Is(err, ErrRateLimitHit):
-			if !sleepCtx(ctx, 30*time.Second) {
+			if !sleepCtx(ctx, inviteRetryPause.Load()) {
 				return "", ctx.Err()
 			}
 		default:
@@ -997,9 +1137,7 @@ func (kd *KeibiDrop) InviteJoin(secretOrLink string) (*InviteOffer, error) {
 	}
 	bearer := base64.RawURLEncoding.EncodeToString(id)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	resp, err := kd.inviteRequest(ctx, kd.relayClient, http.MethodGet, "invite", bearer, nil)
-	cancel()
+	raw, err := kd.inviteCall(context.Background(), 15*time.Second, http.MethodGet, "invite", bearer, nil)
 	if err != nil {
 		logger.Warn("Invite not fetched", "error", err)
 		if in.Kind == PeerInputTyped && errors.Is(err, ErrInviteExpired) {
@@ -1009,7 +1147,7 @@ func (kd *KeibiDrop) InviteJoin(secretOrLink string) (*InviteOffer, error) {
 		}
 		return nil, err
 	}
-	blob, err := readBlob(resp)
+	blob, err := blobIn(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -1090,6 +1228,7 @@ func (kd *KeibiDrop) inviteAnswer(st *inviteState) error {
 	trust := st.trust
 	kd.mu.Unlock()
 	defer kd.beginCall(st.peer.Fingerprint)()
+	ctx := kd.callContext(st.peer.Fingerprint)
 	own, err := kd.ownInviteBlob(trust, st.form)
 	if err != nil {
 		return err
@@ -1098,16 +1237,14 @@ func (kd *KeibiDrop) inviteAnswer(st *inviteState) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	resp, err := kd.inviteRequest(ctx, kd.relayClient, http.MethodPost, "invite/answer", st.id, map[string]any{"blob": blob})
-	cancel()
-	if err != nil {
+	if _, err := kd.inviteCall(ctx, time.Minute, http.MethodPost, "invite/answer", st.id, map[string]any{"blob": blob}); err != nil {
+		if ended := kd.callBusy(st.peer.Fingerprint); ended != nil {
+			err = ended
+		}
 		logger.Warn("Answer not posted", "error", err)
 		return err
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
-	kd.InviteCancel(st.id)
+	kd.dropInvite(st.id)
 	if err := kd.saveContact(st.peer.Fingerprint, "", st.peer.Name, st.peer.Kind, trust); err != nil {
 		return err
 	}

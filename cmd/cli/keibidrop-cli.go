@@ -5,7 +5,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -134,8 +133,8 @@ func (c *cliContext) executor(in string) {
 			fmt.Printf("Bridge:      %s\n", cfg.BridgeAddr)
 			fmt.Printf("No FUSE:     %v\n", cfg.NoFUSE)
 			fmt.Printf("Strict:      %v\n", cfg.StrictMode)
-			fmt.Printf("Incognito:   %v\n", cfg.Incognito)
-			if c.kd.Identity != nil {
+			fmt.Printf("Incognito:   %v\n", c.kd.Incognito) // what runs now: a toggle does not change the file
+			if c.kd.Identity != nil && !c.kd.Incognito {
 				fmt.Printf("Identity:    persistent (%s...)\n", c.kd.Identity.Fingerprint[:12])
 			} else {
 				fmt.Printf("Identity:    ephemeral\n")
@@ -731,16 +730,6 @@ func joinRoom(kd *common.KeibiDrop) {
 		defer kd.OpInProgress.Add(-1)
 		err := kd.JoinRoom()
 		if err != nil {
-			if errors.Is(err, common.ErrRateLimitHit) {
-				fmt.Printf(`This is a free public relay, you can use it around 3 times per 5 minute interval: %e\n`, err)
-				return
-			}
-
-			if errors.Is(err, common.ErrServerAtCapacity) {
-				fmt.Printf(`The free public relay is at it's capacity, please retry in 5 minutes: %e\n`, err)
-				return
-			}
-
 			fmt.Println("Error: ", err)
 			return
 		}
@@ -930,21 +919,12 @@ func main() {
 		logger.Warn("config flag note", "note", warn)
 	}
 
-	if !cfg.Incognito {
-		opts := common.EnableOpts{
-			PassphraseProtect: cfg.PassphraseProtect,
-		}
-		if cfg.PassphraseProtect {
-			opts.PassphraseProvider = promptPassphraseFromTTY
-		}
-		if err := kd.EnablePersistentIdentity(config.ConfigDir(), opts); err != nil {
-			if stop := common.SavedIdentityError(config.ConfigDir(), err); stop != nil {
-				logger.Error("Saved identity cannot be used, not starting", "error", err)
-				color.Red("Fatal: %v", stop)
-				os.Exit(1)
-			}
-			logger.Warn("Failed to enable persistent identity, using ephemeral", "error", err)
-		}
+	if err := kd.StartIdentity(config.ConfigDir(), cfg.Incognito, common.EnableOpts{
+		PassphraseProtect:  cfg.PassphraseProtect,
+		PassphraseProvider: promptPassphraseFromTTY,
+	}); err != nil {
+		color.Red("Fatal: %v", err)
+		os.Exit(1)
 	}
 
 	kd.OnEvent = pushEvent

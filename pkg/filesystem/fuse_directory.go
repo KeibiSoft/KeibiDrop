@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -404,6 +405,10 @@ func (d *Dir) CreateEx(path string, mode uint32, fi *winfuse.FileInfo_t) (errCod
 
 	d.AfmLock.Lock()
 	defer d.AfmLock.Unlock()
+	if err := d.makeRoomLocked(relativePath); err != nil {
+		logger.Error("Another friend's copy could not be moved aside", "error", err)
+		return -winfuse.EIO
+	}
 	d.OpenMapLock.Lock()
 	defer d.OpenMapLock.Unlock()
 
@@ -428,7 +433,7 @@ func (d *Dir) CreateEx(path string, mode uint32, fi *winfuse.FileInfo_t) (errCod
 
 	f := &File{
 		logger:          logger,
-		openFileCounter: OpenFileCounter{mu: &sync.Mutex{}, counter: 1},
+		openFileCounter: OpenFileCounter{counter: 1},
 		Inode:           uint64(fd),
 		Name:            name[len(name)-1],
 		RelativePath:    relativePath,
@@ -508,6 +513,18 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 
 	d.AfmLock.Lock()
 	fh, ok := d.AllFileMap[path]
+	if ok && !isRemoteFile && d.othersCopy(fh) {
+		if !hasCreate {
+			d.AfmLock.Unlock()
+			return -winfuse.ENOENT
+		}
+		if err := d.makeRoomLocked(path); err != nil {
+			d.AfmLock.Unlock()
+			logger.Error("Another friend's copy could not be moved aside", "error", err)
+			return -winfuse.EIO
+		}
+		fh, ok = nil, false
+	}
 
 	if hasCreate && hasExcl && ok {
 		d.AfmLock.Unlock()
@@ -543,15 +560,14 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 				fh.metaMu.Unlock()
 			} else {
 				fh = &File{
-					logger:          d.logger,
-					openFileCounter: OpenFileCounter{mu: &sync.Mutex{}},
-					Name:            getNameFromPath(path),
-					RelativePath:    path,
-					RealPathOfFile:  localPath,
-					IsLocalPresent:  fileExists,
-					LocalNewer:      !isRemoteFile, // A remote file must not be marked local newer.
-					StreamProvider:  d.OpenStreamProvider(),
-					stat:            &winfuse.Stat_t{},
+					logger:         d.logger,
+					Name:           getNameFromPath(path),
+					RelativePath:   path,
+					RealPathOfFile: localPath,
+					IsLocalPresent: fileExists,
+					LocalNewer:     !isRemoteFile, // A remote file must not be marked local newer.
+					StreamProvider: d.OpenStreamProvider(),
+					stat:           &winfuse.Stat_t{},
 				}
 				switch {
 				case fileExists && flags&syscall.O_TRUNC != 0:
@@ -565,6 +581,10 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 				}
 			}
 			d.AllFileMap[path] = fh
+			if !isRemoteFile && !hasCreate && d.othersCopy(fh) {
+				d.AfmLock.Unlock()
+				return -winfuse.ENOENT
+			}
 		} else {
 			d.AfmLock.Unlock()
 			// logger.Debug("File not found", "localPath", localPath)
@@ -696,6 +716,14 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 
 			d.AfmLock.Lock()
 			d.OpenMapLock.Lock()
+			if handleID, joined := d.joinHandleLocked(fh); joined {
+				d.OpenMapLock.Unlock()
+				d.AfmLock.Unlock()
+				_ = platClose(fd)
+				fi.Fh = handleID
+				fi.DirectIo = shouldUseDirectIo(path, flags)
+				return 0
+			}
 			fh.Inode = uint64(fd)
 			fh.openFileCounter.Open()
 			handleID := allocHandleID()
@@ -743,6 +771,14 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 
 		d.AfmLock.Lock()
 		d.OpenMapLock.Lock()
+		if handleID, joined := d.joinHandleLocked(fh); joined {
+			d.OpenMapLock.Unlock()
+			d.AfmLock.Unlock()
+			_ = platClose(fd)
+			fi.Fh = handleID
+			fi.DirectIo = shouldUseDirectIo(path, flags)
+			return 0
+		}
 		fh.Inode = uint64(fd)
 		fh.openFileCounter.Open()
 		fh.metaMu.Lock()
@@ -873,8 +909,22 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 		cacheFD = os.NewFile(uintptr(cfd), localPath)
 	}
 
+	undo := func() {
+		if cacheFD != nil {
+			_ = cacheFD.Close()
+		}
+		_ = platClose(fd)
+		if pool != nil {
+			pool.Close()
+		}
+		if streamCancel != nil {
+			streamCancel()
+		}
+	}
+
 	d.AfmLock.Lock()
-	if _, ok := d.AllFileMap[path]; !ok {
+	cur, ok := d.AllFileMap[path]
+	if !ok {
 		// The friend's remove ran while this open held no lock, and the O_CREAT
 		// above made the cache file again: an orphan nobody announced. Undo the
 		// open.
@@ -893,31 +943,36 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 		}
 		return -winfuse.ENOENT
 	}
+	if cur != fh {
+		// A program renamed a new file over this one meanwhile.
+		d.AfmLock.Unlock()
+		undo()
+		return d.OpenEx(path, fi)
+	}
 	d.OpenMapLock.Lock()
-	fh.Inode = uint64(fd)
-	fh.openFileCounter.Open()
+	if handleID, joined := d.joinHandleLocked(fh); joined {
+		d.OpenMapLock.Unlock()
+		d.AfmLock.Unlock()
+		undo()
+		fi.Fh = handleID
+		fi.DirectIo = shouldUseDirectIo(path, flags)
+		fi.KeepCache = false
+		return 0
+	}
 	fh.metaMu.Lock()
-	fh.IsLocalPresent = true
-	fh.metaMu.Unlock()
-	handleID := allocHandleID()
-	fh.CurrentHandleID = handleID
-	d.OpenFileHandlers[handleID] = &HandleEntry{FD: fd, File: fh}
-
-	if remoteHasUpdate {
-		// Under metaMu like every other write of this flag: prefetchFile
-		// clears it under metaMu, and the race detector caught the two
-		// crossing (TestRemotePrefetchStateRace, 2 of ~18 runs, 2026-10-02).
-		fh.metaMu.Lock()
-		fh.NotLocalSynced = true
+	if fh.LocalNewer && !localNewer {
+		// A program saved the file while this open prepared the friend's
+		// version of it. Finished as prepared, the open gave the saved file
+		// the friend's length and sent its readers to the friend.
 		fh.metaMu.Unlock()
-		fh.StreamPool = pool
-		fh.StreamCancel = streamCancel
-		if cacheFD != nil && fh.CacheFD == nil {
-			fh.beginDiskWriter()
-		}
-		fh.CacheFD = cacheFD
-		fh.Download.Reset(remoteTotalSize)
-
+		d.OpenMapLock.Unlock()
+		d.AfmLock.Unlock()
+		undo()
+		return d.OpenEx(path, fi)
+	}
+	fh.IsLocalPresent = true
+	if remoteHasUpdate {
+		fh.NotLocalSynced = true
 		// Pre-allocate the local file to the expected size for out-of-order writes.
 		// Without this, non-sequential reads (e.g. a video moov atom at the end)
 		// can corrupt the file. macOS reads video non-sequentially (header,
@@ -925,6 +980,22 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 		if existingLocalSize == 0 && remoteTotalSize > 0 {
 			_ = os.Truncate(localPath, int64(remoteTotalSize))
 		}
+	}
+	fh.metaMu.Unlock()
+	fh.Inode = uint64(fd)
+	fh.openFileCounter.Open()
+	handleID := allocHandleID()
+	fh.CurrentHandleID = handleID
+	d.OpenFileHandlers[handleID] = &HandleEntry{FD: fd, File: fh}
+
+	if remoteHasUpdate {
+		fh.StreamPool = pool
+		fh.StreamCancel = streamCancel
+		if cacheFD != nil && fh.CacheFD == nil {
+			fh.beginDiskWriter()
+		}
+		fh.CacheFD = cacheFD
+		fh.Download.Reset(remoteTotalSize)
 
 		// Local file size is not used for resume tracking on purpose.
 		// Pre-allocation creates a full-size file of zeros, which falsely marks
@@ -961,6 +1032,19 @@ func (d *Dir) OpenEx(path string, fi *winfuse.FileInfo_t) (errCode int) {
 	fi.KeepCache = false
 	// logger.Info("Opened for remote streaming", "fh", fd, "directIo", fi.DirectIo, "remoteHasUpdate", remoteHasUpdate, "fhNotLocalSynced", fh.NotLocalSynced, "poolNil", fh.StreamPool == nil)
 	return 0
+}
+
+// joinHandleLocked gives an open of f the handle that another open of it made
+// meanwhile. Two opens of a file nobody had open both find it closed and both
+// prepare a handle; one that stayed beside the other was never closed, with its
+// descriptor and streams. AfmLock and OpenMapLock are held.
+func (d *Dir) joinHandleLocked(f *File) (handleID uint64, joined bool) {
+	entry, live := d.OpenFileHandlers[f.CurrentHandleID]
+	if !live || entry.File != f || !f.openFileCounter.OpenIfActive() {
+		return 0, false
+	}
+	entry.more.Add(1)
+	return f.CurrentHandleID, true
 }
 
 // holdsChunks reports whether some of the friend's bytes are on this disk.
@@ -1194,6 +1278,9 @@ func (d *Dir) Getattr(path string, stat *winfuse.Stat_t, fh uint64) (errCode int
 	}
 
 	f, ok := d.AllFileMap[path]
+	if ok && d.othersCopy(f) {
+		return -winfuse.ENOENT
+	}
 	// Guard the shared *stat under the File's metaMu: Getattr mutates f.stat in
 	// place here while Read/OpenEx read it through OpenMapLock, a different
 	// lock, hence the data race. metaMu is innermost (no map lock under it).
@@ -1263,17 +1350,16 @@ func (d *Dir) Getattr(path string, stat *winfuse.Stat_t, fh uint64) (errCode int
 			// })
 		} else {
 			f := &File{
-				logger:          logger,
-				Inode:           stat.Ino,
-				RelativePath:    path,
-				RealPathOfFile:  cleanPath,
-				IsLocalPresent:  true,
-				Root:            d,
-				PeerLastEdit:    0,
-				openFileCounter: OpenFileCounter{mu: &sync.Mutex{}},
-				Name:            getNameFromPath(path),
-				stat:            &winfuse.Stat_t{},
-				StreamProvider:  d.OpenStreamProvider(),
+				logger:         logger,
+				Inode:          stat.Ino,
+				RelativePath:   path,
+				RealPathOfFile: cleanPath,
+				IsLocalPresent: true,
+				Root:           d,
+				PeerLastEdit:   0,
+				Name:           getNameFromPath(path),
+				stat:           &winfuse.Stat_t{},
+				StreamProvider: d.OpenStreamProvider(),
 			}
 			copyFusestatFromFusestat(f.stat, stat)
 			// A file whose sidecar marks a cache copy of a friend's file is
@@ -1284,6 +1370,9 @@ func (d *Dir) Getattr(path string, stat *winfuse.Stat_t, fh uint64) (errCode int
 			}
 
 			d.AllFileMap[path] = f
+			if d.othersCopy(f) {
+				return -winfuse.ENOENT
+			}
 			// d.OnLocalChange(types.FileEvent{
 			// 	Action: types.AddFile,
 			// 	Path:   path,
@@ -1491,6 +1580,15 @@ func (d *Dir) Readdir(path string, fill func(name string, stat *winfuse.Stat_t, 
 		return int(convertOsErrToSyscallErrno("readdir", err))
 	}
 
+	// The names with a sidecar are copies of a friend's files, and only those
+	// can be another friend's.
+	copies := make(map[string]struct{})
+	for _, dir := range dirEn {
+		if name, isSidecar := strings.CutSuffix(dir.Name(), ".kdbitmap"); isSidecar {
+			copies[name] = struct{}{}
+		}
+	}
+
 	localFiles := make(map[string]struct{})
 	fill(".", nil, 0)
 	fill("..", nil, 0)
@@ -1498,6 +1596,9 @@ func (d *Dir) Readdir(path string, fill func(name string, stat *winfuse.Stat_t, 
 		name := dir.Name()
 		if strings.HasSuffix(name, ".kdbitmap") {
 			continue // Hide download progress sidecar files from FUSE readdir.
+		}
+		if _, isCopy := copies[name]; isCopy && d.OthersCopy(strings.TrimSuffix(path, "/")+"/"+name) {
+			continue
 		}
 		localFiles[name] = struct{}{}
 		if !fill(name, nil, 0) {
@@ -1627,6 +1728,9 @@ func (d *Dir) Release(path string, fh uint64) (errCode int) {
 		// Chunks never fetched: the announce would present them as content.
 		// Start the fill and announce when it completes (prefetchFile).
 		f.metaMu.Lock()
+		if !hadEdits && !localNewer {
+			f.NotRemoteSynced = false // nothing of this side's: the next session has its own base
+		}
 		deferToFill := (needsNotify || f.AnnounceAfterFill) && writeNeedsFillLocked(f)
 		if deferToFill {
 			f.AnnounceAfterFill = true
@@ -1836,7 +1940,7 @@ func (d *Dir) Release(path string, fh uint64) (errCode int) {
 			if cacheFD != nil {
 				f.CacheWg.Wait() // Wait for in-flight async cache writes to finish.
 				f.flushSidecar()
-				if closeErr := cacheFD.Close(); closeErr != nil {
+				if closeErr := f.closeCache(cacheFD); closeErr != nil {
 					logger.Error("Failed to close cache FD", "error", closeErr)
 				}
 				// This handle's writer is done. The last writer standing
@@ -1915,6 +2019,11 @@ func (d *Dir) Rename(oldpath string, newpath string) (errCode int) {
 	cleanNewPath := filepath.Clean(filepath.Join(d.LocalDownloadFolder, newpath))
 	logger := d.logger.With("method", "rename", "old-path", cleanOldPath, "new-path", cleanNewPath)
 
+	if err := d.MakeRoom(newpath); err != nil {
+		logger.Error("Another friend's copy could not be moved aside", "error", err)
+		return -winfuse.EIO
+	}
+
 	// A rename onto a tracked file is an app swap-save. Declare the newest
 	// version of the target whose bytes this peer held, as an in-place edit
 	// does: the receiver then preserves its bytes when they are newer than
@@ -1939,7 +2048,7 @@ func (d *Dir) Rename(oldpath string, newpath string) (errCode int) {
 	// The ousted target's long-lived handles point at the inode this rename
 	// displaces: later writes through them would land in the wrong file, and
 	// Windows refuses to replace a file they hold open.
-	d.markLocalGone(newpath) // before the rename: no warm landing writes into its result
+	d.markLocalGone(newpath, true) // before the rename: no late landing writes into its result
 	d.AfmLock.RLock()
 	tgt := d.AllFileMap[newpath]
 	d.AfmLock.RUnlock()
@@ -1949,10 +2058,6 @@ func (d *Dir) Rename(oldpath string, newpath string) (errCode int) {
 		d.RemoteFilesLock.RUnlock()
 	}
 	if tgt != nil {
-		if tgt.PrefetchCancel != nil {
-			tgt.PrefetchCancel()
-			tgt.PrefetchCancel = nil
-		}
 		d.OpenMapLock.Lock()
 		if tgt.StreamCancel != nil {
 			tgt.StreamCancel()
@@ -1963,7 +2068,7 @@ func (d *Dir) Rename(oldpath string, newpath string) (errCode int) {
 			tgt.StreamPool = nil
 		}
 		if tgt.CacheFD != nil {
-			_ = tgt.CacheFD.Close()
+			_ = tgt.closeCache(tgt.CacheFD)
 			tgt.CacheFD = nil
 			// Counter only: no disk apply under OpenMapLock, and the
 			// rename replaces these bytes anyway.
@@ -1972,8 +2077,21 @@ func (d *Dir) Rename(oldpath string, newpath string) (errCode int) {
 		d.OpenMapLock.Unlock()
 	}
 
+	d.AfmLock.RLock()
+	src := d.AllFileMap[oldpath]
+	d.AfmLock.RUnlock()
+	if src != nil {
+		src.sidecarSave.Lock()
+	}
 	err := platRename(cleanOldPath, cleanNewPath)
+	if err == nil && (src.hasBitmap() || tgt.hasBitmap()) {
+		MoveSidecar(cleanOldPath, cleanNewPath)
+	}
+	if src != nil {
+		src.sidecarSave.Unlock()
+	}
 	if err != nil {
+		d.markLocalGone(newpath, false)
 		logger.Error("Failed to rename", "error", err)
 		return int(convertOsErrToSyscallErrno("rename", err))
 	}
@@ -2298,8 +2416,8 @@ func (f *File) unsentToFriendLocked() bool {
 }
 
 // writeNeedsFill reports whether f is a cache copy with chunks still missing
-// that a write must not leave behind: a remote file not fully fetched and not
-// truncated to zero in this session.
+// that a write must not leave behind: a remote file not fully fetched. One that
+// was truncated to zero has no bitmap: every byte on disk is the app's.
 func writeNeedsFill(f *File) bool {
 	f.metaMu.RLock()
 	defer f.metaMu.RUnlock()
@@ -2307,7 +2425,49 @@ func writeNeedsFill(f *File) bool {
 }
 
 func writeNeedsFillLocked(f *File) bool {
-	return f.NotLocalSynced && !f.WasTruncatedToZero && f.Bitmap != nil && !f.Bitmap.IsComplete()
+	return f.NotLocalSynced && f.Bitmap != nil && !f.Bitmap.IsComplete()
+}
+
+// claimEditLocked makes this side the author of f, metaMu held, in the edit
+// session that the next Release announces. A copy with chunks still missing stays
+// a cache copy (partial): reads keep fetching the rest on demand and Release
+// starts the fill. A complete copy is local from here on.
+func (f *File) claimEditLocked() (partial bool) {
+	f.HadEdits = true
+	if !f.NotRemoteSynced {
+		// First dirtying op of this edit session: record which version the
+		// edit starts from, the newest whose bytes this peer held. The
+		// announce carries it (conflict proof). A metadata-only accept must
+		// not raise it (model v3, blind-overwrite preservation).
+		f.EditBaseMtimeNs = max(f.HeldMtimeNs, f.LastAnnouncedMtimeNs)
+		if f.EditBaseMtimeNs == 0 && f.RemoteMtimeNs > 0 {
+			// Never held any bytes of an existing peer version: no prior
+			// content, the fresh-create class.
+			f.EditBaseMtimeNs = -1
+		}
+	}
+	partial = writeNeedsFillLocked(f)
+	if !partial {
+		f.NotLocalSynced = false // Local write makes us authoritative - don't read from remote
+	}
+	f.NotRemoteSynced = true // File content changed - notify peer on Release with new size
+	f.LocalNewer = true
+	return partial
+}
+
+// endEditLocked makes the friend the author of f, metaMu held: a newer version of
+// theirs took the name, and an edit here that they never saw is a conflict copy by
+// now. Nothing of the edit is left to announce: the next close told the friend of
+// their own version as if it were an edit of this side. A program that still has the
+// file open does not know the new version: what it writes next is of the same
+// session, with the old base, so the friend keeps both. The last close ends that.
+func (f *File) endEditLocked() {
+	f.LocalNewer = false
+	f.HadEdits = false
+	f.AnnounceAfterFill = false
+	if f.openFileCounter.CountOpenDescriptors() == 0 {
+		f.NotRemoteSynced = false
+	}
 }
 
 // fillForWrite lands the peer's bytes for every chunk of [offset, offset+n)
@@ -2338,6 +2498,12 @@ func (d *Dir) fillForWrite(logger *slog.Logger, f *File, path string, fh uint64,
 		// it before trusting the bitmap, and before the pwrite that follows.
 		f.CacheWg.Wait()
 		if !bm.Has(c) {
+			f.metaMu.RLock()
+			changed := f.Bitmap != bm
+			f.metaMu.RUnlock()
+			if changed { // cut, emptied or a newer version: other chunks count now
+				return d.fillForWrite(logger, f, path, fh, offset, n)
+			}
 			logger.Warn("Write into an unfetched chunk: the fill did not land it", "chunk", c)
 			return -winfuse.EIO
 		}
@@ -2390,6 +2556,55 @@ func truncateIsNoop(f *File, cleanPath string, size int64) bool {
 	return err == nil && truncateChangesNothing(f.stat.Size, disk.Size, size)
 }
 
+// lastKept is the offset of the last byte that is in f before and after a
+// truncate to size.
+func (f *File) lastKept(size int64) int64 {
+	f.metaMu.RLock()
+	defer f.metaMu.RUnlock()
+	return f.lastKeptLocked(size)
+}
+
+func (f *File) lastKeptLocked(size int64) int64 {
+	if f.Bitmap == nil {
+		return max(size-1, 0)
+	}
+	return max(min(size, f.Bitmap.FileSize())-1, 0)
+}
+
+// resizeLocked gives a copy with chunks never fetched its new length, metaMu
+// held: the bitmap and the ledger with it, and the changed end as a write of this
+// side. Its last chunk that stays is there (Truncate).
+func (f *File) resizeLocked(size int64) {
+	from := f.lastKeptLocked(size)
+	if f.Ledger == nil {
+		f.Ledger = NewChunkLedger(f.Bitmap.FileSize())
+	}
+	bases := f.Ledger.basesFor(f.Bitmap, from, 1)
+	f.Ledger = f.Ledger.resized(size)
+	f.Ledger.markRange(from, int(size-from), bases, f.HeldMtimeNs)
+	f.Bitmap = f.Bitmap.resized(size)
+	f.claimEditLocked()
+}
+
+// handleIsOpen reports that fh is a handle a program has on f.
+func (d *Dir) handleIsOpen(fh uint64, f *File) bool {
+	d.OpenMapLock.RLock()
+	defer d.OpenMapLock.RUnlock()
+	entry, ok := d.OpenFileHandlers[fh]
+	return ok && entry.File == f
+}
+
+// truncateByName opens the file for a truncate that comes without a handle, as
+// truncate(1) does: the open makes the copy and its streams, the close announces.
+func (d *Dir) truncateByName(path string, size int64) int {
+	fi := &winfuse.FileInfo_t{Flags: winfuse.O_RDWR}
+	if rc := d.OpenEx(path, fi); rc != 0 {
+		return rc
+	}
+	defer d.Release(path, fi.Fh)
+	return d.Truncate(path, size, fi.Fh)
+}
+
 func (d *Dir) Truncate(path string, size int64, fh uint64) (errCode int) {
 	if fuseOpLog {
 		d.logger.Debug("oplog Truncate", "path", path, "size", size, "fh", fh)
@@ -2429,7 +2644,25 @@ func (d *Dir) Truncate(path string, size int64, fh uint64) (errCode int) {
 	if truncateIsNoop(f, cleanPath, size) {
 		return 0
 	}
+	// A new length for a copy with chunks never fetched is an edit of the last
+	// chunk that was there before and still is, and goes the way of a write there
+	// (A6): that chunk is fetched first, and the close announces when no chunk is
+	// missing. Announced at once, the holes were content: the friend got zeros in
+	// its own file. A cut under a fill came back at the old length.
+	resize := size > 0 && writeNeedsFill(f)
+	if resize {
+		if !d.handleIsOpen(fh, f) {
+			return d.truncateByName(path, size)
+		}
+		if rc := d.fillForWrite(logger, f, path, fh, f.lastKept(size), 1); rc != 0 {
+			return rc
+		}
+	}
 	f.metaMu.Lock()
+	if size > 0 && writeNeedsFillLocked(f) && (!resize || !f.Bitmap.HasRange(f.lastKeptLocked(size), 1)) {
+		f.metaMu.Unlock() // a newer version of the friend's came in between
+		return d.Truncate(path, size, fh)
+	}
 	err := platTruncate(cleanPath, size)
 
 	// Re-stat and propagate the new SIZE to the peer. A truncate has no Write/Release to ride,
@@ -2444,7 +2677,7 @@ func (d *Dir) Truncate(path string, size int64, fh uint64) (errCode int) {
 	}
 	var statSnap winfuse.Stat_t
 	var baseSnap int64
-	haveSnap, sizeChanged, freshSnap := false, false, false
+	haveSnap, sizeChanged, freshSnap, resized, emptied := false, false, false, false, false
 	if f.stat != nil && statErr == nil {
 		sizeChanged = st.Size != f.stat.Size
 		mtime := st.Mtim
@@ -2475,10 +2708,23 @@ func (d *Dir) Truncate(path string, size int64, fh uint64) (errCode int) {
 		}
 		if size == 0 {
 			// Nothing unfetched survives a truncate to zero: later writes
-			// need no fill and the file is local from here on.
-			f.WasTruncatedToZero = true
+			// need no fill and the file is local from here on. Without the
+			// bitmap no late byte of the friend's lands (landChunk).
+			emptied = f.Bitmap != nil
+			f.Bitmap = nil
 			f.NotLocalSynced = false
 			f.Ledger = nil
+		} else if sizeChanged && f.Bitmap != nil {
+			if resized = resize; resized {
+				f.resizeLocked(size)
+			} else {
+				// A complete copy is local from here on, as after a write. From
+				// the last chunk that stays on, its fingerprints tell of bytes
+				// that are gone.
+				f.NotLocalSynced = false
+				from := f.lastKeptLocked(size)
+				f.Bitmap.MarkStale(from, int(f.Bitmap.FileSize()-from))
+			}
 		}
 		// HeldMtimeNs is NOT stamped here: it carries announce-clock values
 		// only (fetch watermark, own announces). The disk mtime after a
@@ -2503,6 +2749,15 @@ func (d *Dir) Truncate(path string, size int64, fh uint64) (errCode int) {
 	if err != nil {
 		logger.Error("Failed to truncate", "error", err)
 		return int(convertOsErrToSyscallErrno("truncate", err))
+	}
+	if emptied {
+		f.sidecarSave.Lock()
+		dropSidecar(cleanPath)
+		f.sidecarSave.Unlock()
+	}
+	if resized {
+		f.flushSidecar() // the one on the disk is for the old length
+		return 0         // the close announces it
 	}
 	// Only emit on an actual size change. Windows re-opens an O_TRUNC file by calling Truncate
 	// even when the size is unchanged; a no-op truncate must not churn the peer with a redundant
@@ -2555,9 +2810,9 @@ func (d *Dir) unlinkInternal(path string, notifyPeer bool) (errCode int) {
 		d.noteRemovedHere(path, versions, size, base)
 	}
 
-	// Before the maps and the disk: a warm landing in flight must not write
-	// the deleted file back (landWarmFile).
-	d.markLocalGone(path)
+	// Before the maps and the disk: a warm landing or a fill in flight must not
+	// write the deleted file back (landWarmFile, openCopy).
+	d.markLocalGone(path, true)
 
 	// Check if this is a remote-only file (not downloaded locally).
 	d.RemoteFilesLock.Lock()
@@ -2772,28 +3027,7 @@ func (d *Dir) Write(path string, buff []byte, offset int64, fh uint64) (errCode 
 		}
 	}
 	f.metaMu.Lock()
-	f.HadEdits = true
-	if !f.NotRemoteSynced {
-		// First dirtying op of this edit session: record which version the
-		// edit starts from — the newest whose bytes this peer held. The
-		// announce carries it (conflict proof). A metadata-only accept must
-		// not raise it (model v3, blind-overwrite preservation).
-		f.EditBaseMtimeNs = max(f.HeldMtimeNs, f.LastAnnouncedMtimeNs)
-		if f.EditBaseMtimeNs == 0 && f.RemoteMtimeNs > 0 {
-			// Never held any bytes of an existing peer version: no prior
-			// content, the fresh-create class.
-			f.EditBaseMtimeNs = -1
-		}
-	}
-	// A copy with chunks still missing stays a cache copy: reads keep
-	// fetching the rest on demand and Release starts the fill. A complete
-	// copy is local from here on.
-	partial := writeNeedsFillLocked(f)
-	if !partial {
-		f.NotLocalSynced = false // Local write makes us authoritative - don't read from remote
-	}
-	f.NotRemoteSynced = true // File content changed - notify peer on Release with new size
-	f.LocalNewer = true
+	partial := f.claimEditLocked()
 	bm := f.Bitmap
 	// A write into a cache copy is a chunk-level change the peer has not
 	// judged: the ledger records it with the base it starts from, and the
@@ -3057,7 +3291,7 @@ func (d *Dir) prefetchRange(f *File, pool *StreamPool, cacheFD *os.File, bitmap 
 		// Every window fetch, at debug, like the demand fetches in Read: a byte
 		// census of a run needs the ranges of every lane.
 		d.logger.Debug("read-ahead fetch", "path", f.RelativePath, "start", w.from, "len", len(r.data))
-		if _, werr := markCached(cacheFD, bitmap, r.data, w.from, remoteFileSize); werr != nil {
+		if _, werr := f.markCached(cacheFD, bitmap, r.data, w.from, remoteFileSize); werr != nil {
 			failed = true
 			stopRange()
 			f.finishFetch(w.bf, werr)
@@ -3349,14 +3583,10 @@ func (d *Dir) seedFromLocal(f *File, oldBitmap, newBitmap *ChunkBitmap, seed str
 	}
 	var dst *os.File
 	if filepath.Clean(target) != filepath.Clean(seed) {
-		dst, err = openFileShared(target, os.O_WRONLY|os.O_CREATE, 0o644)
-		if err != nil {
+		if dst, err = f.openCopy(target, newBitmap); err != nil {
 			return
 		}
 		defer dst.Close()
-		if st, serr := dst.Stat(); serr == nil && st.Size() < newBitmap.FileSize() {
-			_ = dst.Truncate(newBitmap.FileSize())
-		}
 	}
 	cs := int64(newBitmap.ChunkSizeBytes())
 	buf := make([]byte, cs)
@@ -3386,9 +3616,14 @@ func (d *Dir) seedFromLocal(f *File, oldBitmap, newBitmap *ChunkBitmap, seed str
 			continue
 		}
 		if dst != nil {
-			if _, werr := dst.WriteAt(buf, int64(c)*cs); werr != nil {
+			n, werr := f.markCached(dst, newBitmap, buf, int64(c)*cs, newBitmap.FileSize())
+			if werr != nil {
 				return
 			}
+			if n > 0 {
+				marked++
+			}
+			continue
 		}
 		if newBitmap.Has(c) {
 			continue // a fetch landed the same bytes meanwhile and marked it.
@@ -3628,6 +3863,25 @@ func (d *Dir) migratePool(f *File, old *StreamPool, fh uint64, path string, size
 // readRetrySleep is the backoff of Read's fetch retries; tests record it.
 var readRetrySleep = seam.New(time.Sleep)
 
+// relinkWait is how long a read waits for a link that a reconnect brings back.
+// Through the relay to another continent that takes one to three seconds. With
+// the 10 s of each try before and after it, a call ends well inside the time it
+// has (macDaemonTimeoutSeconds).
+var relinkWait = seam.New(10 * time.Second)
+
+// awaitLanes waits, up to until, for the session's lanes to change from gen. It
+// reports whether they did: a reconnect may have landed. The end of the session
+// ends the wait.
+func (d *Dir) awaitLanes(gen uint64, until time.Time) bool {
+	for d.Ctx().Err() == nil && time.Now().Before(until) {
+		if d.lanes() != gen {
+			return true
+		}
+		readRetrySleep.Load()(50 * time.Millisecond)
+	}
+	return false
+}
+
 // readLogger is Read's logger, carrying the read's identity.
 func (d *Dir) readLogger(path string, fh uint64, offset int64) *slog.Logger {
 	return d.logger.With("method", "read", "path", path, "fh", fh, "offset", offset)
@@ -3683,11 +3937,12 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 		fd = entry.FD
 		pool = f.StreamPool
 		cacheFD = f.CacheFD
-		bitmap = f.Bitmap
 		// Read f.NotLocalSynced and f.stat under metaMu: Getattr mutates stat in
 		// place and the notify handlers write NotLocalSynced, both via a different
-		// lock than this one (OpenMapLock).
+		// lock than this one (OpenMapLock). The bitmap too: a truncate and a newer
+		// version replace it together with the size.
 		f.metaMu.RLock()
+		bitmap = f.Bitmap
 		notLocalSynced = f.NotLocalSynced
 		if f.stat != nil {
 			remoteFileSize = f.stat.Size
@@ -3774,8 +4029,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 	// cost 176 MiB through the author's open handle (2026-10-01). Open the
 	// save-folder file as OpenEx does for a remote open, so misses land once.
 	if ok && notLocalSynced && pool != nil && cacheFD == nil && bitmap != nil && !bitmap.IsComplete() && f.RealPathOfFile != "" {
-		if cfd, cfdErr := openCacheFD(f.RealPathOfFile, syscall.O_CREAT|syscall.O_WRONLY, 0600); cfdErr == nil {
-			mine := os.NewFile(uintptr(cfd), f.RealPathOfFile)
+		if mine, cfdErr := f.openCopy(f.RealPathOfFile, bitmap); cfdErr == nil {
 			d.OpenMapLock.Lock()
 			if f.CacheFD == nil {
 				f.beginDiskWriter()
@@ -3785,7 +4039,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 			}
 			cacheFD = f.CacheFD
 			d.OpenMapLock.Unlock()
-		} else {
+		} else if !errors.Is(cfdErr, errCopyChanged) { // replaced or deleted: the name is another file's
 			logger().Warn("Failed to open the cache fd for a handle that predates the peer's version", "error", cfdErr)
 		}
 	}
@@ -3971,6 +4225,7 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 		var data []byte
 		var readErr error
 		waitBegin := time.Now() // The reader is blocked here until the fetch lands.
+		var relinkBy time.Time
 		for attempt := 0; attempt < 3; attempt++ {
 			if d.Ctx().Err() != nil {
 				return -winfuse.EIO // The deferred backstop releases any waiters.
@@ -4005,7 +4260,16 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 				if openErr != nil {
 					streamCancel()
 					logger().Error("Failed to re-establish stream pool", "error", openErr)
-					readRetrySleep.Load()(time.Duration(attempt+1) * 500 * time.Millisecond) // Backoff.
+					// The link is down and the session still there: a reconnect is at
+					// work. A try on the old link does not count.
+					if relinkBy.IsZero() {
+						relinkBy = time.Now().Add(relinkWait.Load())
+					}
+					if gen == 0 { // No lanes to watch (tests).
+						readRetrySleep.Load()(time.Duration(attempt+1) * 500 * time.Millisecond)
+					} else if d.awaitLanes(gen, relinkBy) {
+						attempt--
+					}
 					continue
 				}
 
@@ -4090,12 +4354,15 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 			// landed, or it stopped before a unit another fetch owns or that had
 			// landed. Land ours, wait for theirs, serve the request from cache.
 			// Never a short read mid-file.
-			if _, werr := markCached(cacheFD, bitmap, data, fetchStart, remoteFileSize); werr != nil {
-				logger().Error("Cache write failed", "error", werr)
+			if _, werr := f.markCached(cacheFD, bitmap, data, fetchStart, remoteFileSize); werr != nil {
 				if isLeader {
 					asyncWriterScheduled = true
 					f.finishFetch(bf, werr)
 				}
+				if errors.Is(werr, errCopyChanged) {
+					return d.Read(path, buff, offset, fh) // what the file holds now
+				}
+				logger().Error("Cache write failed", "error", werr)
 				return -winfuse.EIO
 			}
 			f.noteLanded()
@@ -4128,7 +4395,10 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 				}
 				f.WireBytes.Add(uint64(len(rest)))
 				logger().Debug("on-demand fetch rest", "start", fetchEnd, "len", len(rest))
-				if _, werr := markCached(cacheFD, bitmap, rest, fetchEnd, remoteFileSize); werr != nil {
+				if _, werr := f.markCached(cacheFD, bitmap, rest, fetchEnd, remoteFileSize); werr != nil {
+					if errors.Is(werr, errCopyChanged) {
+						return d.Read(path, buff, offset, fh)
+					}
 					logger().Error("Cache write failed", "error", werr)
 					return -winfuse.EIO
 				}
@@ -4170,8 +4440,10 @@ func (d *Dir) Read(path string, buff []byte, offset int64, fh uint64) (errCode i
 					// Backstop: release waiters even on panic (settle is idempotent).
 					defer f.finishFetch(leaderBf, errBlockFetchIncomplete)
 				}
-				if _, werr := markCached(cacheFD, bm, block, base, fsz); werr != nil {
-					d.readLogger(path, fh, offset).Error("Async cache write failed", "error", werr)
+				if _, werr := f.markCached(cacheFD, bm, block, base, fsz); werr != nil {
+					if !errors.Is(werr, errCopyChanged) {
+						d.readLogger(path, fh, offset).Error("Async cache write failed", "error", werr)
+					}
 					if leader {
 						f.finishFetch(leaderBf, werr)
 					}
@@ -4481,40 +4753,28 @@ func stampCopyIn(f *File, st *winfuse.Stat_t) {
 	}
 }
 
-// SwapWouldConflict reports whether a swap arriving for path with the given
-// declared base would hit LOCAL authority it provably never saw. The rename
-// handler must then not clobber the disk before the acceptance verdict runs.
+// SwapWouldConflict reports whether a swap or a remove of the friend's for path,
+// with the given declared base, would hit a version of this side that it never
+// saw (judge). The rename handler must then not clobber the disk before the
+// acceptance verdict runs.
 func (d *Dir) SwapWouldConflict(path string, baseMtimeNs int64) bool {
-	if baseMtimeNs == 0 {
-		return false
-	}
 	d.RemoteFilesLock.RLock()
 	f := d.RemoteFiles[path]
 	d.RemoteFilesLock.RUnlock()
 	if f == nil {
-		d.AfmLock.Lock()
-		f = d.AllFileMap[path]
-		d.AfmLock.Unlock()
+		d.AfmLock.RLock()
+		local, hasLocal := d.AllFileMap[path]
+		d.AfmLock.RUnlock()
+		f, _ = d.adoptOwnCopy(path, local, hasLocal)
 	}
-	if f == nil {
-		return false
-	}
-	f.metaMu.Lock()
-	localNewer := f.LocalNewer
-	id := f.RemoteMtimeNs
-	if localNewer && f.stat != nil {
-		if m := f.stat.Mtim.Sec*1e9 + f.stat.Mtim.Nsec; m > id {
-			id = m
-		}
-	}
-	f.metaMu.Unlock()
-	return localNewer && baseMtimeNs < id
+	return f != nil && d.judge(f, math.MaxInt64, baseMtimeNs).conflict
 }
 
 // markLocalGone marks the objects at path: a local unlink or a rename over it
-// replaces what is there, so no warm landing may write them (landWarmFile).
-// Each mark happens before the disk changes.
-func (d *Dir) markLocalGone(path string) {
+// replaces what is there, so nothing may land there by its name (landWarmFile,
+// openCopy), and a fill of it is moot. Each mark happens before the disk changes.
+// A rename that failed takes it back.
+func (d *Dir) markLocalGone(path string, gone bool) {
 	d.RemoteFilesLock.RLock()
 	rf := d.RemoteFiles[path]
 	d.RemoteFilesLock.RUnlock()
@@ -4523,9 +4783,12 @@ func (d *Dir) markLocalGone(path string) {
 	d.AfmLock.RUnlock()
 	for _, f := range []*File{rf, af} {
 		if f != nil {
+			f.sidecarSave.Lock()
 			f.metaMu.Lock()
-			f.localGone = true
+			f.localGone = gone
 			f.metaMu.Unlock()
+			f.sidecarSave.Unlock()
+			f.StopFill()
 		}
 	}
 }
@@ -4837,7 +5100,7 @@ func (d *Dir) UnsyncedConflictSiblings() [][2]string {
 	var out [][2]string
 	d.AfmLock.RLock()
 	for k, f := range d.AllFileMap {
-		if f == nil || !strings.Contains(getNameFromPath(k), ".conflict-") {
+		if f == nil || !strings.Contains(getNameFromPath(k), ".conflict-") || d.othersCopy(f) {
 			continue
 		}
 		f.metaMu.Lock()
@@ -4862,15 +5125,14 @@ func (d *Dir) registerConflictCopy(logger *slog.Logger, relPath, realPath string
 	st := new(winfuse.Stat_t)
 	*st = stgo
 	f := &File{
-		logger:          logger,
-		openFileCounter: OpenFileCounter{mu: &sync.Mutex{}},
-		Name:            getNameFromPath(relPath),
-		RelativePath:    relPath,
-		RealPathOfFile:  realPath,
-		StreamProvider:  d.OpenStreamProvider(),
-		IsLocalPresent:  true,
-		LocalNewer:      true,
-		stat:            st,
+		logger:         logger,
+		Name:           getNameFromPath(relPath),
+		RelativePath:   relPath,
+		RealPathOfFile: realPath,
+		StreamProvider: d.OpenStreamProvider(),
+		IsLocalPresent: true,
+		LocalNewer:     true,
+		stat:           st,
 	}
 	d.AfmLock.Lock()
 	d.AllFileMap[relPath] = f
@@ -4924,7 +5186,11 @@ func (d *Dir) AddRemoteFileWithBase(logger *slog.Logger, path string, name strin
 	d.AfmLock.RLock()
 	local, hasLocal := d.AllFileMap[path]
 	d.AfmLock.RUnlock()
-	local, hasLocal = d.adoptForAnnounce(path, local, hasLocal)
+	local, hasLocal, err := d.adoptForAnnounce(path, local, hasLocal, stat)
+	if err != nil {
+		logger.Error("Another friend's copy could not be moved aside, so this file stays out", "path", path, "error", err)
+		return err
+	}
 
 	d.RemoteFilesLock.Lock()
 	if _, ok := d.RemoteFiles[path]; !ok && hasLocal {
@@ -4936,8 +5202,6 @@ func (d *Dir) AddRemoteFileWithBase(logger *slog.Logger, path string, name strin
 		// place under the same lock (map lock first, metaMu innermost).
 		existing.metaMu.Lock()
 		oldSize := existing.stat.Size
-		existingStatMtime := existing.stat.Mtim.Sec*1e9 + existing.stat.Mtim.Nsec
-		wasLocalNewer := existing.LocalNewer
 		announceAfterFill := existing.AnnounceAfterFill
 		existing.metaMu.Unlock()
 		sizeChanged := oldSize != stat.Size
@@ -4953,30 +5217,8 @@ func (d *Dir) AddRemoteFileWithBase(logger *slog.Logger, path string, name strin
 		// size alone: git's HEAD goes from 25 bytes (.invalid placeholder)
 		// to 21 bytes (ref: refs/heads/main), so smaller size can be correct.
 		incomingMtime := stat.Mtim.Sec*1e9 + stat.Mtim.Nsec
-		// Compare with the announced watermark, not stat.Mtim. Local Truncate
-		// and Getattr write local time into stat.Mtim and make remote updates
-		// look stale (pijul opens the source pristine RDWR+ftruncate).
-		existingMtime := existing.RemoteMtimeNs
-		if existingMtime == 0 {
-			existingMtime = existingStatMtime
-		}
-		// A local write outranks an older announcement in flight. A stale ADD
-		// must not overwrite newer local content (model checker finding).
-		// Only real writes set LocalNewer; reader-side stat changes do not.
-		if wasLocalNewer && existingStatMtime > existingMtime {
-			existingMtime = existingStatMtime
-		}
-		accepted := incomingMtime > existingMtime
-		// Exact tie with our own write: the fingerprint rank picks the same
-		// winner on both peers. A tie with the watermark is a redelivery.
-		if !accepted && wasLocalNewer && incomingMtime > 0 && incomingMtime == existingMtime &&
-			d.Root != nil && d.Root.TieBreakPeerWins.Load() {
-			accepted = true
-		}
-		// The edit is concurrent when its declared base is older than the
-		// version we hold: it provably never saw our bytes.
-		// Turn-taking edits carry base == our version and never trip this.
-		conflict := accepted && wasLocalNewer && baseMtimeNs != 0 && baseMtimeNs < existingMtime
+		verdict := d.judge(existing, incomingMtime, baseMtimeNs)
+		existingMtime, wasLocalNewer, accepted, conflict := verdict.held, verdict.own, verdict.wins, verdict.conflict
 		if fuseOpLog {
 			d.logger.Debug("oplog conflict predicate", "path", path, "accepted", accepted,
 				"wasLocalNewer", wasLocalNewer, "base", baseMtimeNs, "identity", existingMtime, "conflict", conflict)
@@ -4986,16 +5228,6 @@ func (d *Dir) AddRemoteFileWithBase(logger *slog.Logger, path string, name strin
 			// Its flush-time attr refresh would stamp the PEER'S bytes with a
 			// fresh local mtime and bounce them back as a newer edit.
 			d.OnLocalChange(types.FileEvent{Path: path, Action: types.CancelPendingNotify})
-		}
-		if accepted {
-			existing.metaMu.Lock()
-			existing.LocalNewer = false // Remote has newer content.
-			// The peer's version replaces the local rewrite state: a later
-			// write into the new version fills its chunks again, and a
-			// pending announce of the old edit is moot.
-			existing.WasTruncatedToZero = false
-			existing.AnnounceAfterFill = false
-			existing.metaMu.Unlock()
 		}
 		existing.metaMu.Lock()
 		prevRemoteMtime := existing.RemoteMtimeNs
@@ -5044,7 +5276,6 @@ func (d *Dir) AddRemoteFileWithBase(logger *slog.Logger, path string, name strin
 				if existing.RemoteMtimeNs == incomingMtime {
 					existing.RemoteMtimeNs = prevRemoteMtime
 				}
-				existing.LocalNewer = wasLocalNewer
 				existing.metaMu.Unlock()
 				d.RemoteFilesLock.Unlock()
 				return pErr
@@ -5058,6 +5289,9 @@ func (d *Dir) AddRemoteFileWithBase(logger *slog.Logger, path string, name strin
 		}
 
 		existing.metaMu.Lock()
+		if accepted {
+			existing.endEditLocked()
+		}
 		existing.stat = stat
 		captureOriginMeta(existing, stat)
 		existing.metaMu.Unlock()
@@ -5068,10 +5302,7 @@ func (d *Dir) AddRemoteFileWithBase(logger *slog.Logger, path string, name strin
 			existing.NotLocalSynced = true
 			existing.metaMu.Unlock()
 			existing.Download.Reset(uint64(newSize))
-			if existing.PrefetchCancel != nil {
-				existing.PrefetchCancel()
-				existing.PrefetchCancel = nil
-			}
+			existing.StopFill()
 			// Capture the pre-reset bitmap (hashes to compare) before swapping it,
 			// and the fresh live bitmap reads will now use, for async reconcile.
 			// Swap under metaMu: Release reads the pointer under the same lock.
@@ -5092,17 +5323,10 @@ func (d *Dir) AddRemoteFileWithBase(logger *slog.Logger, path string, name strin
 			}
 			d.RemoteFilesLock.Unlock()
 
-			// Only truncate if size actually changed — truncating to the same size
-			// zeros out content that a previous prefetch already wrote. Use the
-			// snapshot, not stat.Size: stat is now aliased to existing.stat, which
+			// The snapshot, not stat.Size: stat is now aliased to existing.stat, which
 			// Getattr may be mutating now that RemoteFilesLock is released.
-			if existing.RealPathOfFile != "" {
-				if truncErr := os.Truncate(existing.RealPathOfFile, newSize); truncErr != nil && !os.IsNotExist(truncErr) {
-					logger.Warn("Failed to truncate cache file to new size", "path", existing.RealPathOfFile, "size", newSize, "error", truncErr)
-				}
-			}
-
-			// Truncate preserved the common prefix, so cached prefix bytes still match
+			existing.sizeCopy(newBitmap, newSize)
+			// That preserved the common prefix, so cached prefix bytes still match
 			// their stored hashes: re-mark the proven-unchanged chunks present async.
 			d.maybeReconcileEdit(path, existing, oldBitmap, newBitmap, oldSize, newSize, seed)
 
@@ -5131,10 +5355,7 @@ func (d *Dir) AddRemoteFileWithBase(logger *slog.Logger, path string, name strin
 				existing.NotLocalSynced = true
 				existing.metaMu.Unlock()
 				existing.Download.Reset(uint64(newSize))
-				if existing.PrefetchCancel != nil {
-					existing.PrefetchCancel()
-					existing.PrefetchCancel = nil
-				}
+				existing.StopFill()
 				// In-place edit: same byte length, cache left intact, so prefix bytes
 				// still match their stored hashes. Capture for async reconcile.
 				existing.metaMu.Lock()
@@ -5148,12 +5369,14 @@ func (d *Dir) AddRemoteFileWithBase(logger *slog.Logger, path string, name strin
 					oldBitmap = nil
 					seed = conflictReal
 				}
-			case existing.Bitmap != nil && !existing.Bitmap.IsComplete():
+			case bmSnap != nil && !bmSnap.IsComplete():
 				// Same mtime, still incomplete — keep fetching the rest on-demand.
 				existing.metaMu.Lock()
-				existing.NotLocalSynced = true
+				if existing.Bitmap == bmSnap { // not emptied by a program meanwhile
+					existing.NotLocalSynced = true
+				}
 				existing.metaMu.Unlock()
-			case existing.Bitmap == nil && (!wasLocalNewer || accepted):
+			case bmSnap == nil && (!wasLocalNewer || accepted):
 				// The entry was registered from the cache copy on disk (a stat or
 				// open before this announce, after a daemon restart) and has no
 				// bitmap. Reads of such an entry stream every block and can never
@@ -5169,8 +5392,10 @@ func (d *Dir) AddRemoteFileWithBase(logger *slog.Logger, path string, name strin
 				}
 				if bm != nil {
 					existing.metaMu.Lock()
-					existing.Bitmap = bm
-					existing.NotLocalSynced = !bm.IsComplete()
+					if existing.Bitmap == nil && !existing.LocalNewer { // not saved here meanwhile
+						existing.Bitmap = bm
+						existing.NotLocalSynced = !bm.IsComplete()
+					}
 					existing.metaMu.Unlock()
 				}
 			}
@@ -5211,17 +5436,19 @@ func (d *Dir) AddRemoteFileWithBase(logger *slog.Logger, path string, name strin
 	}
 
 	f := &File{
-		logger:          d.logger,
-		openFileCounter: OpenFileCounter{mu: &sync.Mutex{}},
-		stat:            stat,
-		RelativePath:    path,
-		IsLocalPresent:  false,
-		Name:            name,
-		NotLocalSynced:  true,
-		StreamProvider:  d.OpenStreamProvider(),
-		RealPathOfFile:  filepath.Clean(filepath.Join(d.RealPathOfFile, path)),
-		Bitmap:          NewChunkBitmap(stat.Size),
-		RemoteMtimeNs:   stat.Mtim.Sec*1e9 + stat.Mtim.Nsec,
+		logger:         d.logger,
+		stat:           stat,
+		RelativePath:   path,
+		IsLocalPresent: false,
+		Name:           name,
+		NotLocalSynced: true,
+		StreamProvider: d.OpenStreamProvider(),
+		RealPathOfFile: filepath.Clean(filepath.Join(d.RealPathOfFile, path)),
+		Bitmap:         NewChunkBitmap(stat.Size),
+		RemoteMtimeNs:  stat.Mtim.Sec*1e9 + stat.Mtim.Nsec,
+	}
+	if now := d.friendNow.Load(); now != nil {
+		f.friend = *now
 	}
 	captureOriginMeta(f, stat)
 	d.RemoteFiles[path] = f
@@ -5240,12 +5467,15 @@ func (d *Dir) AddRemoteFileWithBase(logger *slog.Logger, path string, name strin
 // startPrefetch pre-allocates the local cache file and launches a background
 // goroutine that downloads the file using push-based StreamFile RPC.
 func (d *Dir) startPrefetch(logger *slog.Logger, f *File, path string) {
-	if f.Bitmap == nil {
+	f.metaMu.RLock()
+	bitmap, gone := f.Bitmap, f.localGone
+	f.metaMu.RUnlock()
+	if bitmap == nil || gone {
 		return
 	}
 
 	realPath := f.RealPathOfFile
-	fileSize := f.Bitmap.FileSize()
+	fileSize := bitmap.FileSize()
 
 	// Resume from a persisted sidecar, only into a bitmap that holds nothing
 	// yet: a live bitmap has the chunks a read or a write landed since the
@@ -5253,21 +5483,23 @@ func (d *Dir) startPrefetch(logger *slog.Logger, f *File, path string) {
 	// app's fresh write. A v2 sidecar names the version its bytes came from;
 	// one for another version is left to the hash reconcile.
 	bmPath := BitmapPath(realPath)
-	if info, err := os.Stat(realPath); err == nil && info.Size() == fileSize && f.Bitmap.Have() == 0 {
+	if info, err := os.Stat(realPath); err == nil && info.Size() == fileSize && bitmap.Have() == 0 {
 		if bm, meta, loadErr := LoadSidecar(bmPath, fileSize); loadErr == nil {
 			f.metaMu.Lock()
-			if meta == nil || meta.HeldStamp == 0 || meta.HeldStamp == f.RemoteMtimeNs {
-				f.Bitmap = bm
+			if f.Bitmap == bitmap && (meta == nil || meta.HeldStamp == 0 || meta.HeldStamp == f.RemoteMtimeNs) {
+				f.Bitmap, bitmap = bm, bm
 				f.restoreSidecarMetaLocked(meta)
 			}
 			f.metaMu.Unlock()
 		}
 	}
 
-	if f.Bitmap.IsComplete() {
+	if bitmap.IsComplete() {
 		os.Remove(bmPath)
 		f.metaMu.Lock()
-		f.NotLocalSynced = false
+		if f.Bitmap == bitmap {
+			f.NotLocalSynced = false
+		}
 		f.metaMu.Unlock()
 		return
 	}
@@ -5305,21 +5537,89 @@ func (d *Dir) startPrefetch(logger *slog.Logger, f *File, path string) {
 		logger.Debug("Prefetch: no stream provider yet, the announce resumes the fill", "path", path)
 		return
 	}
+	if !f.fillActive.CompareAndSwap(false, true) {
+		return // another caller started one
+	}
 	ctx, cancel := context.WithCancel(d.Ctx())
+	f.metaMu.Lock()
 	f.PrefetchCancel = cancel
-	f.fillActive.Store(true)
+	f.metaMu.Unlock()
 
 	go d.prefetchFile(ctx, logger, f, path, realPath)
+}
+
+// StopFill ends the background fill of f, if one runs.
+func (f *File) StopFill() {
+	f.metaMu.Lock()
+	cancel := f.PrefetchCancel
+	f.PrefetchCancel = nil
+	f.metaMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// openCopy opens f's copy on disk for the bytes of version bm, at its full
+// length. Checked and opened under one hold, like landChunk: a file that a
+// program emptied, cut, deleted or replaced meanwhile keeps its length.
+func (f *File) openCopy(realPath string, bm *ChunkBitmap) (*os.File, error) {
+	f.metaMu.RLock()
+	defer f.metaMu.RUnlock()
+	if f.Bitmap != bm || f.localGone {
+		return nil, errCopyChanged
+	}
+	mode := uint32(0o644)
+	if f.stat != nil && f.stat.Mode&0o777 != 0 {
+		mode = f.stat.Mode & 0o777
+	}
+	fd, err := openCacheFD(realPath, syscall.O_CREAT|syscall.O_WRONLY, mode)
+	if err != nil {
+		return nil, err
+	}
+	lf := os.NewFile(uintptr(fd), realPath)
+	if info, statErr := lf.Stat(); statErr == nil && info.Size() < bm.FileSize() {
+		_ = lf.Truncate(bm.FileSize())
+	}
+	return lf, nil
+}
+
+// sizeCopy gives f's copy on disk the length of the friend's new version bm. A
+// smaller version kept the old tail: the fetch wrote the new bytes over the old ones
+// and reads served both ("sphere(3);4]);", 4 Oct). The disk size counts, not the stat:
+// a stale stat must not skip it. A file that a program saved, replaced or deleted
+// meanwhile keeps its own length.
+func (f *File) sizeCopy(bm *ChunkBitmap, size int64) {
+	f.metaMu.RLock()
+	defer f.metaMu.RUnlock()
+	if f.RealPathOfFile == "" || f.Bitmap != bm || f.LocalNewer || f.localGone {
+		return
+	}
+	info, err := os.Stat(f.RealPathOfFile)
+	if err != nil || info.Size() == size {
+		return
+	}
+	if err := os.Truncate(f.RealPathOfFile, size); err != nil {
+		f.logger.Warn("Failed to truncate cache file to new size", "path", f.RealPathOfFile, "size", size, "error", err)
+	}
 }
 
 // prefetchFile uses the push-based StreamFile RPC to download the entire file.
 // The server pushes all chunks sequentially without per-chunk round-trips.
 // Bitmap coordination with on-demand FUSE Read is unchanged.
 func (d *Dir) prefetchFile(ctx context.Context, logger *slog.Logger, f *File, path string, realPath string) {
-	defer f.fillActive.Store(false)
 	f.metaMu.RLock() // an edit swaps the bitmap under metaMu; the fill works on this one
 	bitmap := f.Bitmap
 	f.metaMu.RUnlock()
+	defer func() {
+		f.fillActive.Store(false)
+		// A cut ended this fill: the edit still waits for the chunks that stay.
+		f.metaMu.RLock()
+		again := f.AnnounceAfterFill && f.Bitmap != bitmap && writeNeedsFillLocked(f)
+		f.metaMu.RUnlock()
+		if again && ctx.Err() == nil {
+			d.startPrefetch(logger, f, path)
+		}
+	}()
 	if bitmap == nil {
 		return
 	}
@@ -5337,12 +5637,6 @@ func (d *Dir) prefetchFile(ctx context.Context, logger *slog.Logger, f *File, pa
 	}
 
 	logger = logger.With("prefetch", path)
-
-	// Pre-allocate now that we have a semaphore slot and will actually download.
-	fileSize := bitmap.FileSize()
-	if info, err := os.Stat(realPath); err == nil && info.Size() < fileSize {
-		_ = os.Truncate(realPath, fileSize)
-	}
 
 	if !d.fetchAllowed() {
 		logger.Warn("Prefetch: save folder disk is almost full, not started")
@@ -5378,18 +5672,10 @@ func (d *Dir) prefetchFile(ctx context.Context, logger *slog.Logger, f *File, pa
 	f.fillStreaming.Store(true)
 	defer f.fillStreaming.Store(false)
 
-	// Snapshot the mode off f.stat under metaMu (Getattr mutates the struct in
-	// place); do NOT hold metaMu across the os.OpenFile below.
-	fileMode := os.FileMode(0644)
-	f.metaMu.RLock()
-	if f.stat != nil {
-		fileMode = os.FileMode(f.stat.Mode & 0o777)
+	lf, err := f.openCopy(realPath, bitmap)
+	if errors.Is(err, errCopyChanged) {
+		return
 	}
-	f.metaMu.RUnlock()
-	if fileMode == 0 {
-		fileMode = 0644
-	}
-	lf, err := openFileShared(realPath, os.O_CREATE|os.O_WRONLY, fileMode)
 	if err != nil {
 		logger.Warn("Prefetch: failed to open local file", "error", err)
 		return
@@ -5397,6 +5683,7 @@ func (d *Dir) prefetchFile(ctx context.Context, logger *slog.Logger, f *File, pa
 	f.beginDiskWriter()
 	// Close and handle rename-on-complete (git .lock -> final path race fix).
 	defer func() {
+		mine, _ := lf.Stat()
 		lf.Close()
 		finalPath := realPath
 		if bitmap.IsComplete() {
@@ -5404,7 +5691,13 @@ func (d *Dir) prefetchFile(ctx context.Context, logger *slog.Logger, f *File, pa
 			currentDiskPath := f.RealPathOfFile
 			d.RemoteFilesLock.RUnlock()
 			if currentDiskPath != realPath {
-				if mkErr := os.MkdirAll(filepath.Dir(currentDiskPath), 0o755); mkErr != nil {
+				// A rename here took the file along, and by now the old name
+				// can be another file's: a program that keeps a backup and
+				// saves anew lost what it saved to this move.
+				at, statErr := os.Stat(realPath)
+				if statErr != nil || !os.SameFile(mine, at) {
+					finalPath = currentDiskPath
+				} else if mkErr := os.MkdirAll(filepath.Dir(currentDiskPath), 0o755); mkErr != nil {
 					logger.Warn("Prefetch: failed to create dirs for renamed path",
 						"path", currentDiskPath, "error", mkErr)
 				} else if rnErr := os.Rename(realPath, currentDiskPath); rnErr != nil {
@@ -5448,10 +5741,13 @@ func (d *Dir) prefetchFile(ctx context.Context, logger *slog.Logger, f *File, pa
 		// Land chunk by chunk, skipping chunks already present: an on-demand
 		// read got them, or a local write holds them (fillForWrite), and
 		// a block written whole would put the peer's bytes over the app's.
-		written, writeErr := markCached(lf, bitmap, data, int64(offset), bitmap.FileSize())
+		written, writeErr := f.markCached(lf, bitmap, data, int64(offset), bitmap.FileSize())
 		// Every fill message, at debug: what it moved and what it landed (a
 		// byte census of a run).
 		logger.Debug("fill message", "start", offset, "len", len(data), "written", written)
+		if errors.Is(writeErr, errCopyChanged) {
+			return
+		}
 		if writeErr != nil {
 			logger.Warn("Prefetch: write failed", "offset", offset, "error", writeErr)
 			continue
@@ -5493,6 +5789,10 @@ func (d *Dir) prefetchFile(ctx context.Context, logger *slog.Logger, f *File, pa
 	if bitmap.IsComplete() {
 		// logger.Info("Prefetch complete — all chunks downloaded", "fileSize", bitmap.FileSize())
 		f.metaMu.Lock()
+		if f.Bitmap != bitmap { // cut, emptied or a newer version since the last chunk
+			f.metaMu.Unlock()
+			return
+		}
 		f.NotLocalSynced = false
 		announce := f.AnnounceAfterFill
 		f.metaMu.Unlock()
@@ -5564,7 +5864,11 @@ func (d *Dir) EditRemoteFileWithBase(logger *slog.Logger, path string, name stri
 	d.AfmLock.RLock()
 	local, hasLocal := d.AllFileMap[path]
 	d.AfmLock.RUnlock()
-	local, hasLocal = d.adoptForAnnounce(path, local, hasLocal)
+	local, hasLocal, err := d.adoptForAnnounce(path, local, hasLocal, stat)
+	if err != nil {
+		logger.Error("Another friend's copy could not be moved aside, so this file stays out", "path", path, "error", err)
+		return err
+	}
 
 	d.RemoteFilesLock.Lock()
 	if _, ok := d.RemoteFiles[path]; !ok && hasLocal {
@@ -5576,17 +5880,19 @@ func (d *Dir) EditRemoteFileWithBase(logger *slog.Logger, path string, name stri
 		// LOCAL file edited by remote peer - add to RemoteFiles so we fetch updated version
 		// logger.Info("Local file edited by remote, marking for sync", "path", path, "mtime", stat.Mtim.Time())
 		newFile := &File{
-			logger:          d.logger,
-			openFileCounter: OpenFileCounter{mu: &sync.Mutex{}},
-			stat:            stat,
-			RelativePath:    path,
-			IsLocalPresent:  true,
-			Name:            name,
-			NotLocalSynced:  true,
-			StreamProvider:  d.OpenStreamProvider(),
-			RealPathOfFile:  filepath.Clean(filepath.Join(d.RealPathOfFile, path)),
-			Bitmap:          NewChunkBitmap(stat.Size),
-			RemoteMtimeNs:   stat.Mtim.Sec*1e9 + stat.Mtim.Nsec,
+			logger:         d.logger,
+			stat:           stat,
+			RelativePath:   path,
+			IsLocalPresent: true,
+			Name:           name,
+			NotLocalSynced: true,
+			StreamProvider: d.OpenStreamProvider(),
+			RealPathOfFile: filepath.Clean(filepath.Join(d.RealPathOfFile, path)),
+			Bitmap:         NewChunkBitmap(stat.Size),
+			RemoteMtimeNs:  stat.Mtim.Sec*1e9 + stat.Mtim.Nsec,
+		}
+		if now := d.friendNow.Load(); now != nil {
+			newFile.friend = *now
 		}
 		captureOriginMeta(newFile, stat)
 		d.RemoteFiles[path] = newFile
@@ -5601,38 +5907,22 @@ func (d *Dir) EditRemoteFileWithBase(logger *slog.Logger, path string, name stri
 		return nil
 	}
 
-	// Same watermark discipline as AddRemoteFile: stat.Mtim is local-clock-tainted.
 	// Snapshot under metaMu: Getattr mutates f.stat in place under the same lock.
 	f.metaMu.Lock()
-	editStatMtime := f.stat.Mtim.Sec*1e9 + f.stat.Mtim.Nsec
-	editLocalNewer := f.LocalNewer
-	editRef := f.RemoteMtimeNs
 	oldSize := f.stat.Size
 	f.metaMu.Unlock()
-	if editRef == 0 {
-		editRef = editStatMtime
-	}
-	if editLocalNewer && editStatMtime > editRef {
-		editRef = editStatMtime
-	}
 	incomingEditMtime := stat.Mtim.Sec*1e9 + stat.Mtim.Nsec
-	if incomingEditMtime < editRef {
+	verdict := d.judge(f, incomingEditMtime, baseMtimeNs)
+	conflict := verdict.conflict
+	// An equal stamp on a clean copy is taken too: an edit says that the content
+	// changed.
+	if !verdict.wins && (verdict.own || incomingEditMtime != verdict.held) {
 		d.RemoteFilesLock.Unlock()
 		return syscall.ECANCELED
 	}
-	// Exact tie with a dirty local write: the rank picks one winner; the
-	// loser accepts and preserves. An equal stamp when clean stays accepted.
-	if incomingEditMtime == editRef && editLocalNewer &&
-		(d.Root == nil || !d.Root.TieBreakPeerWins.Load()) {
-		d.RemoteFilesLock.Unlock()
-		return syscall.ECANCELED
-	}
-	// The edit is concurrent when its declared base is older than the version
-	// we hold: it provably never saw our bytes (same predicate as ADD).
-	conflict := editLocalNewer && baseMtimeNs != 0 && baseMtimeNs < editRef
 	if fuseOpLog {
 		d.logger.Debug("oplog conflict predicate (edit)", "path", path,
-			"wasLocalNewer", editLocalNewer, "base", baseMtimeNs, "identity", editRef, "conflict", conflict)
+			"wasLocalNewer", verdict.own, "base", baseMtimeNs, "identity", verdict.held, "conflict", conflict)
 	}
 	if d.hasOnLocalChange() {
 		// A queued announce for this path describes the replaced content. Its
@@ -5681,15 +5971,12 @@ func (d *Dir) EditRemoteFileWithBase(logger *slog.Logger, path string, name stri
 	f.metaMu.Lock()
 	f.stat = stat
 	captureOriginMeta(f, stat)
-	f.LocalNewer = false    // Remote has newer content.
+	f.endEditLocked()
 	f.NotLocalSynced = true // Re-fetch the edited bytes on the next read.
 	f.metaMu.Unlock()
 
 	f.Download.Reset(uint64(stat.Size))
-	if f.PrefetchCancel != nil {
-		f.PrefetchCancel()
-		f.PrefetchCancel = nil
-	}
+	f.StopFill()
 	// Capture the pre-reset bitmap (hashes to compare) and the fresh live bitmap;
 	// the truncate below keeps the common prefix, so its bytes still match their hashes.
 	f.metaMu.Lock()
@@ -5707,17 +5994,7 @@ func (d *Dir) EditRemoteFileWithBase(logger *slog.Logger, path string, name stri
 		seed = conflictReal
 	}
 	d.RemoteFilesLock.Unlock()
-	// The cache file takes the new size, as in AddRemoteFile. A smaller version
-	// kept the old tail: the fetch wrote the new bytes over the old ones and
-	// reads served both ("sphere(3);4]);", 4 Oct). The disk size, not the
-	// stat: a stale stat must not skip it.
-	if f.RealPathOfFile != "" {
-		if info, statErr := os.Stat(f.RealPathOfFile); statErr == nil && info.Size() != newSize {
-			if truncErr := os.Truncate(f.RealPathOfFile, newSize); truncErr != nil {
-				logger.Warn("Failed to truncate cache file to new size", "path", f.RealPathOfFile, "size", newSize, "error", truncErr)
-			}
-		}
-	}
+	f.sizeCopy(newBitmap, newSize)
 	// Re-mark the proven-unchanged chunks present in the background (full reset stands
 	// on any failure or ineligibility).
 	d.maybeReconcileEdit(path, f, oldBitmap, newBitmap, oldSize, newSize, seed)

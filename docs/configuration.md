@@ -22,7 +22,8 @@ Most settings have one key in the file and two names in the environment:
 prefix still work too; they are listed at the end.
 
 A switch in the environment is on for any value except `0`, `false`, `no` and
-`off` (in any case). So `KD_NO_FUSE=false` keeps the mount.
+`off` (in any case). So `KD_NO_FUSE=false` keeps the mount. The environment holds
+for one run: a setting that you change in the app or with `kd` is saved alone.
 
 ## The programs
 
@@ -59,7 +60,7 @@ Relative paths are made absolute from the folder the program starts in.
 | `inbound_port` | `KD_INBOUND_PORT` | per program, see above | The port this device listens on (26000 to 27000) |
 | `outbound_port` | `KD_OUTBOUND_PORT` | per program, see above | The port this device dials from (26000 to 27000) |
 | `strict_mode` | `KD_STRICT` | off | Never use the bridge. The same speed when a direct path works; without one, connect fails |
-| (none) | `KD_LOCAL` (`kd`), `KEIBIDROP_LOCAL` (the desktop app, at start) | off | Local mode. Pairing and sessions stay on the local network, with no relay. Any value that is not empty turns it on, `0` too. The desktop app also has a Local mode switch in its window |
+| (none) | `KEIBIDROP_LOCAL`, `KD_LOCAL` (`kd` and the desktop app, at start) | off | Local mode. Pairing and sessions stay on the local network, with no relay. It holds for one run. The desktop app also has a Local mode switch in its window |
 | `rtc` | `KEIBIDROP_RTC`, `KD_RTC` | on | Offer the WebRTC lane to a friend in a web browser. Off keeps browsers on the bridge |
 | `stun` | `KEIBIDROP_STUN`, `KD_STUN` | the build's default | STUN servers for the WebRTC lane, comma separated. `off`: none, so a browser pairs directly only on the same network |
 | (none) | `KEIBIDROP_PREFER_IPV4=1` | off | Dial the friend's IPv4 address first, for a network whose IPv6 is present but broken |

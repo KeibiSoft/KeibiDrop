@@ -104,7 +104,13 @@ var eventChan = make(chan string, 64)
 //export KD_Initialize
 func KD_Initialize(relayURL *C.char, inbound, outbound C.int, toMount, toSave *C.char, useFUSE C.int, prefetchOnOpen C.int, pushOnWrite C.int) C.int {
 	// Load config defaults, then override with explicit parameters from Rust UI.
-	cfg, _ := config.Load()
+	// A file that cannot be parsed stops the start, as it does in kd: the defaults
+	// would drop what the person set, such as incognito, and say nothing.
+	cfg, err := config.Load()
+	if err != nil {
+		setLastError(fmt.Errorf("settings_unreadable:%w", err)) // engine_start_message words it
+		return -4
+	}
 
 	r := C.GoString(relayURL)
 	m := C.GoString(toMount)
@@ -173,6 +179,12 @@ func KD_Initialize(relayURL *C.char, inbound, outbound C.int, toMount, toSave *C
 	kd.RTCOff = !cfg.RTC
 	kd.STUN = cfg.STUN
 	codec.SetEnabled(cfg.Compression) // packs for friends that decode, advertises the codecs
+	if err := startIdentity(kd, cfg); err != nil {
+		setLastError(err)
+		kd = nil
+		c()
+		return -3
+	}
 	kdCtx = ctx
 	kdCancel = c
 	inviteWaiter = common.NewInviteWaiter(ctx, kd, func(ans *common.InviteAnswer) {
@@ -186,27 +198,10 @@ func KD_Initialize(relayURL *C.char, inbound, outbound C.int, toMount, toSave *C
 	})
 	kd.StartThroughputSampler(ctx)
 
-	if !cfg.Incognito {
-		opts := common.EnableOpts{
-			PassphraseProtect: cfg.PassphraseProtect,
-		}
-		if cfg.PassphraseProtect && os.Getenv("KD_PASSPHRASE_FROM_STDIN") == "1" {
-			opts.PassphraseProvider = readPassphraseFromStdin
-		} else if cfg.PassphraseProtect {
-			// The stdin sentinel is not set, so disable tier 2 for this session.
-			// The Rust UI has no passphrase FFI yet.
-			opts.PassphraseProtect = false
-		}
-		if err := kd.EnablePersistentIdentity(config.ConfigDir(), opts); err != nil {
-			logger.Warn("Failed to enable persistent identity, using ephemeral", "error", err)
-			pushEvent("identity_error:" + err.Error())
-		} else if len(kd.OpenInvites()) > 0 {
-			// An earlier run left invites waiting (a link lives seven days):
-			// keep waiting for their answers, as if this run had made them.
-			startInviteAwait()
-		}
-	} else {
-		kd.Incognito = true
+	if len(kd.OpenInvites()) > 0 {
+		// An earlier run left invites waiting (a link lives seven days):
+		// keep waiting for their answers, as if this run had made them.
+		startInviteAwait()
 	}
 
 	if kd.BridgeAddr == "" && cfg.BridgeAddr != "" {
@@ -233,6 +228,28 @@ func KD_Initialize(relayURL *C.char, inbound, outbound C.int, toMount, toSave *C
 		pushEvent("auto_connect_error:" + err.Error())
 	}
 	return 0
+}
+
+// startIdentity loads the identity for the app. With a saved one that cannot be
+// used the engine ends and its port is free: the app says why
+// (engine_start_message in main.rs), and its Retry starts this program again.
+func startIdentity(engine *common.KeibiDrop, cfg config.Config) error {
+	opts := common.EnableOpts{PassphraseProtect: cfg.PassphraseProtect, PassphraseProvider: readPassphraseFromStdin}
+	if os.Getenv("KD_PASSPHRASE_FROM_STDIN") != "1" {
+		// The Rust UI has no passphrase FFI yet: a new identity goes without one.
+		opts.PassphraseProtect = false
+	}
+	err := engine.StartIdentity(config.ConfigDir(), cfg.Incognito, opts)
+	if err == nil {
+		return nil
+	}
+	var unusable *common.UnusableIdentityError
+	if errors.As(err, &unusable) {
+		err = fmt.Errorf("identity_unusable:%w", unusable.Cause)
+	}
+	engine.Shutdown()
+	engine.Run() // returns at once and closes the listener
+	return err
 }
 
 //export KD_CreateRoom
@@ -983,14 +1000,14 @@ func KD_GetConfig() *C.char {
 func configText(cfg config.Config, mount string) string {
 	return fmt.Sprintf(
 		"relay=%s\nsave_path=%s\nmount_path=%s\nshare_path=%s\nlog_file=%s\ninbound_port=%d\noutbound_port=%d\nbridge_addr=%s\nno_fuse=%v\nstrict_mode=%v\nscan_shared_on_start=%v\nauto_connect_peer=%s\nshare_read_only=%v\nmount_read_only=%v\npreserve_metadata=%v"+
-			"\nupdate_check=%v\nprefetch_on_open=%v\nlive_collab=%v\nread_ahead_window_mb=%d\nprefetch_auto_mb=%d\nrescan_shared_seconds=%d\ncompression=%v",
+			"\nupdate_check=%v\nprefetch_on_open=%v\nlive_collab=%v\nread_ahead_window_mb=%d\nprefetch_auto_mb=%d\nrescan_shared_seconds=%d\ncompression=%v\nlocal=%v",
 		cfg.Relay, cfg.SavePath, cfg.MountPath, filesystem.SharePath(mount), cfg.LogFile,
 		cfg.InboundPort, cfg.OutboundPort, cfg.BridgeAddr,
 		cfg.NoFUSE, cfg.StrictMode, cfg.ScanSharedOnStart, cfg.AutoConnectPeer,
 		cfg.ShareReadOnly, cfg.MountReadOnly, cfg.PreserveMetadata,
 		cfg.UpdateCheck, cfg.PrefetchOnOpen, cfg.LiveCollab,
 		cfg.ReadAheadWindowMB, cfg.PrefetchAutoMB, cfg.RescanSharedSeconds,
-		cfg.Compression,
+		cfg.Compression, cfg.Local,
 	)
 }
 
@@ -1050,23 +1067,34 @@ func KD_TokensBuyStart() *C.char {
 	return C.CString("url=" + kd.TokensBuyStart())
 }
 
-//export KD_SaveConfig
-func KD_SaveConfig(relay, savePath, mountPath *C.char) C.int {
-	cfg, _ := config.Load()
-	if r := C.GoString(relay); r != "" {
-		cfg.Relay = r
-	}
-	if s := C.GoString(savePath); s != "" {
-		cfg.SavePath = s
-	}
-	if m := C.GoString(mountPath); m != "" {
-		cfg.MountPath = m
-	}
-	if err := config.Save(cfg); err != nil {
+// saveSettings changes the config file. The running engine then takes what a
+// start would read: the file, and the environment over it.
+func saveSettings(change func(*config.Config) error) C.int {
+	if err := config.Update(change); err != nil {
 		setLastError(err)
 		return -1
 	}
+	if cfg, err := config.Load(); err == nil {
+		applySettings(cfg)
+	}
 	return 0
+}
+
+//export KD_SaveConfig
+func KD_SaveConfig(relay, savePath, mountPath *C.char) C.int {
+	r, s, m := C.GoString(relay), C.GoString(savePath), C.GoString(mountPath)
+	return saveSettings(func(c *config.Config) error {
+		if r != "" {
+			c.Relay = r
+		}
+		if s != "" {
+			c.SavePath = s
+		}
+		if m != "" {
+			c.MountPath = m
+		}
+		return nil
+	})
 }
 
 // KD_SetAutoConnectPeer persists the connect-at-startup contact (name or
@@ -1076,14 +1104,12 @@ func KD_SaveConfig(relay, savePath, mountPath *C.char) C.int {
 //
 //export KD_SetAutoConnectPeer
 func KD_SetAutoConnectPeer(peer *C.char) C.int {
-	cfg, _ := config.Load()
-	cfg.AutoConnectPeer = C.GoString(peer)
-	if err := config.Save(cfg); err != nil {
-		setLastError(err)
-		return -1
+	name := C.GoString(peer)
+	if rc := saveSettings(func(c *config.Config) error { c.AutoConnectPeer = name; return nil }); rc != 0 {
+		return rc
 	}
 	if kd != nil {
-		kd.AutoConnectPeer = cfg.AutoConnectPeer
+		kd.AutoConnectPeer = name
 	}
 	return 0
 }
@@ -1104,13 +1130,7 @@ func KD_PauseAutoConnect() {
 //
 //export KD_SetNoFUSE
 func KD_SetNoFUSE(v C.int) C.int {
-	cfg, _ := config.Load()
-	cfg.NoFUSE = v != 0
-	if err := config.Save(cfg); err != nil {
-		setLastError(err)
-		return -1
-	}
-	return 0
+	return saveSettings(func(c *config.Config) error { c.NoFUSE = v != 0; return nil })
 }
 
 // KD_SetShareReadOnly persists share_read_only and applies it to the
@@ -1118,16 +1138,7 @@ func KD_SetNoFUSE(v C.int) C.int {
 //
 //export KD_SetShareReadOnly
 func KD_SetShareReadOnly(v C.int) C.int {
-	cfg, _ := config.Load()
-	cfg.ShareReadOnly = v != 0
-	if err := config.Save(cfg); err != nil {
-		setLastError(err)
-		return -1
-	}
-	if kd != nil {
-		kd.ShareReadOnly = cfg.ShareReadOnly
-	}
-	return 0
+	return saveSettings(func(c *config.Config) error { c.ShareReadOnly = v != 0; return nil })
 }
 
 // KD_SetCompression persists the compression switch (on by default) and
@@ -1136,14 +1147,7 @@ func KD_SetShareReadOnly(v C.int) C.int {
 //
 //export KD_SetCompression
 func KD_SetCompression(v C.int) C.int {
-	cfg, _ := config.Load()
-	cfg.Compression = v != 0
-	if err := config.Save(cfg); err != nil {
-		setLastError(err)
-		return -1
-	}
-	codec.SetEnabled(cfg.Compression)
-	return 0
+	return saveSettings(func(c *config.Config) error { c.Compression = v != 0; return nil })
 }
 
 // KD_SetMountReadOnly persists mount_read_only and applies it to the
@@ -1151,16 +1155,7 @@ func KD_SetCompression(v C.int) C.int {
 //
 //export KD_SetMountReadOnly
 func KD_SetMountReadOnly(v C.int) C.int {
-	cfg, _ := config.Load()
-	cfg.MountReadOnly = v != 0
-	if err := config.Save(cfg); err != nil {
-		setLastError(err)
-		return -1
-	}
-	if kd != nil {
-		kd.MountReadOnly = cfg.MountReadOnly
-	}
-	return 0
+	return saveSettings(func(c *config.Config) error { c.MountReadOnly = v != 0; return nil })
 }
 
 // KD_SetPreserveMetadata persists preserve_metadata and applies it to
@@ -1169,16 +1164,7 @@ func KD_SetMountReadOnly(v C.int) C.int {
 //
 //export KD_SetPreserveMetadata
 func KD_SetPreserveMetadata(v C.int) C.int {
-	cfg, _ := config.Load()
-	cfg.PreserveMetadata = v != 0
-	if err := config.Save(cfg); err != nil {
-		setLastError(err)
-		return -1
-	}
-	if kd != nil {
-		kd.PreserveMetadata = cfg.PreserveMetadata
-	}
-	return 0
+	return saveSettings(func(c *config.Config) error { c.PreserveMetadata = v != 0; return nil })
 }
 
 // applySettings gives the running engine the Settings card values. It reads
@@ -1197,6 +1183,7 @@ func applySettings(cfg config.Config) {
 	kd.ShareReadOnly = cfg.ShareReadOnly
 	kd.MountReadOnly = cfg.MountReadOnly
 	kd.PreserveMetadata = cfg.PreserveMetadata
+	codec.SetEnabled(cfg.Compression) // packs for friends that decode, advertises the codecs
 }
 
 // KD_SetSetting saves one Settings card value and gives it to the running
@@ -1205,19 +1192,8 @@ func applySettings(cfg config.Config) {
 //
 //export KD_SetSetting
 func KD_SetSetting(key, value *C.char) C.int {
-	cfg, err := config.Load()
-	if err == nil {
-		err = cfg.SetTunable(C.GoString(key), C.GoString(value))
-	}
-	if err == nil {
-		err = config.Save(cfg)
-	}
-	if err != nil {
-		setLastError(err)
-		return -1
-	}
-	applySettings(cfg)
-	return 0
+	k, v := C.GoString(key), C.GoString(value)
+	return saveSettings(func(c *config.Config) error { return c.SetTunable(k, v) })
 }
 
 // KD_ResetSettings puts the Settings card values back to their defaults.
@@ -1225,17 +1201,7 @@ func KD_SetSetting(key, value *C.char) C.int {
 //
 //export KD_ResetSettings
 func KD_ResetSettings() C.int {
-	cfg, err := config.Load()
-	if err == nil {
-		cfg.ResetTunables()
-		err = config.Save(cfg)
-	}
-	if err != nil {
-		setLastError(err)
-		return -1
-	}
-	applySettings(cfg)
-	return 0
+	return saveSettings(func(c *config.Config) error { c.ResetTunables(); return nil })
 }
 
 //export KD_SanitizeLogs
@@ -1297,10 +1263,7 @@ func KD_SetIncognito(v C.int) *C.char {
 
 //export KD_SetPassphraseProtect
 func KD_SetPassphraseProtect(v C.int) *C.char {
-	cfg, _ := config.Load()
-	cfg.PassphraseProtect = (v != 0)
-	if err := config.Save(cfg); err != nil {
-		setLastError(err)
+	if saveSettings(func(c *config.Config) error { c.PassphraseProtect = v != 0; return nil }) != 0 {
 		return C.CString("")
 	}
 	return C.CString("passphrase-protect toggled")
@@ -1563,16 +1526,7 @@ func KD_SetUsage(usage *C.char) C.int {
 		setLastError(err)
 		return -1
 	}
-	cfg, err := config.Load()
-	if err == nil {
-		cfg.Usage = kd.Usage
-		err = config.Save(cfg)
-	}
-	if err != nil {
-		setLastError(err)
-		return -1
-	}
-	return 0
+	return saveSettings(func(c *config.Config) error { c.Usage = kd.Usage; return nil })
 }
 
 //export KD_GetUsage
@@ -1591,14 +1545,8 @@ func KD_SetInbox(path *C.char) C.int {
 	if p == "" {
 		p = config.DefaultInboxPath()
 	}
-	cfg, err := config.Load()
-	if err == nil {
-		cfg.InboxPath = p
-		err = config.Save(cfg)
-	}
-	if err != nil {
-		setLastError(err)
-		return -1
+	if rc := saveSettings(func(c *config.Config) error { c.InboxPath = p; return nil }); rc != 0 {
+		return rc
 	}
 	if kd != nil {
 		kd.Inbox = p
@@ -1657,6 +1605,22 @@ func KD_InviteCancel(id *C.char) {
 	if inviteWaiter != nil {
 		inviteWaiter.StopIfIdle()
 	}
+}
+
+// KD_InviteSetNote keeps who the open invite with that id is for. It stays on
+// this device.
+//
+//export KD_InviteSetNote
+func KD_InviteSetNote(id, note *C.char) C.int {
+	if kd == nil {
+		setLastError(fmt.Errorf("not initialized"))
+		return -1
+	}
+	if err := kd.InviteSetNote(C.GoString(id), C.GoString(note)); err != nil {
+		setLastError(err)
+		return -1
+	}
+	return 0
 }
 
 // KD_OpenInvites returns the open invites this app created as JSON, the first
@@ -1862,11 +1826,12 @@ func KD_SetContactTrust(fp, level *C.char) C.int {
 		return -1
 	}
 	if kd.AutoConnectPeer == C.GoString(fp) {
-		cfg, err := config.Load()
-		if err == nil && cfg.AutoConnectPeer == "" {
-			cfg.AutoConnectPeer = kd.AutoConnectPeer
-			_ = config.Save(cfg)
-		}
+		_ = saveSettings(func(c *config.Config) error {
+			if c.AutoConnectPeer == "" {
+				c.AutoConnectPeer = kd.AutoConnectPeer
+			}
+			return nil
+		})
 	}
 	return 0
 }

@@ -57,6 +57,9 @@ type KeibidropServiceImpl struct {
 	// OnSharedFileRead mirrors the desktop struct so the shared engine setup
 	// compiles for Android. The Android read handlers do not call it.
 	OnSharedFileRead func(name string)
+	// OthersOnly mirrors the desktop struct as well: a phone has no Teleport
+	// folder, so it serves only what it shared with this friend.
+	OthersOnly func(path string) bool
 
 	// ShareReadOnly rejects every inbound mutation before it touches the
 	// tracker. Mirrors the desktop struct; DISCONNECT still passes.

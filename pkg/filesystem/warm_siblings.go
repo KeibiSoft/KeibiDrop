@@ -390,7 +390,7 @@ func (d *Dir) landWarmFile(c *warmClaim, data []byte) {
 	var lf *os.File
 	err := errBlockFetchIncomplete
 	c.f.metaMu.RLock()
-	if c.f.Bitmap == c.bm && !c.f.LocalNewer && !c.f.HadEdits && !c.f.WasTruncatedToZero && !c.f.localGone {
+	if c.f.Bitmap == c.bm && !c.f.LocalNewer && !c.f.HadEdits && !c.f.localGone {
 		fileMode := os.FileMode(0o644)
 		if c.f.stat != nil {
 			if m := os.FileMode(c.f.stat.Mode & 0o777); m != 0 {

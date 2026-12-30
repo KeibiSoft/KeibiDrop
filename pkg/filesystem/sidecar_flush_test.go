@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,7 +34,7 @@ func TestFlushPendingSidecarsWritesTheWaitingOnes(t *testing.T) {
 	_, err := os.Stat(sidecar)
 	require.True(t, os.IsNotExist(err), "precondition: the sidecar waits on its timer")
 
-	d.flushPendingSidecars()
+	d.flushSidecarsOfCopies()
 
 	_, err = os.Stat(sidecar)
 	require.NoError(t, err, "the waiting sidecar is written at once")
@@ -41,4 +42,24 @@ func TestFlushPendingSidecarsWritesTheWaitingOnes(t *testing.T) {
 	pending := f.sidecarTimer != nil
 	f.sidecarMu.Unlock()
 	require.False(t, pending, "no timer may fire after the flush")
+}
+
+// The app quits while a program has a friend's file open and no byte of it came
+// yet: no landing started the timer, and Linux closes the file after the process
+// is gone. The copy has its full size, so without a sidecar the next start takes
+// it for a file of this side, zeros and all.
+func TestUnmountMarksACopyThatIsStillOpen(t *testing.T) {
+	d, saveDir, _, _ := newFillDir(t, 32*1048576)
+	fs := NewFS(nopLogger())
+	fs.SetRoot(d)
+	fs.host.Store(winfuse.NewFileSystemHost(d)) // never mounted: Unmount runs all but the system's part
+	require.Equal(t, 0, d.OpenEx("/big.bin", &winfuse.FileInfo_t{Flags: os.O_RDONLY}))
+	onDisk := filepath.Join(saveDir, "big.bin")
+	info, err := os.Stat(onDisk)
+	require.NoError(t, err)
+	require.EqualValues(t, 32*1048576, info.Size())
+	require.NoFileExists(t, BitmapPath(onDisk), "precondition: nothing wrote it yet")
+
+	fs.Unmount()
+	require.FileExists(t, BitmapPath(onDisk))
 }

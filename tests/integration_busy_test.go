@@ -18,40 +18,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The first answer to an invite ended every other open invite, so a second
-// link sent to a second person died without a word.
-func TestInvite_TwoOpenInvitesEachGetTheirAnswer(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping in short mode")
-	}
-	w := newPairingWorld(t, 120*time.Second)
-	alice := w.device("Alice")
-	bob := w.device("Bob")
-	carol := w.device("Carol")
-
-	first, err := alice.kd.InviteCreate(common.InviteFormLink, identity.TrustFriend)
-	require.NoError(t, err)
-	second, err := alice.kd.InviteCreate(common.InviteFormLink, identity.TrustFriend)
-	require.NoError(t, err)
-
-	for _, tc := range []struct {
-		who  *pairingPeer
-		link string
-		open []string
-	}{
-		{bob, first.Link, []string{second.ID}},
-		{carol, second.Link, []string{}},
-	} {
-		offer, err := tc.who.kd.InviteJoin(tc.link)
-		require.NoError(t, err)
-		go func() { _ = tc.who.kd.AcceptRequest(offer.Fingerprint) }()
-		ans, err := alice.kd.InviteAwait(w.ctx)
-		require.NoError(t, err)
-		require.Equal(t, tc.who.fp(), ans.Fingerprint)
-		require.Equal(t, tc.open, alice.kd.OpenInvites(), "the invites still open after %s's answer", tc.who.name)
-	}
-}
-
 // pairInSession connects a and b through an invite from a, as a person would.
 func pairInSession(t *testing.T, w *pairingWorld, a, b *pairingPeer) {
 	t.Helper()

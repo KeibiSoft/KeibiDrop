@@ -38,28 +38,31 @@ func TestEnsurePeerScope(t *testing.T) {
 		t.Fatalf("setup: want 1 cached remote file, got %d", remoteCount(fs))
 	}
 
-	fs.EnsurePeerScope("peerA") // first peer: adopt, do NOT clear
+	fs.EnsurePeerScope("peerA", FriendTag{}) // first peer: adopt, do NOT clear
 	if got := remoteCount(fs); got != 1 {
 		t.Fatalf("first peer must not clear: got %d remote files, want 1", got)
 	}
 
-	fs.EnsurePeerScope("peerA") // same peer (reconnect/resume): keep
+	fs.EnsurePeerScope("peerA", FriendTag{}) // same peer (reconnect/resume): keep
 	if got := remoteCount(fs); got != 1 {
 		t.Fatalf("same peer must keep the cache: got %d, want 1", got)
 	}
 
-	fs.EnsurePeerScope("") // unknown identity: never a spurious wipe
+	fs.EnsurePeerScope("", FriendTag{}) // unknown identity: never a spurious wipe
 	if got := remoteCount(fs); got != 1 {
 		t.Fatalf("empty fingerprint must not clear: got %d, want 1", got)
 	}
 
-	fs.EnsurePeerScope("peerB") // different peer: drop the prior peer's view
+	left := fs.EnsurePeerScope("peerB", FriendTag{}) // different peer: drop the prior peer's view
+	if left != "peerA" {
+		t.Fatalf("the caller must hear whose files went: got %q, want peerA", left)
+	}
 	if got := remoteCount(fs); got != 0 {
 		t.Fatalf("different peer must clear the cache (no cross-peer leak): got %d, want 0", got)
 	}
 
 	// And the new owner is now adopted — re-announcing peerB keeps the (empty) cache.
-	fs.EnsurePeerScope("peerB")
+	fs.EnsurePeerScope("peerB", FriendTag{})
 	if got := remoteCount(fs); got != 0 {
 		t.Fatalf("re-adopted owner must not re-clear: got %d, want 0", got)
 	}

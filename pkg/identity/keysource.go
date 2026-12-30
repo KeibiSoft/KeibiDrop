@@ -102,6 +102,18 @@ func NewMasterKeySource(opts KeySourceOpts) (MasterKeySource, error) {
 		return &passphraseSource{provider: opts.PassphraseProvider}, nil
 	}
 
+	// The saved identity names the key that sealed it. What the keychain answers
+	// right now does not: a start over SSH cannot reach it, and a wrong guess read
+	// as a damaged identity (2026-12-29).
+	switch savedKDF(opts.ConfigDir) {
+	case KDFKeychain:
+		logger.Info("Tier selected", "tier", TierKeychain, "from", "saved identity")
+		return &keychainSource{}, nil
+	case KDFFile:
+		logger.Info("Tier selected", "tier", TierFile, "from", "saved identity", "configDir", opts.ConfigDir)
+		return &fileSource{configDir: opts.ConfigDir}, nil
+	}
+
 	if keychainAvail() {
 		logger.Info("Tier selected", "tier", TierKeychain)
 		return &keychainSource{}, nil
@@ -109,6 +121,20 @@ func NewMasterKeySource(opts KeySourceOpts) (MasterKeySource, error) {
 
 	logger.Info("Tier selected", "tier", TierFile, "configDir", opts.ConfigDir)
 	return &fileSource{configDir: opts.ConfigDir}, nil
+}
+
+// savedKDF is the kdf_id in the header of the identity saved in configDir, or 0
+// for none and for one that Load will refuse.
+func savedKDF(configDir string) uint8 {
+	buf, err := os.ReadFile(filepath.Join(configDir, identityFile)) // #nosec G304 -- own config dir
+	if err != nil {
+		return 0
+	}
+	header, _, err := ParseEnvelope(buf)
+	if err != nil {
+		return 0
+	}
+	return header.KDFID
 }
 
 type externalKeySource struct {
@@ -129,11 +155,12 @@ type keychainSource struct {
 	cache []byte
 }
 
-// keychainGet and keychainSet are the keychain calls Master makes; tests
-// replace them.
+// The keychain calls that Master and the availability probe make; tests replace
+// them.
 var (
-	keychainGet = KeychainGet
-	keychainSet = KeychainSet
+	keychainGet    = KeychainGet
+	keychainSet    = KeychainSet
+	keychainDelete = KeychainDelete
 )
 
 func (s *keychainSource) Tier() Tier   { return TierKeychain }

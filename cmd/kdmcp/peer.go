@@ -147,13 +147,14 @@ func newPeer(ctx context.Context) (*peer, error) {
 	codec.SetEnabled(cfg.Compression) // packs for friends that decode, advertises the codecs
 	kd.StartThroughputSampler(ctx)
 
-	if !cfg.Incognito {
-		// PassphraseProtect is deliberately not honored here: it reads from a
-		// TTY, and an MCP server has none. Identity stays unencrypted at rest
-		// or the agent hangs forever on a prompt nobody can answer.
-		if err := kd.EnablePersistentIdentity(config.ConfigDir(), common.EnableOpts{}); err != nil {
-			logger.Warn("persistent identity unavailable, using ephemeral", "error", err)
+	// PassphraseProtect is deliberately not honored here: it reads from a TTY, and
+	// an MCP server has none. A new identity stays unencrypted at rest, or the
+	// agent hangs forever on a prompt nobody can answer.
+	if err := kd.StartIdentity(config.ConfigDir(), cfg.Incognito, common.EnableOpts{}); err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
 		}
+		return nil, err
 	}
 
 	p := &peer{
@@ -537,7 +538,7 @@ func (p *peer) integrityModes() map[string]any {
 		"share_read_only":      p.cfg.ShareReadOnly,
 		"mount_read_only":      p.cfg.MountReadOnly,
 		"scan_shared_on_start": p.cfg.ScanSharedOnStart,
-		"incognito":            p.cfg.Incognito,
+		"incognito":            p.kd.Incognito,
 		"strict_mode":          p.cfg.StrictMode,
 	}
 	if p.cfg.PreserveMetadata {
@@ -750,6 +751,7 @@ func (p *peer) status() any {
 		"fuse":               p.kd.IsFUSE,
 		"mount_path":         p.kd.ToMount,
 		"share_path":         p.kd.SharePath(),
+		"teleport_friend":    p.kd.TeleportFriend(), // whose files share_path shows, also while they are away
 		"save_path":          p.cfg.SavePath,
 		"read_peer_files_at": readAt,
 		// Non-zero means the peer refused local changes, so this mount is

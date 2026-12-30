@@ -66,6 +66,11 @@ func nextTestPort() int {
 
 func newTestKD(t *testing.T) *common.KeibiDrop {
 	t.Helper()
+	if os.Getenv("KEIBIDROP_CONFIG_DIR") == "" {
+		// Not the folder of the person who runs the tests: the token test left
+		// more than a hundred made-up codes in the real wallet (2026-12-29).
+		t.Setenv("KEIBIDROP_CONFIG_DIR", t.TempDir())
+	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	relay, _ := url.Parse("https://localhost:9999")
 	ctx, cancel := context.WithCancel(context.Background())

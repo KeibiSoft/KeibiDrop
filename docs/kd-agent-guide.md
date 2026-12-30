@@ -47,7 +47,8 @@ on it, `web_link` opens the browser peer, `app_link` opens an installed app.
 From 0.6.0 one side makes the invite and the other side opens it; nobody
 pastes a second code. A link works for seven days and takes one answer, also
 after the daemon was stopped and started again. A typed code (`K7F3-Q9ZD`)
-works for ten minutes and is single use.
+works for ten minutes and is single use. One invite is open at a time: a new one
+closes the last, and a friend who opens the old one hears that it is closed.
 
 ```bash
 ./kd set-name "Alice's MacBook"               # once; friends see it next to your safety words
@@ -128,7 +129,7 @@ All set before `kd start`:
 | `KD_OUTBOUND_PORT` | TCP outbound port (range 26000-27000) | `26442` |
 | `KD_SAVE_PATH` | Where to save received files | |
 | `KD_MOUNT_PATH` | FUSE mount point (directory) | |
-| `KD_NO_FUSE` | Set to any value to disable FUSE | |
+| `KD_NO_FUSE` | `1` for no Teleport folder: files are copied instead | off |
 | `KD_LOG_FILE` | Log file path | stderr |
 | `KD_INCOGNITO` | Force ephemeral mode, no identity saved | |
 | `KD_PASSPHRASE_PROTECT` | Prompt for passphrase to encrypt identity | |
@@ -257,9 +258,9 @@ it, so the numbers do not change.
 |---|---|---|
 | `kd set-name <name>` | The name friends see next to your safety words | `{name, kind}` |
 | `kd set-usage <mine|friends|work>` | The first-run answer: what new contacts default to | `{usage, new_contacts}` |
-| `kd invite --link|--code|--qr [--mine]` | A one-sided invite: the other person opens it and nobody pastes a second code; `--mine` is a device of yours, no prompt (links only) | `common.Invite`: `{id, form, secret, code, invite_link, web_link, app_link, qr, trust, expires_at}` |
-| `kd invite-wait` | Wait for the next answer to an open invite (`--timeout`); the other invites stay open | `common.InviteAnswer`: `{fingerprint, name, kind, safety_words, trust, form, auto}` |
-| `kd invites` | The invites still waiting, with their links and codes; they survive a restart of the daemon | `{invites: [common.Invite]}` |
+| `kd invite --link|--code|--qr [--mine] [--note NAME]` | A one-sided invite: the other person opens it and nobody pastes a second code; `--mine` is a device of yours, no prompt (links only); `--note` says who it is for and stays on this device | `common.Invite`: `{id, form, secret, code, invite_link, web_link, app_link, qr, trust, expires_at, note, replaced}`; `replaced` lists the ids of the invites it closed |
+| `kd invite-wait` | Wait for the answer to the open invite (`--timeout`) | `common.InviteAnswer`: `{fingerprint, name, kind, safety_words, trust, form, auto}` |
+| `kd invites` | The invite that waits, with its link or code; it survives a restart of the daemon | `{invites: [common.Invite]}` |
 | `kd join <link-or-code>` | Open an invite and connect; a full code works too | `{status: "connected", peer_ip}` plus `offer` (the card: `common.InviteOffer`) |
 | `kd requests` | Requests waiting for an answer | `{requests: [{fingerprint, name, kind, intent, source, safety_words, files{count,bytes,note}, at}]}` |
 | `kd accept [fp]` / `kd decline [fp]` | Answer one (the oldest without fp) | `{status: accepting|declined, fingerprint}` |
@@ -292,6 +293,7 @@ Events (`kd poll-event`), all additive:
 |---|---|
 | `connect_request:<fp>:<name>` | A friend wants to connect, or an invite was answered by a friend; answer with `kd accept` or `kd decline` |
 | `invite_answered` | An invite of yours got its answer |
+| `teleport_switched:<sentence>` | The Teleport folder shows another friend's files now; the sentence says whose, and when the last friend's come back |
 | `transfer_offer:<fp>:<count>:<bytes>` | A friend offers files; `kd offers` shows them, `kd accept-offer` pulls them |
 | `transfer_saved:<name>:<path>` | One file of the offer landed in the inbox |
 | `transfer_failed:<name>:<why>` | One file of the offer did not land |

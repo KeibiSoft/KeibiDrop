@@ -2,8 +2,8 @@
 // Copyright (c) 2026 KeibiSoft S.R.L.
 
 // A handle that was open when the friend left must never read a part that was
-// never fetched as zeros. The desktop app calls ClearFiles on a disconnect,
-// which empties the handle table; the kernel keeps its handles.
+// never fetched as zeros. ClearFiles, for a session with another friend, empties
+// the handle table; the kernel keeps its handles.
 
 package filesystem
 
@@ -45,8 +45,8 @@ func TestHandleOpenAcrossRestart(t *testing.T) {
 		name string
 		gone func(*FS)
 	}{
-		{"desktop app: ClearFiles on disconnect", (*FS).ClearFiles},
-		{"kd: CancelInFlight on disconnect", (*FS).CancelInFlight},
+		{"another friend connects: ClearFiles", (*FS).ClearFiles},
+		{"the friend leaves: CancelInFlight", (*FS).CancelInFlight},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			d, _, prov, _ := newFillDir(t, size)

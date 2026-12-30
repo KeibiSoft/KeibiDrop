@@ -380,6 +380,25 @@ func (b *ChunkBitmap) FileSize() int64 {
 	return b.fileSize
 }
 
+// resized returns the bitmap of the same copy after its file took a new size.
+// The chunks that stay keep their mark and fingerprint. Those a growth adds are
+// zeros on this disk, so present. The last chunk that was there before and still
+// is has a new length and loses its fingerprint.
+func (b *ChunkBitmap) resized(size int64) *ChunkBitmap {
+	out := NewChunkBitmapWithSize(size, b.chunkSize)
+	for c := range out.total {
+		if c < b.total && !b.Has(c) {
+			continue
+		}
+		out.Set(c)
+		if h, ok := b.Hash(c); ok {
+			out.SetHash(c, h)
+		}
+	}
+	out.MarkStale(min(size, b.fileSize)-1, 1)
+	return out
+}
+
 // BitmapPath returns the .kdbitmap sidecar path for a given file path.
 func BitmapPath(filePath string) string {
 	return filePath + ".kdbitmap"
@@ -439,6 +458,28 @@ type SidecarMeta struct {
 	HeldStamp int64        // HeldMtimeNs: the peer version the present bytes came from
 	EditBase  int64        // EditBaseMtimeNs of the unannounced edit; 0 without one
 	Ledger    *ChunkLedger // the records; nil when the sidecar holds none
+	Friend    FriendTag    // whose file this is a copy of; zero when not noted
+}
+
+// friendTagSize is the length of a FriendTag.
+const friendTagSize = 16
+
+// FriendTag names a friend in terms only this device can read: a keyed hash of
+// the friend's code. The zero tag is no friend in particular: one without a
+// fixed identity (a browser), an incognito session, or a copy from a build that
+// did not note the friend. Such a copy belongs to whoever is connected.
+type FriendTag [friendTagSize]byte
+
+// sidecarFriendMark starts the last field of a v2 sidecar, the FriendTag. A
+// reader that does not know the field stops before it.
+var sidecarFriendMark = [4]byte{'K', 'D', 'F', 'R'}
+
+// sidecarFriend reads the FriendTag that follows the rest of a v2 sidecar.
+func sidecarFriend(rest []byte) (tag FriendTag) {
+	if len(rest) >= len(sidecarFriendMark)+friendTagSize && [4]byte(rest[:4]) == sidecarFriendMark {
+		copy(tag[:], rest[4:])
+	}
+	return tag
 }
 
 // SaveSidecar writes a v2 sidecar: the v1 layout, then the fingerprints, then
@@ -474,8 +515,9 @@ func SaveSidecar(path string, bm *ChunkBitmap, meta *SidecarMeta) error {
 
 	var recs []ChunkRecord
 	var held, base int64
+	var friend FriendTag
 	if meta != nil {
-		held, base = meta.HeldStamp, meta.EditBase
+		held, base, friend = meta.HeldStamp, meta.EditBase, meta.Friend
 		if meta.Ledger != nil {
 			recs = meta.Ledger.Records()
 		}
@@ -486,6 +528,9 @@ func SaveSidecar(path string, bm *ChunkBitmap, meta *SidecarMeta) error {
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(recs))) // #nosec G115
 	for _, r := range recs {
 		buf = appendRecord(buf, r)
+	}
+	if friend != (FriendTag{}) {
+		buf = append(append(buf, sidecarFriendMark[:]...), friend[:]...)
 	}
 	return writeFileAtomic(path, buf)
 }
@@ -589,6 +634,7 @@ func LoadSidecar(path string, expectedFileSize int64) (*ChunkBitmap, *SidecarMet
 	pos += 24
 	meta := &SidecarMeta{HeldStamp: held, EditBase: base}
 	if nrec == 0 {
+		meta.Friend = sidecarFriend(data[pos:])
 		return bm, meta, nil
 	}
 	if unit != LedgerUnit || nrec != ledgerRecords(fileSize) {
@@ -602,5 +648,6 @@ func LoadSidecar(path string, expectedFileSize int64) (*ChunkBitmap, *SidecarMet
 		l.recs[i] = decodeRecord(data[pos+i*ledgerRecordSize:])
 	}
 	meta.Ledger = l
+	meta.Friend = sidecarFriend(data[pos+nrec*ledgerRecordSize:])
 	return bm, meta, nil
 }

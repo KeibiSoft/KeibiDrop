@@ -285,7 +285,7 @@ func (kd *KeibiDrop) handleKnock(fp string, k knockBlob) {
 	// seal a knock, so the saved contact takes them from a session's handshake.
 	name := session.CleanPeerName(k.Name)
 	kind := session.CleanPeerKind(k.Kind)
-	if kd.IsRunning() && kd.connectedPeer() == fp {
+	if kd.IsRunning() && kd.connectedPeer() == fp && !kd.peerLeaving.Load() {
 		// Already in a session with them: a send offer arrives in band.
 		logger.Info("Knock from the connected friend; nothing to do")
 		return

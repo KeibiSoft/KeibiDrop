@@ -13,6 +13,7 @@ import (
 
 	bindings "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
 	"github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
+	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
 	"github.com/KeibiSoft/KeibiDrop/pkg/logic/service"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 	synctracker "github.com/KeibiSoft/KeibiDrop/pkg/sync-tracker"
@@ -49,10 +50,14 @@ const (
 func (kd *KeibiDrop) ScanAndShareSaveDir(ctx context.Context) (int, error) {
 	logger := kd.logger.With("method", "scan-shared-on-start")
 	kd.mu.Lock()
-	sess := kd.session
+	sess, fs := kd.session, kd.FS
 	kd.mu.Unlock()
 	if sess == nil || kd.SyncTracker == nil {
 		return 0, ErrInvalidSession
+	}
+	var folder *filesystem.Dir // the Teleport folder; nil without a mount
+	if fs != nil {
+		folder = fs.Root()
 	}
 
 	root := filepath.Clean(kd.ToSave)
@@ -150,6 +155,11 @@ func (kd *KeibiDrop) ScanAndShareSaveDir(ctx context.Context) (int, error) {
 			}
 			rel = filepath.ToSlash(rel)
 			if service.IsInternalPath(rel) {
+				continue
+			}
+
+			// A copy of another friend's file is no file of this side.
+			if folder != nil && folder.OthersCopy("/"+rel) {
 				continue
 			}
 
@@ -256,7 +266,7 @@ func (kd *KeibiDrop) persistSharedFilesFor(sess *session.Session, files []*synct
 	if len(files) == 0 || sess == nil || kd.sharedStore == nil || kd.dlRegistry == nil {
 		return
 	}
-	tag := kd.dlRegistry.peerTag(sess.ExpectedPeerFingerprint, kd.registryKey)
+	tag := kd.dlRegistry.peerTag(sess.PeerFingerprint(), kd.registryKey)
 	entries := kd.sharedStore.Load()
 	for _, f := range files {
 		entries = append(entries, sharedEntry{
@@ -327,6 +337,6 @@ func (kd *KeibiDrop) BackfillRemoteFilesIntoFS() {
 			Ctim:     fuse.NewTimespec(mtime),
 			Birthtim: fuse.NewTimespec(time.Unix(0, int64(f.CreatedTime))),
 		}
-		_ = root.AddRemoteFileWithBase(kd.logger, f.RelativePath, name, stat, 0)
+		_ = root.AddRemoteFileWithBase(kd.logger, f.RelativePath, name, stat, f.BaseMtimeNs)
 	}
 }

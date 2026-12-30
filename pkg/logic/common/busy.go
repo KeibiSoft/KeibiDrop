@@ -7,6 +7,7 @@
 package common
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -30,9 +31,12 @@ func (e busyError) Error() string {
 func (e busyError) Unwrap() error { return ErrFriendBusy }
 
 // outCall is a connect that waits for a contact's answer: an invite answer, a
-// knock to connect or to send. busy is set when that contact says it is busy.
+// knock to connect or to send. busy is set when that contact says it is busy,
+// or to ErrConnectCancelled when the person here cancels.
 type outCall struct {
-	busy error // under kd.mu
+	busy error              // under kd.mu
+	ctx  context.Context    // done when the call ends or the person cancels
+	stop context.CancelFunc // ends ctx
 }
 
 // beginCall records a call to fp until the returned end runs. The caller
@@ -40,6 +44,7 @@ type outCall struct {
 // comes back at once finds it.
 func (kd *KeibiDrop) beginCall(fp string) (end func()) {
 	c := &outCall{}
+	c.ctx, c.stop = context.WithCancel(context.Background())
 	kd.mu.Lock()
 	if kd.calls == nil {
 		kd.calls = make(map[string]*outCall)
@@ -52,10 +57,34 @@ func (kd *KeibiDrop) beginCall(fp string) (end func()) {
 			delete(kd.calls, fp)
 		}
 		kd.mu.Unlock()
+		c.stop()
 	}
 }
 
-// callBusy returns the busy word's error for the call to fp, or nil.
+// cancelCalls ends the calls of this device for the person who cancels. A
+// connect that has not started yet then does not start (beginConnect).
+func (kd *KeibiDrop) cancelCalls() {
+	kd.mu.Lock()
+	defer kd.mu.Unlock()
+	for _, c := range kd.calls {
+		if c.busy == nil {
+			c.busy = ErrConnectCancelled
+		}
+		c.stop()
+	}
+}
+
+// callContext is the context of the call to fp.
+func (kd *KeibiDrop) callContext(fp string) context.Context {
+	kd.mu.Lock()
+	defer kd.mu.Unlock()
+	if c := kd.calls[fp]; c != nil {
+		return c.ctx
+	}
+	return context.Background()
+}
+
+// callBusy returns why the call to fp ended, or nil.
 func (kd *KeibiDrop) callBusy(fp string) error {
 	kd.mu.Lock()
 	defer kd.mu.Unlock()

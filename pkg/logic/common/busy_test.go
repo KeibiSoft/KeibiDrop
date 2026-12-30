@@ -368,6 +368,27 @@ func TestBusy_WordBeforeTheSlotStartsNoConnect(t *testing.T) {
 	require.Nil(t, p, "a connect started after the busy word")
 }
 
+// A person can cancel before the connect has started, while the answer or the
+// knock is still on its way. The connect started anyway: it only looked at a
+// cancel that came after its own start.
+func TestCancel_BeforeTheConnectStartsNoConnect(t *testing.T) {
+	bob := busyKD(t, newKnockRelay(t), codeBob, "Alice", codeAlice)
+	end := bob.beginCall(codeAlice)
+	bob.session.SetExpectedPeerFingerprint(codeAlice)
+	bob.NotifyDisconnect()
+
+	require.ErrorIs(t, bob.connectToContactNoKnock(codeAlice), ErrConnectCancelled)
+	p, _, err := bob.beginConnect(originUser)
+	if p != nil {
+		bob.endConnect(p, nil)
+	}
+	require.ErrorIs(t, err, ErrConnectCancelled)
+
+	end()
+	defer bob.beginCall(codeAlice)()
+	require.NoError(t, bob.callBusy(codeAlice), "the next call starts clean")
+}
+
 // A connect parked in Accept, which no cancel reaches, ends when the busy word
 // comes, and the call returns the busy error well before its timeout. The
 // deadline that ended the wait is gone before the next connect's Accept.
@@ -430,6 +451,49 @@ func TestBusy_WordEndsAConnectParkedInAccept(t *testing.T) {
 	})
 	dialAndWrite(t, addr, handshakeHello)
 	require.NoError(t, testkit.Within(5*time.Second, "the next connect's Accept", next))
+}
+
+// A cancel or a busy word can come in the moment between the dial and the wait for
+// the friend's connection. The wait then set its own deadline over it and stayed.
+// And a person who cancels during the wait does not hold the slot for its 15 s.
+func TestBoundAccept_ACancelEndsIt(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		t.Run(fmt.Sprintf("just before the accept: %v", before), func(t *testing.T) {
+			ln, _ := newTestInbound(t, sniffWait, maxParkAge)
+			kd := busyKD(t, newKnockRelay(t), codeBob, "Alice", codeAlice)
+			dialed, goOn := make(chan struct{}), make(chan struct{})
+			held := testkit.Go(func() error {
+				return kd.runConnect(originUser, func() error {
+					close(dialed)
+					<-goOn
+					release := kd.boundAccept(ln, time.Hour)
+					defer release()
+					_, err := ln.Accept()
+					return err
+				})
+			})
+			<-dialed
+			if before {
+				kd.NotifyDisconnect()
+				close(goOn)
+			} else {
+				close(goOn)
+				testkit.Eventually(t, 5*time.Second, time.Millisecond, func() bool {
+					ln.mu.Lock()
+					defer ln.mu.Unlock()
+					return !ln.deadline.IsZero()
+				}, "the accept")
+				kd.NotifyDisconnect()
+			}
+			require.NoError(t, testkit.Within(5*time.Second, "the cancelled accept", func() error {
+				require.ErrorIs(t, held(), os.ErrDeadlineExceeded)
+				return nil
+			}))
+			ln.mu.Lock()
+			defer ln.mu.Unlock()
+			require.True(t, ln.deadline.IsZero(), "the listener is free for the next connect")
+		})
+	}
 }
 
 func TestBusy_WordDuringASessionChangesNothing(t *testing.T) {

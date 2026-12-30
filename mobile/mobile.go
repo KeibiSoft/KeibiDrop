@@ -1286,6 +1286,15 @@ func (api *API) InviteCancel(id string) {
 	}
 }
 
+// InviteSetNote keeps who the open invite with that id is for. It stays on this
+// device.
+func (api *API) InviteSetNote(id, note string) error {
+	if api.kd == nil {
+		return fmt.Errorf("not initialized")
+	}
+	return api.kd.InviteSetNote(id, note)
+}
+
 // OpenInvitesJSON returns the open invites this app created, the first to
 // expire in front. EnablePersistentIdentity resumes their wait after a restart.
 func (api *API) OpenInvitesJSON() (string, error) {

@@ -10,7 +10,6 @@ package common
 import (
 	"context"
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
-	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,14 +24,7 @@ import (
 func TestHandleNotifyDisconnectHonorsGraceDelay(t *testing.T) {
 	testkit.Swap(t, grpcDisconnectGraceDelay, 50*time.Millisecond)
 
-	logger := testkit.TestLogger(t)
-	relayURL, _ := url.Parse("https://localhost:9999")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	kd, err := NewKeibiDropWithIP(ctx, logger, false, relayURL, 26720, 26721, "", t.TempDir(), false, false, "::1")
-	require.NoError(t, err, "NewKeibiDropWithIP failed")
-
+	kd := newBareKD()
 	var cancelAt atomic.Int64
 	kd.Cancel = func() { cancelAt.Store(time.Now().UnixNano()) }
 
@@ -45,4 +37,25 @@ func TestHandleNotifyDisconnectHonorsGraceDelay(t *testing.T) {
 	elapsed := time.Unix(0, got).Sub(start)
 	require.GreaterOrEqual(t, elapsed, grpcDisconnectGraceDelay.Load(),
 		"Cancel fired too early (in-flight RPC response would race teardown)")
+}
+
+// The front end ends the session as well when the friend says goodbye, and the
+// next one can start before the grace is over. The late cancel met that one: it
+// stayed connected, and nothing this side changed went out (2026-12-30).
+func TestHandleNotifyDisconnect_EndsOnlyItsOwnSession(t *testing.T) {
+	testkit.Swap(t, grpcDisconnectGraceDelay, 50*time.Millisecond)
+	first, endFirst := context.WithCancel(t.Context())
+	next, endNext := context.WithCancel(t.Context())
+	defer endNext()
+	kd := newBareKD()
+	kd.ctx, kd.Cancel = first, endFirst
+
+	goodbye := testkit.Go(func() error { kd.handleNotifyDisconnect(); return nil })
+	testkit.Eventually(t, 5*time.Second, time.Millisecond, kd.peerLeaving.Load, "the goodbye")
+	kd.mu.Lock()
+	kd.ctx, kd.Cancel = next, endNext
+	kd.mu.Unlock()
+	require.NoError(t, goodbye())
+	require.Error(t, first.Err(), "its own session ends")
+	require.NoError(t, next.Err(), "the next one goes on")
 }

@@ -300,12 +300,6 @@ func (kd *KeibiDrop) getRoomFromRelay(outOfBandFingerPrint string) error {
 		logger.Info("Peer registration carries its protocol and name", "version", peerReg.Version, "caps", peerReg.Caps, "kind", session.CleanPeerKind(peerReg.Kind))
 	}
 
-	// Identity confirmed: emit it. The reactor (the FUSE cache scoper, wired in
-	// setupFilesystem) is decoupled from this verifier.
-	if kd.OnPeerVerified != nil {
-		kd.OnPeerVerified(computedFp)
-	}
-
 	// The default listen port, not the outbound one: nothing listens on that.
 	if !config.ValidPeerPort(peerReg.Listen.Port) {
 		logger.Warn("Peer listen port is out of range, using the default", "provided-port", peerReg.Listen.Port, "default-to", config.InboundPort)
@@ -430,6 +424,10 @@ func retargetPendingAdd(add, ren *bindings.NotifyRequest) {
 	}
 }
 
+// notifyRetryWait is the longest pause before a change that met a link that is
+// down goes out again. A reconnect ends the pause at once.
+var notifyRetryWait = seam.New(time.Second)
+
 // isDebouncedNotify reports whether a notify type is per-path debounced (ADD_FILE/EDIT_FILE).
 // Everything else is sent immediately and is what pendingNotifies tracks.
 func isDebouncedNotify(t bindings.NotifyType) bool {
@@ -494,6 +492,7 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 		fs = filesystem.NewFS(logger)
 		kd.wireFS(fs)
 		kd.publishFS(fs)
+		kd.scopeTeleportToFriend(fs) // finishConnect found no folder yet
 	}
 
 	// Set collab sync options.
@@ -510,17 +509,12 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 	kd.mu.Lock()
 	sess := kd.session
 	kd.mu.Unlock()
-	if sess != nil && sess.OwnFingerprint != "" && sess.ExpectedPeerFingerprint != "" {
-		fs.SetTieBreakPeerWins(sess.ExpectedPeerFingerprint > sess.OwnFingerprint)
+	friend := ""
+	if sess != nil {
+		friend = sess.PeerFingerprint()
 	}
-
-	// The handshake emits OnPeerVerified; the FUSE cache reacts by scoping to that peer. A
-	// different peer drops the prior cache (no cross-peer leak); the same peer reconnecting or
-	// resuming keeps it (no re-fetch).
-	kd.OnPeerVerified = func(fp string) {
-		if kd.FS != nil {
-			kd.FS.EnsurePeerScope(fp)
-		}
+	if sess != nil && sess.OwnFingerprint != "" && sess.PeerFingerprint() != "" {
+		fs.SetTieBreakPeerWins(sess.PeerFingerprint() > sess.OwnFingerprint)
 	}
 
 	// Notification worker with per-path debounce and batching. Without debounce, a multi-write
@@ -532,12 +526,31 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 	// locals: a reconnect runs setupFilesystem again, and a worker that reads
 	// the kd fields would race the next session's setup and outlive its own.
 	notifyCh := make(chan *bindings.NotifyRequest, 16384)
+	workerDone := make(chan struct{})
 	kd.mu.Lock()
-	kd.notifyCh = notifyCh
+	kd.notifyCh, kd.notifyDone = notifyCh, workerDone
 	ctx := kd.ctx
 	kd.mu.Unlock()
 	var batchSeq atomic.Uint64
+	// keepQueued keeps the changes still in the queue at the end of the session
+	// for the next one with this friend.
+	keepQueued := func() {
+		for {
+			select {
+			case req, ok := <-notifyCh:
+				if !ok {
+					return
+				}
+				if req.Type != cancelPendingSentinel && !skipPeerSync(req.Path) {
+					kd.keepForFriend(friend, req)
+				}
+			default:
+				return
+			}
+		}
+	}
 	go func() {
+		defer close(workerDone)
 		// Per-path debounce state.
 		type pendingNotify struct {
 			req      *bindings.NotifyRequest
@@ -555,17 +568,24 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 		ticker := time.NewTicker(100 * time.Millisecond) // check deadlines
 		defer ticker.Stop()
 
-		flush := func(batch []*bindings.NotifyRequest) {
+		// After a send met a link that is down, the next one waits for the lanes
+		// to change, or for notifyRetryWait.
+		var downGen uint64
+		var retryAt time.Time
+		linkDown := func() bool { return kd.laneGen.Load() == downGen && time.Now().Before(retryAt) }
+
+		// flush sends a batch. It returns what the link did not carry.
+		flush := func(batch []*bindings.NotifyRequest) (left []*bindings.NotifyRequest) {
 			if len(batch) == 0 {
-				return
+				return nil
 			}
-			// This batch is leaving the worker's hands: clear its immediate REMOVE/RENAME
-			// events from pendingNotifies on every return path so the counter can't leak.
-			defer kd.pendingNotifies.Add(-countImmediateNotifies(batch))
+			// What left the worker's hands clears its immediate REMOVE/RENAME events
+			// from pendingNotifies on every return path so the counter can't leak.
+			defer func() { kd.pendingNotifies.Add(-countImmediateNotifies(batch[:len(batch)-len(left)])) }()
 			// Send nothing during teardown: the conns are dying and the next session's
 			// setup rewrites the fields a send would read. The deferred balance still runs.
 			if ctx.Err() != nil {
-				return
+				return batch
 			}
 			// Snapshot the session under kd.mu: teardown rewrites kd.session concurrently and
 			// this worker never took kd.mu, so a bare read would race. The RPCs below route
@@ -574,8 +594,9 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 			s := kd.session
 			kd.mu.Unlock()
 			if s == nil || s.GRPCClient == nil {
-				return
+				return batch
 			}
+			gen := kd.laneGen.Load()
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			_, err := kd.sendBatchNotify(ctx, &bindings.BatchNotifyRequest{
 				Notifications: batch,
@@ -595,7 +616,7 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 						}
 					}
 					if len(refused) == 0 {
-						return
+						return nil
 					}
 					kd.peerRefusedWrites.Add(uint64(len(refused)))
 					logger.Warn("Peer refused local changes: its share is read-only",
@@ -603,18 +624,63 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 					if kd.OnEvent != nil {
 						kd.OnEvent("peer_refused_write:" + refused[0])
 					}
-					return
+					return nil
 				}
-				logger.Error("BatchNotify failed, falling back to individual", "count", len(batch), "error", err)
-				for _, req := range batch {
-					ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
-					_, _ = kd.sendNotify(ctx2, req)
-					cancel2()
+				// One by one, up to the first that meets a link that is down. A
+				// batch that only took too long can still get through this way.
+				sent := 0
+				if !isLaneFailure(err) || status.Code(err) == codes.DeadlineExceeded {
+					logger.Error("BatchNotify failed, falling back to individual", "count", len(batch), "error", err)
+					for ; sent < len(batch); sent++ {
+						ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+						_, err := kd.sendNotify(ctx2, batch[sent])
+						cancel2()
+						if err != nil && isLaneFailure(err) {
+							break
+						}
+					}
 				}
+				left = batch[sent:]
+				if len(left) > 0 {
+					if retryAt.IsZero() {
+						logger.Info("The link is down: changes wait for it", "count", len(left), "error", err)
+					}
+					downGen, retryAt = gen, time.Now().Add(notifyRetryWait.Load())
+				}
+			}
+			if len(left) == 0 {
+				retryAt = time.Time{}
 			}
 			// What went out is what the friend heard; a friend that restarts
 			// during the session hears it again (friend_restart.go).
-			kd.noteSentLocalChanges(batch)
+			kd.noteSentLocalChanges(batch[:len(batch)-len(left)])
+			return left
+		}
+
+		// keep takes back what the link did not carry, for the next flush. A
+		// newer change of the same path takes its place.
+		keep := func(left []*bindings.NotifyRequest) {
+			for _, req := range left {
+				if isDebouncedNotify(req.Type) {
+					pending[req.Path] = &pendingNotify{req: req, deadline: time.Now()}
+				} else {
+					immediate = append(immediate, req)
+				}
+			}
+		}
+
+		// leave ends the worker with the session. What did not go out is offered
+		// at the next session with this friend: a file saved in the moment the
+		// friend left never reached it (2026-12-30).
+		leave := func() {
+			kd.pendingNotifies.Add(-countImmediateNotifies(immediate))
+			for _, p := range pending {
+				kd.keepForFriend(friend, p.req)
+			}
+			for _, req := range immediate {
+				kd.keepForFriend(friend, req)
+			}
+			keepQueued()
 		}
 
 		for {
@@ -623,15 +689,13 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 			// bounds the post-cancel work to one iteration.
 			select {
 			case <-ctx.Done():
-				kd.pendingNotifies.Add(-countImmediateNotifies(immediate))
+				leave()
 				return
 			default:
 			}
 			select {
 			case <-ctx.Done():
-				// Session teardown: send nothing, balance the immediate-event
-				// counter, and die. A reconnect re-announces shared files.
-				kd.pendingNotifies.Add(-countImmediateNotifies(immediate))
+				leave()
 				return
 			case req, ok := <-notifyCh:
 				if !ok {
@@ -736,13 +800,17 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 				}
 
 				// Flush immediate notifications if enough accumulated.
-				if len(immediate) >= 32 {
-					flush(immediate)
-					immediate = immediate[:0]
+				if len(immediate) >= 32 && !linkDown() {
+					batch := immediate
+					immediate = make([]*bindings.NotifyRequest, 0, 64)
 					clear(unsentDirs)
+					keep(flush(batch))
 				}
 
 			case <-ticker.C:
+				if linkDown() {
+					continue
+				}
 				// Check for expired debounce deadlines.
 				now := time.Now()
 				ready := make([]*bindings.NotifyRequest, 0, 16)
@@ -772,7 +840,7 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 					immediate = immediate[:0]
 					clear(unsentDirs)
 				}
-				flush(ready)
+				keep(flush(ready))
 			}
 		}
 	}()
@@ -793,6 +861,9 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 				kd.noteWhileAway(event)
 			}
 			return
+		}
+		if event.Action == types.AddFile || event.Action == types.EditFile || event.Action == types.RenameFile {
+			kd.teleportSent.name(event.Path)
 		}
 
 		req := &bindings.NotifyRequest{
@@ -839,6 +910,9 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 		default:
 			logger.Warn("Notification queue full, dropping", "path", event.Path)
 		}
+		if ctx.Err() != nil {
+			keepQueued() // the session ended meanwhile, and its worker with it
+		}
 	}
 
 	fs.OpenStreamProvider = kd.openStreamProvider
@@ -857,7 +931,15 @@ func (kd *KeibiDrop) setupFilesystem(logger *slog.Logger, ready chan struct{}) e
 // wireFS gives a new FS the session's callbacks, at mount and at a setup that
 // finds none.
 func (kd *KeibiDrop) wireFS(fs *filesystem.FS) {
-	fs.OnRootReady = kd.BackfillRemoteFilesIntoFS // Announces that beat the mount sit in the tracker.
+	fs.OnRootReady = func() {
+		kd.mu.Lock()
+		s := kd.session
+		kd.mu.Unlock()
+		if s != nil {
+			kd.restoreAwayEdits(s.PeerFingerprint())
+		}
+		kd.BackfillRemoteFilesIntoFS() // Announces that beat the mount sit in the tracker.
+	}
 	fs.OnSlowFetch = kd.noteSlowFetch
 	fs.LinkRTT = kd.linkRTT
 	fs.OnLowDisk = kd.noteLowDisk
@@ -1018,6 +1100,11 @@ const (
 // flushes before we cancel the context. Must run in a goroutine separate from the gRPC handler,
 // which is still writing the response when this runs.
 func (kd *KeibiDrop) handleNotifyDisconnect() {
+	// This session's cancel: the front end can end it first and start the next one
+	// before the grace window is over.
+	kd.mu.Lock()
+	cancel := kd.Cancel
+	kd.mu.Unlock()
 	kd.peerSaidGoodbye.Store(true)
 	kd.peerLeaving.Store(true)
 	if kd.FS != nil {
@@ -1028,7 +1115,7 @@ func (kd *KeibiDrop) handleNotifyDisconnect() {
 		kd.FS.CancelInFlight()
 	}
 	time.Sleep(grpcDisconnectGraceDelay.Load())
-	kd.cancelContext()
+	kd.endSession(cancel)
 }
 
 // kdServerKeepalive is the keepalive of both gRPC servers. The inbound server
@@ -1104,6 +1191,8 @@ func (kd *KeibiDrop) startGRPCServer() error {
 		OnSharedFileRead: kd.KickShareCheck,
 		// What the handlers may pack for the peer.
 		PeerCodec: kd.CodecPolicy,
+		// Whose files the friend may ask for by name.
+		OthersOnly: kd.offeredOnlyElsewhere,
 	}
 	// Re-wire the FUSE tree here: a reconnect rebuilds KDSvc but the post-mount wiring in
 	// Run() is not re-run, so without this a reconnected FUSE peer would never show

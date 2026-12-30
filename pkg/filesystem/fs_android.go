@@ -73,7 +73,14 @@ func (fs *FS) CancelInFlight() {}
 
 // EnsurePeerScope is a no-op on Android: there is no FUSE file cache to
 // scope to a peer.
-func (fs *FS) EnsurePeerScope(_ string) {}
+func (fs *FS) EnsurePeerScope(_ string, _ FriendTag) string { return "" }
+
+// Android has no mount, so no copies of a friend's files and no edits of them.
+func (d *Dir) OthersCopy(_ string) bool                    { return false }
+func (d *Dir) MakeRoom(_ string) error                     { return nil }
+func (d *Dir) FriendAnnounced(_ string) bool               { return false }
+func (d *Dir) MarkEditedHere(_ string, _ int64)            {}
+func (d *Dir) LocalAuthority(_ string) (known, local bool) { return false, false }
 
 // OpenShared behaves like plain os.OpenFile on Android: the Windows
 // delete-sharing concern it guards against does not apply here.

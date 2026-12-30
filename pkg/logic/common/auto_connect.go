@@ -137,7 +137,22 @@ func (kd *KeibiDrop) watchdogDial(fp string) error {
 		return err
 	}
 	kd.watchdogKnock(fp)
-	return kd.connect(originWatchdog)
+	return kd.noRoomYet(fp, kd.connect(originWatchdog))
+}
+
+// errOnlineNoRoom ends a dial to a friend that is online and has no room for
+// this device: it is connected with someone else and can be free at any moment.
+var errOnlineNoRoom = errors.New("the friend is online and has no room for this device yet")
+
+// noRoomYet marks the error of a dial that found no room with errOnlineNoRoom
+// when the relay sees the friend online.
+func (kd *KeibiDrop) noRoomYet(fp string, err error) error {
+	if errors.Is(err, ErrPeerNotOnRelay) {
+		if present, _ := kd.contactPresent(fp); present {
+			return fmt.Errorf("%w: %w", errOnlineNoRoom, err)
+		}
+	}
+	return err
 }
 
 // watchdogKnock knocks an own device before the loop's dial, as quick-connect
@@ -196,8 +211,9 @@ func (kd *KeibiDrop) reconnectBusy() bool {
 	}
 }
 
-// autoConnectLoop keeps one contact connected: dial with exponential backoff,
-// then sit idle while the session runs. Transient drops belong to the
+// autoConnectLoop keeps one contact connected: dial with exponential backoff, or
+// soon again when the friend is only busy (errOnlineNoRoom), then sit idle while
+// the session runs. Transient drops belong to the
 // ReconnectManager; the loop re-dials only after the session has been down a
 // full rearm grace with no reconnect in progress (reconnect gave up). A peer
 // that said goodbye leaves no reconnect to defer to, so the loop redials on
@@ -305,6 +321,11 @@ func (kd *KeibiDrop) autoConnectLoop(ctx context.Context, tun autoConnectTuning,
 					continue
 				}
 				deferred = false
+				if errors.Is(err, errOnlineNoRoom) {
+					// Doubled, the pause was 80 s when the friend was free again
+					// and wanted to connect (2026-12-28).
+					backoff = tun.initialBackoff
+				}
 				logger.Warn("Auto-connect attempt failed", "error", err, "retry_in", backoff)
 				if !sleepCtx(ctx, backoff) {
 					return

@@ -23,6 +23,7 @@ import (
 	"github.com/KeibiSoft/KeibiDrop/pkg/codec"
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
+	"github.com/KeibiSoft/KeibiDrop/pkg/identity"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 	synctracker "github.com/KeibiSoft/KeibiDrop/pkg/sync-tracker"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
@@ -104,13 +105,10 @@ func (kd *KeibiDrop) AddFile(path string) error {
 
 	kd.SyncTracker.LocalFilesMu.Lock()
 	defer kd.SyncTracker.LocalFilesMu.Unlock()
-	var offered uint64 // the version the friend was offered, 0 for a first add
-	if prev, ok := kd.SyncTracker.LocalFiles[name]; ok && prev != nil {
-		offered = prev.LastEditTime
-	}
-	kd.SyncTracker.LocalFiles[name] = file // upsert: allows retry after failed notification
+	req := addFileNotify(name, finfo, file.LastEditTime)
+	kd.trackAddLocked(file, req) // upsert: allows retry after failed notification
 
-	_, err = kd.sendNotify(context.Background(), addNotifyFor(offered, file, finfo))
+	_, err = kd.sendNotify(context.Background(), req)
 	if err != nil {
 		logger.Error("Failed to notify peer", "error", err)
 		return err
@@ -120,7 +118,7 @@ func (kd *KeibiDrop) AddFile(path string) error {
 	kd.seedShareWatch(file)
 
 	if kd.sharedStore != nil && kd.dlRegistry != nil {
-		tag := kd.dlRegistry.peerTag(sess.ExpectedPeerFingerprint, kd.registryKey)
+		tag := kd.dlRegistry.peerTag(sess.PeerFingerprint(), kd.registryKey)
 		kd.persistSharedFile(tag, file)
 	}
 
@@ -129,15 +127,20 @@ func (kd *KeibiDrop) AddFile(path string) error {
 	return nil
 }
 
-// addNotifyFor is AddFile's announce; offered is the version the friend saw, 0
-// for a first add. A re-add of a changed file declares offered as its base, so
-// a friend's newer edit stays as a conflict copy.
-func addNotifyFor(offered uint64, file *synctracker.File, finfo os.FileInfo) *bindings.NotifyRequest {
-	req := addFileNotify(file.RelativePath, finfo, file.LastEditTime)
-	if offered != 0 && offered != file.LastEditTime {
-		req.BaseMtimeNs = int64(offered) // #nosec G115 -- Unix nanoseconds fit int64
+// trackAddLocked tracks file as shared and gives its announce the base it
+// started from: the version offered or pulled before under the name, so a
+// friend's newer edit stays as a conflict copy, or -1 for a first add. This side
+// never looked at a file the friend may have there, and the friend's own
+// IMG_0001.JPG was overwritten by a newer one (2026-12-29). The same version
+// again declares nothing. LocalFilesMu is held.
+func (kd *KeibiDrop) trackAddLocked(file *synctracker.File, req *bindings.NotifyRequest) {
+	switch prev := kd.SyncTracker.LocalFiles[file.RelativePath]; {
+	case prev == nil:
+		req.BaseMtimeNs = -1
+	case prev.LastEditTime != file.LastEditTime:
+		req.BaseMtimeNs = int64(prev.LastEditTime) // #nosec G115 -- Unix nanoseconds fit int64
 	}
-	return req
+	kd.SyncTracker.LocalFiles[file.RelativePath] = file
 }
 
 func (kd *KeibiDrop) persistSharedFile(tag [16]byte, file *synctracker.File) {
@@ -193,7 +196,7 @@ func (kd *KeibiDrop) AddFileAs(localPath string, remoteName string) error {
 	}
 
 	kd.SyncTracker.LocalFilesMu.Lock()
-	kd.SyncTracker.LocalFiles[remoteName] = file
+	kd.trackAddLocked(file, req)
 	kd.SyncTracker.LocalFilesMu.Unlock()
 
 	// The announce runs outside the lock: readers of the list must not wait
@@ -242,8 +245,8 @@ func (kd *KeibiDrop) AddFilesAs(items []LocalAs) (int, error) {
 	}
 
 	kd.SyncTracker.LocalFilesMu.Lock()
-	for _, f := range files {
-		kd.SyncTracker.LocalFiles[f.RelativePath] = f
+	for i, f := range files {
+		kd.trackAddLocked(f, reqs[i])
 	}
 	kd.SyncTracker.LocalFilesMu.Unlock()
 
@@ -478,7 +481,7 @@ func (kd *KeibiDrop) pullFile(remoteName, localPath string) error {
 		kd.activeBitmaps[remoteName] = bitmap
 		kd.activeDownloadsMu.Unlock()
 		if kd.dlRegistry != nil {
-			tag := kd.dlRegistry.peerTag(sess.ExpectedPeerFingerprint, kd.registryKey)
+			tag := kd.dlRegistry.peerTag(sess.PeerFingerprint(), kd.registryKey)
 			kd.dlRegistry.Register(bitmapPath, tag)
 		}
 		if kd.HealthMonitor != nil {
@@ -954,7 +957,7 @@ func (kd *KeibiDrop) GetPeerFingerprint() (string, error) {
 		return "", ErrNilPointer
 	}
 
-	return kd.session.ExpectedPeerFingerprint, nil
+	return kd.session.PeerFingerprint(), nil
 }
 
 // SetPeerDirectAddress parses a direct LAN peer address (e.g. "fe80::1%eth0:26431"),
@@ -1005,13 +1008,13 @@ func (kd *KeibiDrop) CancelPendingConnect() {
 const waitingForPeerCode = "Waiting for your friend's code: add it here or open their invite"
 
 func (kd *KeibiDrop) waitForPeerFingerprint() error {
-	if kd.session.ExpectedPeerFingerprint == "" {
+	if kd.session.PeerFingerprint() == "" {
 		// Tell the person why the connect waits: the friend's code is missing.
 		kd.emitConnectStatus(waitingForPeerCode)
 		kd.logger.Info("Waiting for the friend's code: add it on this side, open their invite, or pick them from LAN discovery")
 	}
 	for elapsed := 0; elapsed < Timeout; elapsed++ {
-		if kd.session.ExpectedPeerFingerprint != "" {
+		if kd.session.PeerFingerprint() != "" {
 			return nil
 		}
 		if kd.connectAbortRequested() {
@@ -1042,7 +1045,7 @@ func (kd *KeibiDrop) finishConnect(logger *slog.Logger) error {
 	// Every peer that completes a handshake here is 0.5.0 or newer (an older
 	// build is refused with session.ErrPeerTooOld), and those builds keep
 	// posting presence after a disconnect. See presenceReliable.
-	kd.presenceReliable.Store(kd.session.ExpectedPeerFingerprint, true)
+	kd.presenceReliable.Store(kd.session.PeerFingerprint(), true)
 
 	// What the handlers may pack for this peer, from the caps the handshake
 	// learned. It runs before Start builds the handlers that read it.
@@ -1051,6 +1054,13 @@ func (kd *KeibiDrop) finishConnect(logger *slog.Logger) error {
 	// The saved contact takes the name and kind of this handshake, before the
 	// session reads as running.
 	kd.refreshContactName(logger)
+
+	// Before the friend's first message: its files must not meet another
+	// friend's view.
+	kd.mu.Lock()
+	fs := kd.FS
+	kd.mu.Unlock()
+	kd.scopeTeleportToFriend(fs)
 
 	kd.Start()
 
@@ -1162,7 +1172,7 @@ func (kd *KeibiDrop) joinRoom() error {
 		kd.mu.Unlock()
 		var relayErr error
 		for attempt := 0; attempt <= relayMaxRetries; attempt++ {
-			relayErr = kd.getRoomFromRelay(kd.session.ExpectedPeerFingerprint)
+			relayErr = kd.getRoomFromRelay(kd.session.PeerFingerprint())
 			if relayErr == nil {
 				break
 			}
@@ -1354,7 +1364,7 @@ func (kd *KeibiDrop) joinAfterKeyExchange(logger *slog.Logger) error {
 					return ErrListenerNotOpen
 				}
 
-				_ = ln.(deadlineListener).SetDeadline(time.Now().Add(15 * time.Second))
+				release := kd.boundAccept(ln.(deadlineListener), 15*time.Second)
 				// Same junk-connection tolerance as the create side: a relay
 				// probe or a scanner must not kill the return leg.
 				var inConn net.Conn
@@ -1369,7 +1379,7 @@ func (kd *KeibiDrop) joinAfterKeyExchange(logger *slog.Logger) error {
 							// The creator's flight named no cipher: a verified
 							// peer we cannot read, so no bridge round would
 							// help.
-							_ = ln.(deadlineListener).SetDeadline(time.Time{})
+							release()
 							kd.dropOutboundConn()
 							kd.session.ResetOutboundCrypto()
 							return hsErr
@@ -1379,8 +1389,13 @@ func (kd *KeibiDrop) joinAfterKeyExchange(logger *slog.Logger) error {
 					}
 					break
 				}
-				_ = ln.(deadlineListener).SetDeadline(time.Time{})
+				release()
 
+				if acceptErr != nil && kd.connectAbortRequested() {
+					kd.dropOutboundConn()
+					kd.session.ResetOutboundCrypto()
+					return ErrConnectCancelled
+				}
 				if acceptErr != nil {
 					logger.Warn("Inbound accept failed", "error", acceptErr)
 					kd.noteEmptyAcceptWindow() // nothing reached us here; skip the wait next time
@@ -1488,7 +1503,7 @@ func (kd *KeibiDrop) connect(o connectOrigin) error {
 		return ErrNilPointer
 	}
 	ownFP := kd.session.OwnFingerprint
-	peerFP := kd.session.ExpectedPeerFingerprint
+	peerFP := kd.session.PeerFingerprint()
 	if peerFP == "" {
 		return ErrEmptyFingerprint
 	}
@@ -1594,7 +1609,7 @@ func (kd *KeibiDrop) beginConnect(o connectOrigin) (p *inflightConnect, joined b
 		cur := kd.inflight
 		want := ""
 		if kd.session != nil {
-			want = kd.session.ExpectedPeerFingerprint
+			want = kd.session.PeerFingerprint()
 		}
 		if cur == nil {
 			// Under kd.mu with onBusyWord: a busy word lands before this
@@ -1650,7 +1665,8 @@ func (kd *KeibiDrop) beginConnect(o connectOrigin) (p *inflightConnect, joined b
 }
 
 // supersedeLinklessSession ends a session that is still marked running but
-// has no link: its reconnect is retrying, waiting for the peer, or gave up.
+// has no link: its reconnect is retrying, waiting for the peer, or gave up. One
+// whose friend said goodbye ends by itself in a moment, and it waits for that.
 // Before, a person's connect in that window answered "already running" until
 // the retry budget ran out, and a browser tab reloaded mid-reconnect could not
 // pair again without a disconnect first (KeibiDropWeb issue 67). It runs
@@ -1667,20 +1683,26 @@ func (kd *KeibiDrop) supersedeLinklessSession() {
 	hasFS := kd.FS != nil
 	want := ""
 	if kd.session != nil {
-		want = kd.session.ExpectedPeerFingerprint
+		want = kd.session.PeerFingerprint()
 	}
 	kd.mu.Unlock()
-	if rm == nil || rm.State() == session.ReconnectStateConnected {
+	switch {
+	case kd.peerLeaving.Load():
+		for end := time.Now().Add(connectTeardownWait); kd.running.Load() && time.Now().Before(end); {
+			time.Sleep(10 * time.Millisecond)
+		}
+	case rm == nil || rm.State() == session.ReconnectStateConnected:
 		return
+	default:
+		kd.logger.With("method", "connect").Info("Connect supersedes a session with no link",
+			"reconnect_state", rm.State().String())
+		if hasFS {
+			_ = kd.UnmountFilesystem()
+		}
+		kd.Stop()
 	}
-	kd.logger.With("method", "connect").Info("Connect supersedes a session with no link",
-		"reconnect_state", rm.State().String())
-	if hasFS {
-		_ = kd.UnmountFilesystem()
-	}
-	kd.Stop()
 	kd.mu.Lock()
-	if kd.session != nil && want != "" && kd.session.ExpectedPeerFingerprint == "" {
+	if kd.session != nil && want != "" && kd.session.PeerFingerprint() == "" {
 		kd.session.SetExpectedPeerFingerprint(want)
 	}
 	kd.mu.Unlock()
@@ -1745,6 +1767,31 @@ func (kd *KeibiDrop) endConnectInFlight() {
 	}
 	if dl != nil {
 		_ = dl.SetDeadline(time.Time{})
+	}
+}
+
+// boundAccept gives the Accept that follows its time, and ends it when the
+// connect in flight is cancelled, also when that happened just before: this
+// deadline took the place of the one a busy word had set, and the join waited for
+// good (CI, 2026-12-30). release ends the watch and clears the deadline.
+func (kd *KeibiDrop) boundAccept(ln deadlineListener, limit time.Duration) (release func()) {
+	_ = ln.SetDeadline(time.Now().Add(limit))
+	abort := context.Background()
+	kd.mu.Lock()
+	if kd.inflight != nil {
+		abort = kd.inflight.abortCtx
+	}
+	kd.mu.Unlock()
+	ended := make(chan struct{})
+	stop := context.AfterFunc(abort, func() {
+		_ = ln.SetDeadline(time.Now())
+		close(ended)
+	})
+	return func() {
+		if !stop() {
+			<-ended
+		}
+		_ = ln.SetDeadline(time.Time{})
 	}
 }
 
@@ -1942,7 +1989,7 @@ func (kd *KeibiDrop) createRendezvousRound(logger *slog.Logger, round int) (bool
 	}
 	bridgeLeg := &bridgeLegHolder{}
 	if kd.BridgeAddr != "" {
-		if park, skipReason := kd.shouldParkBridgeLeg(kd.session.ExpectedPeerFingerprint); park {
+		if park, skipReason := kd.shouldParkBridgeLeg(kd.session.PeerFingerprint()); park {
 			go kd.watchBridgeLeg(logger, bridgeLeg, kd.takeParkedBridgeIn(), roundWait, arrivals)
 			legs++
 		} else {
@@ -2271,7 +2318,9 @@ func (kd *KeibiDrop) NotifyDisconnect() {
 	logger := kd.logger.With("method", "notify-disconnect")
 	// A create or join that is still waiting for its peer has no session yet, so
 	// kd.Stop returns early and cannot reach it. The polling waits watch this
-	// flag; abortConnect ends the ones parked on a socket or a timer.
+	// flag; abortConnect ends the ones parked on a socket or a timer, and
+	// cancelCalls the ones whose answer or knock is still on its way.
+	kd.cancelCalls()
 	kd.connectAborted.Store(true)
 	kd.abortConnect()
 	if kd.session == nil || kd.session.GRPCClient == nil {
@@ -2315,9 +2364,17 @@ func (kd *KeibiDrop) MountFilesystem(toMount string, toSave string, isSecond boo
 	return nil
 }
 
+// UnmountFilesystem ends the session's use of the Teleport folder. Every front
+// end calls it on a disconnect, whoever ended the session, and on the way out.
+// The folder stays mounted and keeps the friend's files and the files programs
+// have open, as it does when only the friend leaves (handleNotifyDisconnect):
+// the same friend goes on where it was, and a session with another friend clears
+// them first (scopeTeleportToFriend). Run unmounts when the app exits. The
+// desktop app used to clear them on each disconnect: a program that kept a file
+// open read zeros, and what it wrote reached nobody (2026-12-28).
 func (kd *KeibiDrop) UnmountFilesystem() error {
 	logger := kd.logger.With("method", "unmonut-filesystem")
-	logger.Info("Unmounting virtual filesystem")
+	logger.Info("Ending the session's use of the virtual filesystem")
 
 	kd.StopConnectionResilience()
 
@@ -2333,8 +2390,65 @@ func (kd *KeibiDrop) UnmountFilesystem() error {
 		kd.KDSvc.SetFS(nil)
 	}
 
-	fs.ClearFiles()
+	fs.CancelInFlight()
 
 	logger.Info("Success")
 	return nil
+}
+
+// scopeTeleportToFriend makes the Teleport folder the friend's of this session:
+// the same friend's files stay, another friend's go, on this side the creator or
+// the joiner. A friend with a fixed identity marks its copies on disk, so another
+// friend's session leaves them alone after a restart as well. Nil fs is a device
+// without the folder.
+func (kd *KeibiDrop) scopeTeleportToFriend(fs *filesystem.FS) {
+	kd.mu.Lock()
+	s := kd.session
+	kd.mu.Unlock()
+	if fs == nil || s == nil {
+		return
+	}
+	fp := s.PeerFingerprint()
+	var tag filesystem.FriendTag
+	if s.PeerIsPersistent {
+		tag, _ = kd.teleportOfferTag(fp)
+	}
+	kd.teleportSent.forgetNames()
+	left := fs.EnsurePeerScope(fp, tag)
+	kd.restoreAwayEdits(fp)
+	now := folderFriend{name: kd.peerDisplayName(fp), comesBack: s.PeerIsPersistent}
+	kd.mu.Lock()
+	before := kd.teleportFriend
+	kd.teleportFriend = now
+	kd.mu.Unlock()
+	if left == "" {
+		return
+	}
+	kd.logger.Info("Teleport shows another friend's files from now on", "friend", identity.ShortCode(fp), "before", identity.ShortCode(left))
+	kd.emitEvent("teleport_switched:" + teleportSwitchedText(now, before))
+}
+
+// folderFriend is a friend whose files Teleport shows. One without a fixed
+// identity, such as a browser, comes as somebody new every time.
+type folderFriend struct {
+	name      string
+	comesBack bool
+}
+
+// TeleportFriend names the friend whose files Teleport shows, connected or not;
+// "" before the first session.
+func (kd *KeibiDrop) TeleportFriend() string {
+	kd.mu.Lock()
+	defer kd.mu.Unlock()
+	return kd.teleportFriend.name
+}
+
+// teleportSwitchedText tells the person why files went from the folder, and when
+// they come back. Every front end shows it as it is.
+func teleportSwitchedText(now, before folderFriend) string {
+	text := "Teleport now shows " + now.name + "'s files."
+	if before.comesBack {
+		text += " " + before.name + "'s come back when you connect with " + before.name + "."
+	}
+	return text
 }

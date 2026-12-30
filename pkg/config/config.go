@@ -10,8 +10,11 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/KeibiSoft/KeibiDrop/pkg/identity"
 )
 
 // Config holds all user-configurable settings.
@@ -54,6 +57,9 @@ type Config struct {
 	// on by default, and the governor decides when packing pays. Off advertises
 	// no codec and sends raw frames, and still reads packed ones.
 	Compression bool `toml:"compression"`
+	// Local keeps pairing and sessions on the local network, with no relay. It
+	// holds for one run, so the environment sets it and the file never has it.
+	Local bool `toml:"-"`
 }
 
 // DefaultInboxPath is where a friend's send lands when nothing else is set:
@@ -139,18 +145,29 @@ func ConfigPath() string {
 	return filepath.Join(ConfigDir(), "config.toml")
 }
 
-// Load reads the config file, if present, and applies environment variable overrides.
-// A missing config file is not an error; defaults apply.
-func Load() (Config, error) {
+// fromFile is what the config file says over the defaults, without the
+// environment. A missing file is not an error.
+func fromFile() (Config, error) {
 	cfg := DefaultConfig()
-
 	path := ConfigPath()
-	if _, err := os.Stat(path); err == nil {
-		if _, err := toml.DecodeFile(path, &cfg); err != nil {
-			return cfg, fmt.Errorf("parse %s: %w", path, err)
-		}
-		home, _ := os.UserHomeDir()
-		cfg.MountPath = savedMountPath(runtime.GOOS, cfg.MountPath, home)
+	if _, err := os.Stat(path); err != nil {
+		return cfg, nil //nolint:nilerr // no file: the defaults apply
+	}
+	if _, err := toml.DecodeFile(path, &cfg); err != nil {
+		return DefaultConfig(), fmt.Errorf("parse %s: %w", path, err)
+	}
+	home, _ := os.UserHomeDir()
+	cfg.MountPath = savedMountPath(runtime.GOOS, cfg.MountPath, home)
+	return cfg, nil
+}
+
+// Load reads the config file, if present, and applies environment variable overrides.
+// A missing config file is not an error; defaults apply. To change a setting,
+// call Update: what Load returns is for this run.
+func Load() (Config, error) {
+	cfg, err := fromFile()
+	if err != nil {
+		return cfg, err
 	}
 
 	// Overrides accept the KEIBIDROP_ prefix (Rust UI, CLI) and the KD_ prefix (kd daemon).
@@ -325,11 +342,32 @@ no_fuse = %v
 	return os.WriteFile(path, []byte(content), 0600) // #nosec G306
 }
 
-// Save writes the config to the standard path (~/.config/keibidrop/config.toml).
-func Save(cfg Config) error {
-	path := ConfigPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil { // #nosec G301
+// updateMu makes one change at a time: the app saves from several threads.
+var updateMu sync.Mutex
+
+// Update changes the config file: change gets what the file says, and the result
+// is saved. It is the only way to save a setting. The environment stays out,
+// because it holds for one run: each setter used to save what Load gave it, so a
+// start with KD_INCOGNITO=1 was saved for good with the next setting. When change
+// returns an error, and when the file cannot be parsed, the file stays as it is.
+func Update(change func(*Config) error) error {
+	updateMu.Lock()
+	defer updateMu.Unlock()
+	cfg, err := fromFile()
+	if err != nil {
+		return fmt.Errorf("the settings file cannot be read, so nothing was saved: %w", err)
+	}
+	if err := change(&cfg); err != nil {
 		return err
+	}
+	return save(cfg)
+}
+
+// save writes every setting to the config file, in one step.
+func save(cfg Config) error {
+	path := ConfigPath()
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target // a file kept elsewhere stays there
 	}
 	content := fmt.Sprintf(`# KeibiDrop configuration
 # https://keibidrop.com
@@ -460,13 +498,25 @@ stun = %q
 # KD_COMPRESSION=off or KEIBIDROP_COMPRESSION=off; KD_COMPRESSION_BUDGET sets
 # the cores it may use.
 compression = %v
+
+# Send what a program writes in Teleport to the friend at once, in the
+# background, and not only when it closes the file (experimental).
+push_on_write = %v
+
+# Encrypt the identity on disk with a passphrase (Argon2id). kd asks for it on a
+# terminal at each start. It applies to an identity made while it is on.
+passphrase_protect = %v
 `, cfg.Relay, cfg.SavePath, cfg.MountPath, cfg.LogFile,
 		cfg.InboundPort, cfg.OutboundPort, cfg.BridgeAddr,
 		cfg.NoFUSE, cfg.StrictMode, cfg.Incognito, cfg.PrefetchAutoMB, cfg.PrefetchOnOpen, cfg.ReadAheadWindowMB, cfg.LiveCollab, cfg.ScanSharedOnStart, cfg.RescanSharedSeconds, cfg.AutoConnectPeer,
 		cfg.ShareReadOnly, cfg.MountReadOnly, cfg.PreserveMetadata, cfg.UpdateCheck, cfg.InboxPath, cfg.Usage,
-		cfg.RTC, cfg.STUN, cfg.Compression)
+		cfg.RTC, cfg.STUN, cfg.Compression, cfg.PushOnWrite, cfg.PassphraseProtect)
 
-	return os.WriteFile(path, []byte(content), 0600) // #nosec G306
+	// A value that the file format cannot hold would make a file that no start reads.
+	if _, err := toml.Decode(content, &Config{}); err != nil {
+		return fmt.Errorf("a setting cannot be saved: %w", err)
+	}
+	return identity.WriteFileAtomic(path, []byte(content), 0600)
 }
 
 func applyEnvOverrides(cfg *Config) {
@@ -495,19 +545,19 @@ func applyEnvOverrides(cfg *Config) {
 	if v := envFirst("BRIDGE_ADDR", "KD_BRIDGE"); v != "" {
 		cfg.BridgeAddr = v
 	}
-	if b, ok := envBool("STRICT_MODE", "KD_STRICT"); ok {
+	if b, ok := EnvBool("STRICT_MODE", "KD_STRICT"); ok {
 		cfg.StrictMode = b
 	}
-	if b, ok := envBool("NO_FUSE", "KD_NO_FUSE"); ok {
+	if b, ok := EnvBool("NO_FUSE", "KD_NO_FUSE"); ok {
 		cfg.NoFUSE = b
 	}
-	if b, ok := envBool("KEIBIDROP_INCOGNITO", "KD_INCOGNITO"); ok {
+	if b, ok := EnvBool("KEIBIDROP_INCOGNITO", "KD_INCOGNITO"); ok {
 		cfg.Incognito = b
 	}
-	if b, ok := envBool("KEIBIDROP_PASSPHRASE_PROTECT", "KD_PASSPHRASE_PROTECT"); ok {
+	if b, ok := EnvBool("KEIBIDROP_PASSPHRASE_PROTECT", "KD_PASSPHRASE_PROTECT"); ok {
 		cfg.PassphraseProtect = b
 	}
-	if b, ok := envBool("KEIBIDROP_PREFETCH_ON_OPEN", "PREFETCH_ON_OPEN_ENV"); ok {
+	if b, ok := EnvBool("KEIBIDROP_PREFETCH_ON_OPEN", "PREFETCH_ON_OPEN_ENV"); ok {
 		cfg.PrefetchOnOpen = b
 	}
 	if v := envFirst("KEIBIDROP_PREFETCH_AUTO_MB", "PREFETCH_AUTO_MB_ENV"); v != "" {
@@ -520,13 +570,13 @@ func applyEnvOverrides(cfg *Config) {
 			cfg.ReadAheadWindowMB = mb
 		}
 	}
-	if b, ok := envBool("KEIBIDROP_PUSH_ON_WRITE", "PUSH_ON_WRITE_ENV"); ok {
+	if b, ok := EnvBool("KEIBIDROP_PUSH_ON_WRITE", "PUSH_ON_WRITE_ENV"); ok {
 		cfg.PushOnWrite = b
 	}
-	if b, ok := envBool("KEIBIDROP_LIVE_COLLAB", "LIVE_COLLAB_ENV"); ok {
+	if b, ok := EnvBool("KEIBIDROP_LIVE_COLLAB", "LIVE_COLLAB_ENV"); ok {
 		cfg.LiveCollab = b
 	}
-	if b, ok := envBool("KEIBIDROP_SCAN_SHARED_ON_START", "KD_SCAN_SHARED_ON_START"); ok {
+	if b, ok := EnvBool("KEIBIDROP_SCAN_SHARED_ON_START", "KD_SCAN_SHARED_ON_START"); ok {
 		cfg.ScanSharedOnStart = b
 	}
 	if v := envFirst("KEIBIDROP_RESCAN_SHARED_SECONDS", "KD_RESCAN_SHARED_SECONDS"); v != "" {
@@ -537,13 +587,13 @@ func applyEnvOverrides(cfg *Config) {
 	if v := envFirst("KEIBIDROP_AUTO_CONNECT_PEER", "KD_AUTO_CONNECT_PEER"); v != "" {
 		cfg.AutoConnectPeer = v
 	}
-	if b, ok := envBool("KEIBIDROP_SHARE_READ_ONLY", "KD_SHARE_READ_ONLY"); ok {
+	if b, ok := EnvBool("KEIBIDROP_SHARE_READ_ONLY", "KD_SHARE_READ_ONLY"); ok {
 		cfg.ShareReadOnly = b
 	}
-	if b, ok := envBool("KEIBIDROP_MOUNT_READ_ONLY", "KD_MOUNT_READ_ONLY"); ok {
+	if b, ok := EnvBool("KEIBIDROP_MOUNT_READ_ONLY", "KD_MOUNT_READ_ONLY"); ok {
 		cfg.MountReadOnly = b
 	}
-	if b, ok := envBool("KEIBIDROP_PRESERVE_METADATA", "KD_PRESERVE_METADATA"); ok {
+	if b, ok := EnvBool("KEIBIDROP_PRESERVE_METADATA", "KD_PRESERVE_METADATA"); ok {
 		cfg.PreserveMetadata = b
 	}
 	if v := envFirst("KEIBIDROP_INBOX_PATH", "KD_INBOX_PATH"); v != "" {
@@ -552,14 +602,17 @@ func applyEnvOverrides(cfg *Config) {
 	if v := envFirst("KEIBIDROP_USAGE", "KD_USAGE"); v != "" {
 		cfg.Usage = v
 	}
-	if b, ok := envBool("KEIBIDROP_RTC", "KD_RTC"); ok {
+	if b, ok := EnvBool("KEIBIDROP_RTC", "KD_RTC"); ok {
 		cfg.RTC = b
 	}
 	if v := envFirst("KEIBIDROP_STUN", "KD_STUN"); v != "" {
 		cfg.STUN = v
 	}
-	if b, ok := envBool("KEIBIDROP_COMPRESSION", "KD_COMPRESSION"); ok {
+	if b, ok := EnvBool("KEIBIDROP_COMPRESSION", "KD_COMPRESSION"); ok {
 		cfg.Compression = b
+	}
+	if b, ok := EnvBool("KEIBIDROP_LOCAL", "KD_LOCAL"); ok {
+		cfg.Local = b
 	}
 }
 
@@ -573,9 +626,10 @@ func envFirst(names ...string) string {
 	return ""
 }
 
-// envBool resolves a boolean env var from the given names; set=false means keep the current value.
+// EnvBool resolves a boolean env var from the given names; set=false means keep the current value.
 // "0", "false", "no", "off" (any case) parse false, all else true, so NO_FUSE=false stays off.
-func envBool(names ...string) (val bool, set bool) {
+// It is the one rule for a switch in the environment, in every program.
+func EnvBool(names ...string) (val bool, set bool) {
 	v := envFirst(names...)
 	if v == "" {
 		return false, false

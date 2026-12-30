@@ -31,7 +31,7 @@ type teleportOffer struct {
 }
 
 // offerKind says what an offer is. A change made while no session ran is kept
-// as one of the last three (teleport_away.go).
+// as one of the last four (teleport_away.go).
 type offerKind uint8
 
 const (
@@ -40,6 +40,7 @@ const (
 	offerNew                      // a file the friend never heard of
 	offerGone                     // a file removed here; the friend holds ModTime
 	offerGoneDir                  // a folder removed here
+	offerEdited                   // the friend's file, edited here; the friend holds ModTime
 )
 
 // teleportOfferEntry is one line of the store.
@@ -227,6 +228,22 @@ func (o *teleportOffers) forFriend(tag [16]byte) map[string]teleportOffer {
 	return out
 }
 
+// onlyOthers reports that another friend was offered path and the friend with
+// tag never was.
+func (o *teleportOffers) onlyOthers(tag [16]byte, path string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if _, ok := o.all[tag][path]; ok {
+		return false
+	}
+	for _, m := range o.all {
+		if _, ok := m[path]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // replace sets the offers to the friend with tag.
 func (o *teleportOffers) replace(tag [16]byte, m map[string]teleportOffer) {
 	o.mu.Lock()
@@ -263,6 +280,21 @@ func (o *teleportOffers) saveNow() {
 	store.Save(snap)
 }
 
+// saveTeleportOffers writes the offers before the app exits, with what the
+// notify worker still held: the store saves a while after a change.
+func (kd *KeibiDrop) saveTeleportOffers() {
+	kd.mu.Lock()
+	done := kd.notifyDone
+	kd.mu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(teleportOffersSaveDelay):
+		}
+	}
+	kd.teleportOffers.saveNow()
+}
+
 // teleportOfferTag is the store's tag for the friend fp, or false when this
 // side cannot keep offers: no Teleport folder, no persistent identity, or an
 // incognito session.
@@ -286,6 +318,21 @@ func (kd *KeibiDrop) recordTeleportOffers(batch []*bindings.NotifyRequest) {
 	if tag, ok := kd.teleportOfferTag(s.PeerFingerprint()); ok {
 		kd.teleportOffers.note(tag, batch)
 	}
+}
+
+// offeredOnlyElsewhere reports that path is a Teleport file of this side that
+// other friends were offered and the friend of this session was not, now or
+// before. Whoever knew its name could fetch it: a contract made for one friend
+// went to the next one (2026-12-30). A file without a record is served as before.
+func (kd *KeibiDrop) offeredOnlyElsewhere(path string) bool {
+	kd.mu.Lock()
+	s := kd.session
+	kd.mu.Unlock()
+	if s == nil || kd.teleportSent.hasNamed(path) || kd.friendAnnounced(path) {
+		return false
+	}
+	tag, ok := kd.teleportOfferTag(s.PeerFingerprint())
+	return ok && kd.teleportOffers.onlyOthers(tag, path)
 }
 
 // friendAnnounced reports whether the friend announced the path itself.
@@ -356,11 +403,17 @@ func (kd *KeibiDrop) reofferTeleport(logger *slog.Logger, fp string) int {
 		if err != nil || !info.Mode().IsRegular() {
 			continue // gone, or not a file any more
 		}
-		if _, err := os.Stat(filesystem.BitmapPath(real)); err == nil {
-			continue // a cache copy of the friend's file, not this side's
-		}
-		if kd.friendAnnounced(p) {
-			continue // the friend's file now
+		if o.Kind == offerEdited {
+			if !kd.stillEditedHere(p) {
+				continue // the friend's newer version took its place
+			}
+		} else {
+			if _, err := os.Stat(filesystem.BitmapPath(real)); err == nil {
+				continue // a cache copy of the friend's file, not this side's
+			}
+			if kd.friendAnnounced(p) {
+				continue // the friend's file now
+			}
 		}
 		keep[p] = o
 		// A file the friend never heard of is a fresh create: the same name

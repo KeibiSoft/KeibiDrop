@@ -220,7 +220,7 @@ func waitingText(status, peer string) string {
 func (kd *KeibiDrop) peerLabel(sess *session.Session) string {
 	fp := ""
 	if sess != nil {
-		fp = sess.ExpectedPeerFingerprint
+		fp = sess.PeerFingerprint()
 	}
 	if fp != "" && fp != "TOFU" && kd.AddressBook != nil {
 		if c := kd.AddressBook.Lookup(fp); c != nil && c.Name != "" {

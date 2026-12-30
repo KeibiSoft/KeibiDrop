@@ -7,10 +7,9 @@
 package codec
 
 import (
-	"os"
-	"strings"
 	"sync/atomic"
 
+	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 )
 
@@ -20,16 +19,8 @@ import (
 var enabled atomic.Bool
 
 func init() {
-	on := true
-	for _, name := range []string{"KEIBIDROP_COMPRESSION", "KD_COMPRESSION"} {
-		v := strings.ToLower(strings.TrimSpace(os.Getenv(name)))
-		if v == "" {
-			continue
-		}
-		on = v != "0" && v != "false" && v != "no" && v != "off"
-		break
-	}
-	SetEnabled(on)
+	on, set := config.EnvBool("KEIBIDROP_COMPRESSION", "KD_COMPRESSION")
+	SetEnabled(on || !set)
 }
 
 // Enabled reports whether this process packs frames for peers that decode

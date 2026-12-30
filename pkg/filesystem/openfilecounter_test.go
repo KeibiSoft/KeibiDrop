@@ -11,7 +11,7 @@ import (
 // TestOpenFileCounter_OpenIfActive: OpenIfActive bumps only while count > 0 and
 // refuses to resurrect a handle torn down to 0.
 func TestOpenFileCounter_OpenIfActive(t *testing.T) {
-	c := OpenFileCounter{mu: &sync.Mutex{}}
+	c := OpenFileCounter{}
 
 	// Count is 0 (no live handle): must NOT bump, must report inactive.
 	if c.OpenIfActive() {
@@ -42,7 +42,7 @@ func TestOpenFileCounter_OpenIfActive(t *testing.T) {
 // concurrency (run with -race): a non-atomic split of the count==0 test and the
 // increment would trip the race detector or leave the count unbalanced.
 func TestOpenFileCounter_OpenIfActive_Race(t *testing.T) {
-	c := OpenFileCounter{mu: &sync.Mutex{}}
+	c := OpenFileCounter{}
 	c.Open() // one live handle keeps the count > 0 so every revive succeeds
 
 	const workers = 50

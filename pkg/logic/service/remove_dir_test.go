@@ -107,12 +107,12 @@ func TestRemoveDir_FolderWithLocalFileStays(t *testing.T) {
 func TestRemoveDir_NestedTreeGoesBottomUp(t *testing.T) {
 	svc, _, tmpDir := newFuseServiceForRemoveTests(t)
 	notifyAll(t, svc, addDir("/a"), addDir("/a/b"), addDir("/a/b/c"))
-	friendFile := filepath.Join(tmpDir, "a", "b", "f.txt")
-	require.NoError(t, os.WriteFile(friendFile, []byte("friend"), 0o644))
 	notifyAll(t, svc, &bindings.NotifyRequest{
 		Type: bindings.NotifyType_ADD_FILE, Path: "/a/b/f.txt", Name: "f.txt",
 		Attr: &bindings.Attr{Size: 6, ModificationTime: 1000000, Mode: 0o644},
 	})
+	friendFile := filepath.Join(tmpDir, "a", "b", "f.txt") // its copy, once it is announced
+	require.NoError(t, os.WriteFile(friendFile, []byte("friend"), 0o644))
 	for _, p := range []string{"a/b/c/x.bin.kdbitmap", "a/.DS_Store", "a/b/._f.txt"} {
 		require.NoError(t, os.WriteFile(filepath.Join(tmpDir, p), []byte("os"), 0o644))
 	}

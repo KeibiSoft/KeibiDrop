@@ -113,7 +113,7 @@ func newReadAheadFileWith(t *testing.T, declaredSize int64, prov types.FileStrea
 	fh := allocHandleID()
 	root.OpenFileHandlers[fh] = &HandleEntry{FD: int(cacheFD.Fd()), File: f}
 
-	return root, fh, func() { _ = cacheFD.Close() }
+	return root, fh, func() { _ = f.closeCache(cacheFD) }
 }
 
 // readSeq reads the whole file sequentially in stepKiB-sized reads and returns

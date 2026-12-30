@@ -9,6 +9,8 @@ import (
 	"os"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
 )
 
@@ -109,4 +111,16 @@ func platStatfs(path string) (winfuse.Statfs_t, error) {
 	var st winfuse.Statfs_t
 	copyFusestatfsFromGostatfs(&st, &raw)
 	return st, nil
+}
+
+// hasHoles reports that some part of the file was never written. A file system
+// that does not keep holes says that there is none.
+func hasHoles(real string, size int64) bool {
+	f, err := os.Open(real) // #nosec G304 -- a path in the save folder
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	at, err := unix.Seek(int(f.Fd()), 0, unix.SEEK_HOLE)
+	return err == nil && at < size
 }

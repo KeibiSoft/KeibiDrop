@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 KeibiSoft S.R.L.
 
-// ABOUTME: A file kept open on the mount while the node restarts and the
-// ABOUTME: desktop app clears its view gives right bytes or an error, never zeros.
+// ABOUTME: A file kept open on the mount while the node restarts gives right
+// ABOUTME: bytes or an error, never zeros, with the desktop app's own disconnect.
 
 package tests
 
@@ -22,8 +22,8 @@ import (
 
 // TestHeldHandle_NodeRestartsUnderTheDesktopApp runs the disconnect the
 // desktop app runs (rust/src/main.rs, KD_UnmountFilesystem then
-// KD_Disconnect), twice, with one file open the whole time. kd keeps its
-// handle table there; the app clears it, and the kernel keeps the handle.
+// KD_Disconnect), twice, with one file open the whole time. That disconnect used
+// to clear the handle table, and the kernel kept the handle.
 func TestHeldHandle_NodeRestartsUnderTheDesktopApp(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping the node restart in short mode")

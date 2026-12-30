@@ -108,9 +108,7 @@ func (w *pairingWorld) newDevice(name string, fuse bool, configDir string) *pair
 	require.NoError(err)
 	if fuse {
 		w.t.Cleanup(func() {
-			if kd.FS != nil {
-				kd.FS.Unmount()
-			}
+			kd.ShutdownAndWait(15 * time.Second) // it unmounts; a session that still runs would mount again
 			forceUnmount(mount)
 			waitForUnmount(mount, 5*time.Second)
 		})
@@ -310,9 +308,9 @@ func TestInvite_OneSidedPairing(t *testing.T) {
 	})
 }
 
-// TestInvite_SurvivesRestart: the open invites are kept in the identity folder
-// and restored at the next start, and the answer to a link made before the
-// restart still arrives. An answered invite leaves nothing on disk.
+// TestInvite_SurvivesRestart: the open invite is kept in the identity folder
+// with its note and restored at the next start, and the answer to a link made
+// before the restart still arrives. An answered invite leaves nothing on disk.
 func TestInvite_SurvivesRestart(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping in short mode")
@@ -324,10 +322,9 @@ func TestInvite_SurvivesRestart(t *testing.T) {
 
 	link, err := alice.kd.InviteCreate(common.InviteFormLink, identity.TrustFriend)
 	require.NoError(t, err)
-	code, err := alice.kd.InviteCreate(common.InviteFormCode, identity.TrustMine)
-	require.NoError(t, err)
-	require.Len(t, alice.kd.OpenInvites(), 2)
-	require.FileExists(t, filepath.Join(home, "invites.enc"), "the open invites are on disk")
+	require.NoError(t, alice.kd.InviteSetNote(link.ID, " Bob\n"))
+	require.Error(t, alice.kd.InviteSetNote("no such invite", "Bob"))
+	require.FileExists(t, filepath.Join(home, "invites.enc"), "the open invite is on disk")
 
 	// The app restarts: a new engine on the same folder.
 	aliceFP := alice.fp()
@@ -335,18 +332,14 @@ func TestInvite_SurvivesRestart(t *testing.T) {
 	again := w.deviceIn("Alice's laptop", home)
 	require.Equal(t, aliceFP, again.fp(), "the same identity")
 	open := again.kd.OpenInviteList()
-	require.Len(t, open, 2, "both invites came back")
-	// The typed code expires first (ten minutes), the link after seven days.
-	require.Equal(t, code.ID, open[0].ID)
-	require.Equal(t, code.Code, open[0].Code)
-	require.Equal(t, common.InviteFormCode, open[0].Form)
-	require.Equal(t, identity.TrustMine, open[0].Trust)
-	require.Equal(t, link.ID, open[1].ID)
-	require.Equal(t, link.Link, open[1].Link)
-	require.Equal(t, link.QR, open[1].QR)
-	require.Equal(t, link.Web, open[1].Web)
-	require.Equal(t, identity.TrustFriend, open[1].Trust)
-	require.WithinDuration(t, link.ExpiresAt, open[1].ExpiresAt, time.Second)
+	require.Len(t, open, 1, "the invite came back")
+	require.Equal(t, link.ID, open[0].ID)
+	require.Equal(t, link.Link, open[0].Link)
+	require.Equal(t, link.QR, open[0].QR)
+	require.Equal(t, link.Web, open[0].Web)
+	require.Equal(t, identity.TrustFriend, open[0].Trust)
+	require.Equal(t, "Bob", open[0].Note)
+	require.WithinDuration(t, link.ExpiresAt, open[0].ExpiresAt, time.Second)
 
 	// Bob opens the link made before the restart; the new engine takes the
 	// answer.
@@ -364,9 +357,8 @@ func TestInvite_SurvivesRestart(t *testing.T) {
 	waitRunning(t, 60*time.Second, again, bob)
 	require.NoError(t, bobDone())
 
-	// The answer closed its own invite only: the code still waits, on disk too.
-	require.Equal(t, []string{code.ID}, again.kd.OpenInvites())
-	require.FileExists(t, filepath.Join(home, "invites.enc"), "the code still waits")
+	require.Empty(t, again.kd.OpenInvites())
+	require.NoFileExists(t, filepath.Join(home, "invites.enc"), "an answered invite leaves nothing on disk")
 }
 
 // TestInvite_SecondAnswerRefused: an invite is single use. Once Bob answered,

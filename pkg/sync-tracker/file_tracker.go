@@ -21,6 +21,10 @@ type File struct {
 
 	Size uint64
 	Mode uint32 // Announced mode bits. 0 means unknown; presenters fall back to 0644.
+
+	// BaseMtimeNs is the base the friend declared for this version, for a file
+	// that reaches the Teleport folder after its announce.
+	BaseMtimeNs int64
 }
 
 // listWrites counts every write to the file lists of any tracker, and every

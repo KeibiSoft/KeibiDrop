@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	winfuse "github.com/KeibiSoft/KeibiDrop/keibifs/fuse"
@@ -52,12 +51,15 @@ func (f *File) flushSidecar() {
 	if f.PeerStoppedSharing.Load() {
 		return
 	}
+	f.sidecarSave.Lock()
+	defer f.sidecarSave.Unlock()
 	f.metaMu.RLock()
 	bm := f.Bitmap
 	real := f.RealPathOfFile
+	gone := f.localGone
 	meta := f.sidecarMetaLocked()
 	f.metaMu.RUnlock()
-	if bm == nil || real == "" {
+	if bm == nil || real == "" || gone {
 		return
 	}
 	// A sidecar names bytes in its cache copy. With the copy gone (a delete
@@ -79,19 +81,14 @@ func (f *File) flushSidecar() {
 	}
 }
 
-// flushPendingSidecars writes now every sidecar still waiting on its timer.
-// Unmount calls it: a timer that fires later writes into a folder the caller
-// may be removing, and one still pending when the process exits is lost. A
-// warmed sibling has no handle, so no Release flushes its sidecar.
-func (d *Dir) flushPendingSidecars() {
-	d.flushSidecars((*File).sidecarPending)
-}
-
-// flushSidecarsBeforeClear writes now the sidecar of every file ClearFiles is
-// about to forget that needs one: those still waiting on their timer, and
-// every opened copy with chunks missing. An open makes such a copy at full
-// size before the first chunk lands, and only a landing starts the timer.
-func (d *Dir) flushSidecarsBeforeClear() {
+// flushSidecarsOfCopies writes now the sidecar of every copy that needs one:
+// those still waiting on their timer, and every opened copy with chunks missing.
+// An open makes such a copy at full size before the first chunk lands, and only a
+// landing starts the timer. ClearFiles runs it before it forgets the files, and
+// Unmount before the process ends: a timer that fires after the unmount writes
+// into a folder its owner may be removing, and one still pending when the process
+// exits is lost. A warmed sibling has no handle, so no Release flushes its sidecar.
+func (d *Dir) flushSidecarsOfCopies() {
 	d.flushSidecars(func(f *File) bool {
 		if f.sidecarPending() {
 			return true
@@ -139,7 +136,7 @@ func (d *Dir) flushSidecars(due func(*File) bool) {
 // sidecarMetaLocked composes the v2 metadata; metaMu held (read). The edit
 // base travels only with a dirty record: it is the announce's base.
 func (f *File) sidecarMetaLocked() *SidecarMeta {
-	m := &SidecarMeta{HeldStamp: f.HeldMtimeNs, Ledger: f.Ledger}
+	m := &SidecarMeta{HeldStamp: f.HeldMtimeNs, Ledger: f.Ledger, Friend: f.friend}
 	if f.Ledger != nil && f.Ledger.AnyDirty() {
 		m.EditBase = f.EditBaseMtimeNs
 	}
@@ -219,6 +216,7 @@ func (f *File) restoreSidecarMetaLocked(meta *SidecarMeta) bool {
 	if meta == nil {
 		return false
 	}
+	f.friend = meta.Friend
 	if meta.HeldStamp > f.HeldMtimeNs {
 		f.HeldMtimeNs = meta.HeldStamp
 	}
@@ -251,14 +249,13 @@ func (f *File) restoreSidecarMetaLocked(meta *SidecarMeta) bool {
 func (d *Dir) adoptFromDisk(path string) *File {
 	localPath := filepath.Clean(filepath.Join(d.RealPathOfFile, path))
 	f := &File{
-		logger:          d.logger,
-		openFileCounter: OpenFileCounter{mu: &sync.Mutex{}},
-		Name:            getNameFromPath(path),
-		RelativePath:    path,
-		RealPathOfFile:  localPath,
-		Root:            d,
-		StreamProvider:  d.OpenStreamProvider(),
-		stat:            &winfuse.Stat_t{},
+		logger:         d.logger,
+		Name:           getNameFromPath(path),
+		RelativePath:   path,
+		RealPathOfFile: localPath,
+		Root:           d,
+		StreamProvider: d.OpenStreamProvider(),
+		stat:           &winfuse.Stat_t{},
 	}
 	if !d.adoptSidecarInto(f, localPath) {
 		return nil
@@ -269,6 +266,26 @@ func (d *Dir) adoptFromDisk(path string) *File {
 // dropSidecar removes the sidecar of a path that is being rewritten or removed.
 func dropSidecar(localPath string) {
 	_ = os.Remove(BitmapPath(localPath))
+}
+
+// MoveSidecar takes the sidecar along when the file at from is renamed to to. One
+// left behind described another file: after a restart, what a program had saved
+// there was a copy of the friend's old version, with chunks missing.
+func MoveSidecar(from, to string) {
+	if err := RenameShared(BitmapPath(from), BitmapPath(to)); err != nil {
+		dropSidecar(to)
+	}
+}
+
+// hasBitmap reports that f is a copy of a friend's file, so that a sidecar can be
+// beside it.
+func (f *File) hasBitmap() bool {
+	if f == nil {
+		return false
+	}
+	f.metaMu.RLock()
+	defer f.metaMu.RUnlock()
+	return f.Bitmap != nil
 }
 
 // dropSidecarsOnly removes the files of dir when each one is a sidecar or a
@@ -298,16 +315,66 @@ func dropSidecarsOnly(dir string) bool {
 // a path with no entry at all gets one from the copy. Both then carry the
 // version the bytes came from and any edit the fill never announced, so the
 // announce is judged against them (restoreSidecarMetaLocked). A path the
-// peer already tracks, or a copy without a sidecar, is left to the paths as
-// before.
-func (d *Dir) adoptForAnnounce(path string, local *File, hasLocal bool) (*File, bool) {
+// peer already tracks is left to the paths as before. A file without a sidecar is
+// this side's own (ownFileAt), and the announce is judged against it as against
+// any write of this side. Another friend's copy is taken off the name
+// (makeRoomLocked) and the announce is a new file, unless it is the very version
+// announced.
+func (d *Dir) adoptForAnnounce(path string, local *File, hasLocal bool, announced *winfuse.Stat_t) (*File, bool, error) {
+	f, has := d.adoptOwnCopy(path, local, hasLocal)
+	if !has || !d.othersCopy(f) {
+		return f, has, nil
+	}
+	if f.sameVersion(announced) {
+		if now := *d.friendNow.Load(); now != (FriendTag{}) {
+			f.metaMu.Lock()
+			f.friend = now
+			f.metaMu.Unlock()
+		}
+		return f, true, nil
+	}
+	d.AfmLock.Lock()
+	defer d.AfmLock.Unlock()
+	return nil, false, d.makeRoomLocked(path)
+}
+
+// adoptOwnFile makes a file of this side known that this run has not seen yet,
+// such as one from before a restart. Without it the friend's file of the same
+// name took its place on the disk, newer or older, and no copy was kept.
+func (d *Dir) adoptOwnFile(path string) *File {
+	real := filepath.Clean(filepath.Join(d.LocalDownloadFolder, path))
+	stgo, own := ownFileAt(real)
+	if !own {
+		return nil
+	}
+	return &File{
+		logger:         d.logger,
+		Name:           getNameFromPath(path),
+		RelativePath:   path,
+		RealPathOfFile: real,
+		Root:           d,
+		StreamProvider: d.OpenStreamProvider(),
+		IsLocalPresent: true,
+		LocalNewer:     true,
+		HeldMtimeNs:    stgo.Mtim.Sec*1e9 + stgo.Mtim.Nsec,
+		stat:           &stgo,
+	}
+}
+
+// adoptOwnCopy is adoptForAnnounce without the question whose copy it is.
+func (d *Dir) adoptOwnCopy(path string, local *File, hasLocal bool) (*File, bool) {
 	if hasLocal {
 		local.metaMu.RLock()
 		plain := local.Bitmap == nil && !local.LocalNewer && local.RealPathOfFile != ""
+		agreed := local.RemoteMtimeNs != 0 // the friend announced a version of it before
 		real := local.RealPathOfFile
 		local.metaMu.RUnlock()
-		if plain {
-			d.adoptSidecarInto(local, real)
+		if plain && !d.adoptSidecarInto(local, real) && !agreed {
+			if _, own := ownFileAt(real); own {
+				local.metaMu.Lock()
+				local.LocalNewer = true
+				local.metaMu.Unlock()
+			}
 		}
 		return local, true
 	}
@@ -319,7 +386,9 @@ func (d *Dir) adoptForAnnounce(path string, local *File, hasLocal bool) (*File, 
 	}
 	f := d.adoptFromDisk(path)
 	if f == nil {
-		return nil, false
+		if f = d.adoptOwnFile(path); f == nil {
+			return nil, false
+		}
 	}
 	d.AfmLock.Lock()
 	if cur, ok := d.AllFileMap[path]; ok {

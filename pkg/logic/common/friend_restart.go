@@ -50,6 +50,34 @@ type teleportAnnounces struct {
 	mu    sync.Mutex
 	files map[string]*bindings.NotifyRequest
 	dirs  map[string]*bindings.NotifyRequest
+	// named are the files this session tells the friend about, from the moment
+	// the change is queued: the friend can ask for one before the send returns.
+	named map[string]struct{}
+}
+
+// name keeps path as a file the friend hears about in this session.
+func (t *teleportAnnounces) name(path string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.named == nil {
+		t.named = make(map[string]struct{})
+	}
+	t.named[path] = struct{}{}
+}
+
+// hasNamed reports that the friend hears about path in this session.
+func (t *teleportAnnounces) hasNamed(path string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.named[path]
+	return ok
+}
+
+// forgetNames starts the names of a new session.
+func (t *teleportAnnounces) forgetNames() {
+	t.mu.Lock()
+	t.named = nil
+	t.mu.Unlock()
 }
 
 // reset forgets everything: a new session starts.

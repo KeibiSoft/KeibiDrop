@@ -14,7 +14,6 @@ var (
 	ErrEmptyFingerprint              = errors.New("fingerprint is empty")
 	ErrInvalidLength                 = errors.New("invalid length")
 	ErrRelayAtMaximumCapacity        = errors.New("relay at maximum capacity")
-	ErrRateLimitHit                  = errors.New("relay rate limit hit, retry in 5 minutes")
 	ErrMissingFingerprint            = errors.New("missing fingerprint header")
 	ErrInvalidPayload                = errors.New("invalid registration payload")
 	ErrMissingKeys                   = errors.New("missing public keys")
@@ -35,7 +34,6 @@ var (
 	ErrAlreadyRunning                = errors.New("already running")
 	ErrConnectInProgress             = errors.New("a connect is already in progress")
 	ErrInvalidSession                = errors.New("invalid session")
-	ErrServerAtCapacity              = errors.New("relay server at capacity, please try again in 5 minutes")
 	ErrIdenticalFingerprints         = errors.New("own and peer fingerprints are identical")
 	ErrDownloadPaused                = errors.New("download paused")
 	ErrDownloadInProgress            = errors.New("this file is already downloading")
@@ -48,6 +46,14 @@ var (
 	// fit its chunk; the partial file and its sidecar stay. Its text must not
 	// hold a phrase the kd and kdmcp classifiers map, such as "not found".
 	ErrIncompleteTransfer = errors.New("the file changed on the other side while it was downloading, ask them to share it again")
+)
+
+// The relay's refusals, as every front end shows them.
+//
+//nolint:staticcheck // ST1005: user-facing sentences, shown as is.
+var (
+	ErrServerAtCapacity = errors.New("The relay is busy right now. Try again in a minute.")
+	ErrRateLimitHit     = errors.New("The relay got too many requests from this network. Try again in a minute.")
 )
 
 func RegisterErrorMapper(statusCode int, err error) error {

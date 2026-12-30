@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 KeibiSoft S.R.L.
 
-// ClearFiles empties the handle table on a disconnect, but the system keeps the
-// handles that programs have open. A read on such a handle used to fall to the
+// ClearFiles empties the handle table when another friend connects, but the system
+// keeps the handles that programs have open. A read on such a handle used to fall to the
 // raw cache file and got the zeros of its holes. The handles are remembered
 // here: the first read on one opens the path again, as a new open does, and
 // goes through that handle until the system releases its own.
@@ -32,6 +32,16 @@ type heldHandle struct {
 // of each open apart, so its releases cannot be counted. Read finds the file
 // by its path there.
 func (d *Dir) holdHandlesLocked() {
+	// The table goes, and with it the count of each file: an open that is under
+	// way still has the old file object and registers a handle on it, and a count
+	// left behind would keep that handle, and its edits, from ever closing.
+	defer func() {
+		for _, e := range d.OpenFileHandlers {
+			if e.File != nil {
+				e.File.openFileCounter.Reset()
+			}
+		}
+	}()
 	if runtime.GOOS == "windows" {
 		return
 	}

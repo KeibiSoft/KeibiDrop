@@ -4,6 +4,7 @@
 package tests
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -668,6 +669,43 @@ func TestFUSEtoFUSE_BidirectionalEditPatterns(t *testing.T) {
 		}
 		return out
 	}
+
+	// The reader's app gives a file that it never read whole another length, on its
+	// own or after it changed the start, as a tag editor does. The owner took the
+	// chunks that the reader had not fetched as content: zeros in its own file, in
+	// one of six runs of the second case.
+	t.Run("NewLengthOfAnUnreadFile", func(t *testing.T) {
+		const size, cut = 6 << 20, 2<<20 + 100
+		theirs := bytes.Repeat([]byte("the owner's bytes "), size/18+1)[:size]
+		for stem, edits := range map[string]bool{"cut": false, "tagged": true} {
+			name := stem + ".bin"
+			require.NoError(os.WriteFile(filepath.Join(bobMount, name), theirs, 0o600))
+			onAlice := filepath.Join(aliceMount, name)
+			WaitForCondition(t, 60*time.Second, 50*time.Millisecond, func() bool {
+				st, err := os.Stat(onAlice)
+				return err == nil && st.Size() == size
+			}, "the reader to see the file")
+			want := bytes.Clone(theirs[:cut])
+			app, err := os.OpenFile(onAlice, os.O_RDWR, 0)
+			require.NoError(err)
+			if edits {
+				_, err = app.ReadAt(make([]byte, 4096), 0)
+				require.NoError(err)
+				_, err = app.WriteAt([]byte("mine"), 0)
+				require.NoError(err)
+				copy(want, "mine")
+			}
+			require.NoError(app.Truncate(cut))
+			require.NoError(app.Close())
+			for _, mount := range []string{aliceMount, bobMount} {
+				WaitForCondition(t, 30*time.Second, 50*time.Millisecond, func() bool {
+					got, err := os.ReadFile(filepath.Join(mount, name))
+					return err == nil && bytes.Equal(got, want)
+				}, "the new length, with the bytes that stay")
+			}
+			require.Empty(siblingsOf(t, bob, stem), "no copy of a version the reader had seen")
+		}
+	})
 
 	// The author's own file, a local file with no fingerprints, superseded by
 	// the reader's swap-save of a 1 MiB region: the author's read of the new

@@ -10,13 +10,16 @@ package common
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	bindings "github.com/KeibiSoft/KeibiDrop/grpc_bindings"
 	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
+	"github.com/KeibiSoft/KeibiDrop/pkg/logic/service"
 	"github.com/KeibiSoft/KeibiDrop/pkg/types"
 	"github.com/stretchr/testify/require"
 )
@@ -150,6 +153,23 @@ func TestNoteAway_EachChange(t *testing.T) {
 			map[string]teleportOffer{"/heard.txt": {Size: 1, ModTime: 10, Kind: offerGone}, "/theirs.txt": {Size: 4, ModTime: 20, Kind: offerGone},
 				"/moved.txt": {Size: 1, ModTime: 80, Kind: offerNew}}},
 	}
+	was := steps[len(steps)-1].want
+	and := func(path string, o teleportOffer) map[string]teleportOffer {
+		out := maps.Clone(was)
+		out[path] = o
+		return out
+	}
+	steps = append(steps,
+		step{"an edit of the friend's file keeps the version the friend holds",
+			&bindings.NotifyRequest{Type: bindings.NotifyType_ADD_FILE, Path: "/doc.txt", BaseMtimeNs: 30, Attr: file(6, 100)},
+			and("/doc.txt", teleportOffer{Size: 6, ModTime: 30, Kind: offerEdited})},
+		step{"edited once more, the friend still holds that version",
+			&bindings.NotifyRequest{Type: bindings.NotifyType_ADD_FILE, Path: "/doc.txt", BaseMtimeNs: 100, Attr: file(7, 110)},
+			and("/doc.txt", teleportOffer{Size: 6, ModTime: 30, Kind: offerEdited})},
+		step{"removed after the edit: a remove of the version the friend holds",
+			&bindings.NotifyRequest{Type: bindings.NotifyType_REMOVE_FILE, Path: "/doc.txt"},
+			and("/doc.txt", teleportOffer{Size: 6, ModTime: 30, Kind: offerGone})},
+	)
 	var o teleportOffers
 	o.note(friend, []*bindings.NotifyRequest{{Type: bindings.NotifyType_ADD_FILE, Path: "/heard.txt", Attr: &bindings.Attr{Size: 1, ModificationTime: 10}}})
 	for _, s := range steps {
@@ -207,4 +227,168 @@ func TestCheckFriendRestart_RemembersTheFriendForChangesMadeWhileAway(t *testing
 	kd.ctx = context.Background()
 	kd.checkFriendRestart(kd.logger, true)
 	require.Equal(t, "test-peer", kd.awayFriend())
+}
+
+// The friend's file, edited here while the friend was away, goes out as an edit
+// of the version the friend holds. Its sidecar marks it as a copy of the
+// friend's, which left it out: the edit never reached the friend. A newer
+// version of the friend's that took its place since is not sent back.
+func TestReofferTeleport_AnEditOfTheFriendsFile(t *testing.T) {
+	save := t.TempDir()
+	kd, cli := newScanTestKD(t, save)
+	kd.ctx = context.Background()
+	teleportReady(t, kd)
+	fs := filesystem.NewFS(kd.logger)
+	root := filesystem.NewBareRoot(save)
+	fs.SetRoot(root)
+	kd.FS = fs
+
+	const edited = "edited while the friend was away"
+	for _, name := range []string{"mine.txt", "replaced.txt"} {
+		writeFile(t, filepath.Join(save, name), []byte(edited))
+		bm := filesystem.NewChunkBitmap(int64(len(edited)))
+		bm.Set(0)
+		require.NoError(t, filesystem.SaveSidecar(filesystem.BitmapPath(filepath.Join(save, name)), bm, nil))
+	}
+	friend := kd.dlRegistry.peerTag("friend-fp", kd.registryKey)
+	kd.teleportStore.Save(map[[16]byte]map[string]teleportOffer{friend: {
+		"/mine.txt":     {Size: 9, ModTime: 30, Kind: offerEdited},
+		"/replaced.txt": {Size: 9, ModTime: 30, Kind: offerEdited},
+	}})
+	root.AllFileMap["/replaced.txt"] = &filesystem.File{IsLocalPresent: true} // the friend's newer version, accepted
+
+	require.Equal(t, 1, kd.reofferTeleport(kd.logger, "friend-fp"))
+	cli.mu.Lock()
+	defer cli.mu.Unlock()
+	require.Len(t, cli.reqs, 1)
+	require.Equal(t, "/mine.txt", cli.reqs[0].Path)
+	require.Equal(t, int64(30), cli.reqs[0].BaseMtimeNs, "an edit of the version the friend holds, not a new file")
+	require.Equal(t, int64(len(edited)), cli.reqs[0].Attr.Size)
+}
+
+// Whose file an edit made while away is decides what the next session sends: an
+// edit of the version the friend holds, or this side's own file.
+func TestNoteWhileAway_WhoseFileTheEditIsOf(t *testing.T) {
+	kd, _ := newWorkerKD(t)
+	teleportReady(t, kd)
+	kd.lastFriend.Store("friend-fp")
+	root := filesystem.NewBareRoot(t.TempDir())
+	root.RemoteFiles["/theirs.txt"] = &filesystem.File{}
+	kd.FS.SetRoot(root)
+	friend := kd.dlRegistry.peerTag("friend-fp", kd.registryKey)
+	kd.teleportStore.Save(map[[16]byte]map[string]teleportOffer{friend: {"/mine.txt": {Size: 1, ModTime: 10}}})
+	kd.mu.Lock()
+	kd.session = nil // the friend is away
+	kd.mu.Unlock()
+
+	attr := &bindings.Attr{Mode: syscall.S_IFREG | 0o644, Size: 40, ModificationTime: 1000}
+	for _, p := range []string{"/theirs.txt", "/mine.txt", "/new.txt"} {
+		kd.FS.OnLocalChange(types.FileEvent{Path: p, Action: types.EditFile, BaseMtimeNs: 30, Attr: attr})
+	}
+	require.Equal(t, map[string]teleportOffer{
+		"/theirs.txt": {Size: 40, ModTime: 30, Kind: offerEdited},
+		"/mine.txt":   {Size: 1, ModTime: 10},
+		"/new.txt":    {Size: 40, ModTime: 1000, Kind: offerNew},
+	}, kd.teleportOffers.forFriend(friend))
+}
+
+// A restart, or a session with somebody else, keeps the bytes of an edit and
+// forgets that it is one. It is marked again before the friend's first announce,
+// which would put the friend's own newer version in its place.
+func TestRestoreAwayEdits_BeforeTheFirstAnnounce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		start func(kd *KeibiDrop, fs *filesystem.FS)
+	}{
+		{"the folder is there when the friend connects", func(kd *KeibiDrop, fs *filesystem.FS) { kd.scopeTeleportToFriend(fs) }},
+		{"the folder mounts after the friend connected", func(_ *KeibiDrop, fs *filesystem.FS) { fs.OnRootReady() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			save := t.TempDir()
+			kd, _ := newScanTestKD(t, save)
+			teleportReady(t, kd)
+			fs := filesystem.NewFS(kd.logger)
+			root := filesystem.NewBareRoot(save)
+			fs.SetRoot(root)
+			kd.wireFS(fs)
+			kd.FS = fs
+			for _, name := range []string{"edited.txt", "mine.txt"} {
+				writeFile(t, filepath.Join(save, name), []byte("bytes"))
+			}
+			friend := kd.dlRegistry.peerTag(kd.session.PeerFingerprint(), kd.registryKey)
+			kd.teleportStore.Save(map[[16]byte]map[string]teleportOffer{friend: {
+				"/edited.txt": {Size: 9, ModTime: 30, Kind: offerEdited},
+				"/mine.txt":   {Size: 5, ModTime: 40},
+			}})
+
+			tc.start(kd, fs)
+			known, edited := root.LocalAuthority("/edited.txt")
+			require.True(t, known && edited, "the friend's own version may not replace it")
+			known, _ = root.LocalAuthority("/mine.txt")
+			require.False(t, known, "an ordinary offer is left as it was")
+		})
+	}
+}
+
+func TestTeleportSwitchedText(t *testing.T) {
+	bob, browser := folderFriend{"Bob", true}, folderFriend{"Firefox on Linux", false}
+	require.Equal(t, "Teleport now shows Firefox on Linux's files. Bob's come back when you connect with Bob.", teleportSwitchedText(browser, bob))
+	require.Equal(t, "Teleport now shows Bob's files.", teleportSwitchedText(bob, browser), "a browser never comes back as the same friend")
+}
+
+// A copy of Bob's file in the save folder is no file of this side: a scan in
+// Carol's session does not offer it to her.
+func TestScanAndShareSaveDir_LeavesAnotherFriendsCopies(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "mine.txt"), []byte("alpha"))
+	writeFile(t, filepath.Join(dir, "sub", "bobs.txt"), []byte("beta"))
+	bm := filesystem.NewChunkBitmap(4)
+	bm.Set(0)
+	require.NoError(t, filesystem.SaveSidecar(filesystem.BitmapPath(filepath.Join(dir, "sub", "bobs.txt")), bm,
+		&filesystem.SidecarMeta{HeldStamp: 5, Friend: filesystem.FriendTag{1}}))
+
+	kd, cli := newScanTestKD(t, dir)
+	kd.FS = filesystem.NewFS(kd.logger)
+	kd.FS.SetRoot(filesystem.NewBareRoot(dir))
+	kd.FS.EnsurePeerScope("carol", filesystem.FriendTag{9})
+	n, err := kd.ScanAndShareSaveDir(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.Len(t, cli.reqs, 1)
+	require.Equal(t, "mine.txt", cli.reqs[0].Path)
+}
+
+// An announce that comes before the folder is mounted keeps the base it declared:
+// the friend's edit of this side's file takes its place, and a file the friend
+// made without a look leaves this side's as a conflict copy.
+func TestBackfill_KeepsTheDeclaredBase(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		base func(mine int64) int64
+		kept int
+	}{
+		{"an edit of the version here", func(mine int64) int64 { return mine }, 0},
+		{"made without a look", func(int64) int64 { return -1 }, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			save := t.TempDir()
+			kd, _ := newScanTestKD(t, save)
+			svc := &service.KeibidropServiceImpl{Logger: kd.logger, SyncTracker: kd.SyncTracker}
+			mine := filepath.Join(save, "doc.txt")
+			writeFile(t, mine, []byte("written here"))
+			info, err := os.Stat(mine)
+			require.NoError(t, err)
+			_, err = svc.Notify(context.Background(), &bindings.NotifyRequest{
+				Type: bindings.NotifyType_ADD_FILE, Path: "/doc.txt", Name: "doc.txt", BaseMtimeNs: tc.base(info.ModTime().UnixNano()),
+				Attr: &bindings.Attr{Mode: 0o644, Size: 7, ModificationTime: uint64(info.ModTime().Add(time.Hour).UnixNano())}, // #nosec G115 -- a test stamp
+			})
+			require.NoError(t, err)
+			kd.FS = filesystem.NewFS(kd.logger)
+			kd.FS.SetRoot(filesystem.NewBareRoot(save))
+			kd.BackfillRemoteFilesIntoFS()
+			copies, err := filepath.Glob(filepath.Join(save, "doc.conflict-*.txt"))
+			require.NoError(t, err)
+			require.Len(t, copies, tc.kept)
+		})
+	}
 }

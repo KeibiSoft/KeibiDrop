@@ -33,10 +33,6 @@ func (kd *KeibiDrop) awayFriend() string {
 // offers it (reofferTeleport). Before, the change was dropped, and a file saved
 // while the friend's Mac slept never reached it (2026-12-13).
 func (kd *KeibiDrop) noteWhileAway(event types.FileEvent) {
-	tag, ok := kd.teleportOfferTag(kd.awayFriend())
-	if !ok {
-		return
-	}
 	req := &bindings.NotifyRequest{
 		Type:        bindings.NotifyType(event.Action), // #nosec G115 -- action values are small enums
 		Path:        event.Path,
@@ -46,18 +42,68 @@ func (kd *KeibiDrop) noteWhileAway(event types.FileEvent) {
 	if event.Attr != nil {
 		req.Attr = &bindings.Attr{Mode: event.Attr.Mode, Size: event.Attr.Size, ModificationTime: event.Attr.ModificationTime}
 	}
-	if event.Action == types.RemoveFile {
+	kd.keepForFriend(kd.awayFriend(), req)
+}
+
+// keepForFriend keeps a change of the Teleport folder that did not reach the
+// friend fp, for the next session with that friend.
+func (kd *KeibiDrop) keepForFriend(fp string, req *bindings.NotifyRequest) {
+	tag, ok := kd.teleportOfferTag(fp)
+	if !ok {
+		return
+	}
+	kd.mu.Lock()
+	fs := kd.FS
+	kd.mu.Unlock()
+	switch req.Type &^ (markFresh | markUnsent) {
+	case bindings.NotifyType_ADD_FILE, bindings.NotifyType_EDIT_FILE:
+		// A base counts for a file the friend announced: the next offer is an
+		// edit of that version. Any other file is a new one to the friend. The
+		// folder keeps the friend's files after the session, the tracker not.
+		if fs == nil || fs.Root() == nil || !fs.Root().FriendAnnounced(req.Path) {
+			req.BaseMtimeNs = 0
+		}
+	case bindings.NotifyType_REMOVE_FILE:
 		// The size of the version removed, for the guard at the next session.
-		kd.mu.Lock()
-		fs := kd.FS
-		kd.mu.Unlock()
 		if fs != nil && fs.Root() != nil {
-			if _, size, ok := fs.Root().RemovedHere(event.Path); ok {
+			if _, size, ok := fs.Root().RemovedHere(req.Path); ok {
 				req.Attr = &bindings.Attr{Size: size}
 			}
 		}
 	}
 	kd.teleportOffers.noteAway(tag, req)
+}
+
+// stillEditedHere reports that path holds this side's edit: no newer version of
+// the friend's took its place since. A file no entry knows is as the edit left it.
+func (kd *KeibiDrop) stillEditedHere(path string) bool {
+	kd.mu.Lock()
+	fs := kd.FS
+	kd.mu.Unlock()
+	if fs == nil || fs.Root() == nil {
+		return false
+	}
+	known, local := fs.Root().LocalAuthority(path)
+	return !known || local
+}
+
+// restoreAwayEdits marks the friend's files that this side edited while the
+// friend was away, before the friend's first announce is judged: a restart or a
+// session with another friend keeps the bytes and forgets whose they are, and the
+// friend's own newer version would replace the edit without a trace.
+func (kd *KeibiDrop) restoreAwayEdits(fp string) {
+	tag, ok := kd.teleportOfferTag(fp)
+	kd.mu.Lock()
+	fs := kd.FS
+	kd.mu.Unlock()
+	if !ok || fs == nil || fs.Root() == nil {
+		return
+	}
+	for p, o := range kd.teleportOffers.forFriend(tag) {
+		if o.Kind == offerEdited {
+			fs.Root().MarkEditedHere(p, int64(o.ModTime)) // #nosec G115 -- Unix nanoseconds fit
+		}
+	}
 }
 
 // guardRemovedWhileAway makes a friend's offer of the version removed here a
@@ -93,6 +139,13 @@ func (o *teleportOffers) noteAway(tag [16]byte, req *bindings.NotifyRequest) {
 	case bindings.NotifyType_ADD_FILE, bindings.NotifyType_EDIT_FILE:
 		cur, ok := m[req.Path]
 		switch {
+		case ok && cur.Kind == offerEdited:
+			// The friend still holds the version the first edit started from.
+		case req.BaseMtimeNs > 0:
+			// The friend's file, edited here. It was left out as a copy of the
+			// friend's: the edit stayed on this side for good (2026-12-29).
+			m[req.Path] = teleportOffer{Size: uint64(max(req.GetAttr().GetSize(), 0)), // #nosec G115 -- a size is never negative
+				ModTime: uint64(req.BaseMtimeNs), Kind: offerEdited} // #nosec G115 -- Unix nanoseconds fit
 		case ok && cur.Kind == offerFile:
 			// The next offer sends the file as it is then, on the stamp heard.
 		case ok && cur.Kind == offerGone:
@@ -109,7 +162,7 @@ func (o *teleportOffers) noteAway(tag [16]byte, req *bindings.NotifyRequest) {
 		switch {
 		case ok && cur.Kind == offerNew:
 			delete(m, req.Path) // the friend never heard of it
-		case ok && cur.Kind == offerFile:
+		case ok && (cur.Kind == offerFile || cur.Kind == offerEdited):
 			m[req.Path] = teleportOffer{Size: cur.Size, ModTime: cur.ModTime, Kind: offerGone}
 		case !ok && req.BaseMtimeNs > 0:
 			// The friend's file, removed here: the friend holds the version removed.
@@ -158,7 +211,7 @@ func moveAway(m map[string]teleportOffer, from, to string, req *bindings.NotifyR
 	}
 	delete(m, from)
 	switch cur.Kind {
-	case offerFile:
+	case offerFile, offerEdited:
 		m[from] = teleportOffer{Size: cur.Size, ModTime: cur.ModTime, Kind: offerGone}
 	case offerDir:
 		m[from] = teleportOffer{Kind: offerGoneDir}

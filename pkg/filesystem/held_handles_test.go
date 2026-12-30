@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 KeibiSoft S.R.L.
 
-// The edges of a handle held across a disconnect that clears the handle table:
+// The edges of a handle held while ClearFiles empties the handle table:
 // its releases, a second disconnect, files with no holes, and every other way a
 // read could answer zeros or an early end while the friend is away.
 
@@ -64,7 +64,8 @@ func (r *heldRig) landed() {
 	f.CacheWg.Wait()
 }
 
-// leave is what the desktop app does when the friend goes.
+// leave is what a session with another friend does to the files. Until 2026-12-29
+// the desktop app did it on every disconnect.
 func (r *heldRig) leave() {
 	r.d.SetStreamProvider(func() types.FileStreamProvider { return nil })
 	r.fs.ClearFiles()
@@ -332,4 +333,20 @@ func TestHeldHandle_ReadersAcrossManyDisconnects(t *testing.T) {
 		}
 		require.True(t, bytes.Equal(got, want), "the sidecar marks chunk %d but the copy has other bytes", c)
 	}
+}
+
+// A handle that a program still holds from Bob's session gets no bytes of
+// Carol's file of the same name.
+func TestFriendScope_AnOldHandleReadsNothingOfTheNewFriends(t *testing.T) {
+	r := newHeldRig(t)
+	r.d.setFriend(bobTag)
+	r.d.RemoteFiles["/big.bin"].friend = bobTag
+	fh := r.open(os.O_RDONLY)
+	require.Equal(t, "right", r.read(fh, 0))
+	r.landed()
+
+	require.Empty(t, r.fs.EnsurePeerScope("bob", bobTag))
+	require.Equal(t, "bob", r.fs.EnsurePeerScope("carol", carolTag))
+	require.Equal(t, "error", r.read(fh, 0), "Bob's file is not in Carol's session")
+	require.Equal(t, 0, r.d.Release("/big.bin", fh))
 }

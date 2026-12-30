@@ -49,6 +49,8 @@ type KeibiDrop struct {
 	Inbox        string
 	peerHintName string
 	peerHintKind string
+	// teleportFriend is the friend whose files Teleport shows; under mu.
+	teleportFriend folderFriend
 	// firstContact is the code of a device both people accepted in this
 	// connect's local pairing, saved as a contact once the session is up
 	// (saveFirstContact); under mu.
@@ -171,7 +173,7 @@ type KeibiDrop struct {
 	quicClientGen       uint64                    // Generation of quicControlClient. Guarded by kd.mu.
 	quicServerFull      bool                      // The QUIC server carries KeibiService, not Ping alone. Guarded by kd.mu.
 	quicRetired         []*retiredLane            // Clients a newer lane replaced, open for their grace. Guarded by kd.mu.
-	quicPingOK          atomic.Int64              // Unix ns of the QUIC lane's last answered Ping.
+	quicPingOK          atomic.Int64              // Unix ns when the QUIC lane's last answered Ping was asked.
 
 	// Non-FUSE fallback.
 	SyncTracker *synctracker.SyncTracker
@@ -302,11 +304,6 @@ type KeibiDrop struct {
 	// Event callback. The FFI layer wires it to push events to the UI.
 	OnEvent func(string)
 
-	// OnPeerVerified fires with the peer's verified fingerprint when the handshake
-	// confirms identity, before any files sync. setupFilesystem wires it to scope the
-	// FUSE cache to the peer: drop another peer's view, keep the same peer's.
-	OnPeerVerified func(fp string)
-
 	// Connection resilience.
 	HealthMonitor    *session.HealthMonitor
 	ReconnectManager *session.ReconnectManager
@@ -315,7 +312,8 @@ type KeibiDrop struct {
 
 	// Notification queue: a bounded channel, so large clones do not spawn 600+
 	// goroutines. A single worker drains and sends sequentially.
-	notifyCh chan *bindings.NotifyRequest
+	notifyCh   chan *bindings.NotifyRequest
+	notifyDone chan struct{} // closed when the worker of notifyCh has left
 
 	// pendingNotifies counts REMOVE/RENAME/ADD_DIR notifies queued or in flight. The
 	// worker has no retry queue, and only ADD_FILE replays, so a socket drop here would
@@ -510,7 +508,7 @@ type EnableOpts struct {
 }
 
 // EnablePersistentIdentity replaces ephemeral keys with a stable device identity.
-// Call it before CreateRoom/JoinRoom. It loads or creates the identity in configDir,
+// A front end calls StartIdentity. Call it before CreateRoom/JoinRoom. It loads or creates the identity in configDir,
 // rebuilds the session with stable keys, and loads the address book.
 func (kd *KeibiDrop) EnablePersistentIdentity(configDir string, opts EnableOpts) error {
 	logger := kd.logger.With("method", "enable-persistent-identity", "configDir", configDir, "passphrase", opts.PassphraseProtect)
@@ -584,18 +582,6 @@ func (kd *KeibiDrop) EnablePersistentIdentity(configDir string, opts EnableOpts)
 	return nil
 }
 
-// SavedIdentityError returns what to tell the user when EnablePersistentIdentity
-// failed with err although configDir holds an identity: a program that goes on
-// has a temporary code and no contacts, and its friends cannot find it. It
-// returns nil when there is no saved identity to lose.
-func SavedIdentityError(configDir string, err error) error {
-	if err == nil || !identity.Saved(configDir) {
-		return nil
-	}
-	return fmt.Errorf("the identity saved in %s cannot be used: %w. Nothing in the folder was replaced. "+
-		"Fix the cause and start again, or set KD_INCOGNITO=1 to start with a temporary code and no contacts", configDir, err)
-}
-
 // EnablePersistentIdentityDefault calls EnablePersistentIdentity with zero-value
 // EnableOpts: keychain or file tier, no passphrase.
 func (kd *KeibiDrop) EnablePersistentIdentityDefault(configDir string) error {
@@ -639,8 +625,10 @@ func (kd *KeibiDrop) ToggleIncognito(incognito bool, configDir string) (string, 
 		return sess.OwnFingerprint, nil
 	}
 
-	kd.Incognito = false
+	was := kd.Incognito
+	kd.Incognito = false // the session takes its name from it
 	if err := kd.EnablePersistentIdentity(configDir, kd.identityOpts); err != nil {
+		kd.Incognito = was // the temporary code stays in use
 		kd.logger.Warn("Failed to restore persistent identity", "error", err)
 		fp := ""
 		if kd.session != nil {
@@ -848,6 +836,13 @@ func (kd *KeibiDrop) Stop() {
 func (kd *KeibiDrop) cancelContext() {
 	kd.mu.Lock()
 	cancel := kd.Cancel
+	kd.mu.Unlock()
+	kd.endSession(cancel)
+}
+
+// endSession calls the cancel of a session.
+func (kd *KeibiDrop) endSession(cancel context.CancelFunc) {
+	kd.mu.Lock()
 	parent := kd.parentCtx
 	kd.mu.Unlock()
 	if cancel == nil {
@@ -941,7 +936,7 @@ func (kd *KeibiDrop) Run() {
 			prevPeerFP := ""
 			kd.mu.Lock()
 			if kd.session != nil {
-				prevPeerFP = kd.session.ExpectedPeerFingerprint
+				prevPeerFP = kd.session.PeerFingerprint()
 			}
 			kd.session = nil
 			kd.mu.Unlock()
@@ -956,6 +951,7 @@ func (kd *KeibiDrop) Run() {
 				if kd.FS != nil {
 					kd.FS.Unmount()
 				}
+				kd.saveTeleportOffers()
 				// Close+nil under kd.mu: CreateRoom/JoinRoom's local-mode accept snapshots
 				// the listener under the same lock, so this write pairs with those reads.
 				// Bare assignment inside the lock, Close() outside, so kd.mu never spans

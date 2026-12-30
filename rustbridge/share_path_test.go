@@ -12,6 +12,8 @@ import (
 
 	"github.com/KeibiSoft/KeibiDrop/pkg/config"
 	"github.com/KeibiSoft/KeibiDrop/pkg/filesystem"
+	"github.com/KeibiSoft/KeibiDrop/pkg/logic/common"
+	"github.com/stretchr/testify/require"
 )
 
 // The app opens and shows share_path as the engine gives it, so the engine's
@@ -39,6 +41,26 @@ func TestConfigText_SharePathFollowsTheEngineMount(t *testing.T) {
 	if want := filepath.Join(engine, filesystem.ShareFolder); lines["share_path"] != want {
 		t.Errorf("share_path = %q, want %q", lines["share_path"], want)
 	}
+}
+
+// A setting changed in the app is saved alone, and the engine goes on with what
+// the environment gave this run.
+func TestSaveSettings_KeepsTheEnvironmentOutOfTheFile(t *testing.T) {
+	t.Setenv("KEIBIDROP_CONFIG_DIR", t.TempDir())
+	t.Setenv("KD_STRICT", "1")
+	t.Setenv("KEIBIDROP_LOCAL", "0")
+	defer func(old *common.KeibiDrop) { kd = old }(kd)
+	kd = &common.KeibiDrop{}
+	require.Zero(t, saveSettings(func(c *config.Config) error { c.ShareReadOnly = true; return nil }))
+	require.True(t, kd.ShareReadOnly)
+	require.True(t, kd.StrictMode, "KD_STRICT=1 holds for this run")
+
+	t.Setenv("KD_STRICT", "")
+	next, err := config.Load()
+	require.NoError(t, err)
+	require.True(t, next.ShareReadOnly)
+	require.False(t, next.StrictMode, "and not for the next one")
+	require.Equal(t, "false", configLines(configText(next, ""))["local"], "0 means off")
 }
 
 func configLines(text string) map[string]string {

@@ -140,7 +140,7 @@ func runDaemon() {
 	}
 
 	isFuse := checkfuse.IsFUSEPresent() && !cfg.NoFUSE
-	isLocal := os.Getenv("KD_LOCAL") != ""
+	isLocal := cfg.Local
 
 	var logWriter io.Writer = os.Stderr
 	if cfg.LogFile != "" {
@@ -207,24 +207,13 @@ func runDaemon() {
 		go kd.ProbeInboundReachability(ctx)
 	}
 
-	if !cfg.Incognito {
-		opts := common.EnableOpts{
-			PassphraseProtect: cfg.PassphraseProtect,
-		}
-		if cfg.PassphraseProtect {
-			opts.PassphraseProvider = promptPassphraseFromTTY
-		}
-		if err := kd.EnablePersistentIdentity(config.ConfigDir(), opts); err != nil {
-			if stop := common.SavedIdentityError(config.ConfigDir(), err); stop != nil {
-				logger.Error("Saved identity cannot be used, not starting", "error", err)
-				b, _ := json.Marshal(errResponse(stop.Error()))
-				fmt.Fprintln(os.Stderr, string(b))
-				os.Exit(1)
-			}
-			logger.Warn("Failed to enable persistent identity, using ephemeral", "error", err)
-		}
-	} else {
-		kd.Incognito = true
+	if err := kd.StartIdentity(config.ConfigDir(), cfg.Incognito, common.EnableOpts{
+		PassphraseProtect:  cfg.PassphraseProtect,
+		PassphraseProvider: promptPassphraseFromTTY,
+	}); err != nil {
+		b, _ := json.Marshal(errResponse(err.Error()))
+		fmt.Fprintln(os.Stderr, string(b))
+		os.Exit(1)
 	}
 
 	// The daemon waits for the answers to its invites by itself, as the app
@@ -382,10 +371,14 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 			return Response{OK: false, Error: "invite links are for the internet path; on a local network use discover",
 				Code: codeUnsupported}
 		}
-		if form, trust, rest := inviteFlags(req.Args); form != "" {
+		args, note := noteFlag(req.Args)
+		if form, trust, rest := inviteFlags(args); form != "" {
 			inv, err := kd.InviteCreate(form, trust)
 			if err != nil {
 				return errResponseFor(err)
+			}
+			if note != "" && kd.InviteSetNote(inv.ID, note) == nil {
+				inv.Note = note
 			}
 			if invites != nil {
 				invites.created()
@@ -508,12 +501,7 @@ func dispatch(kd *common.KeibiDrop, req Request, cancel context.CancelFunc, ln n
 		if err := kd.SetUsage(req.Args[0]); err != nil {
 			return errResponse(err.Error())
 		}
-		cfg, err := config.Load()
-		if err == nil {
-			cfg.Usage = kd.Usage
-			err = config.Save(cfg)
-		}
-		if err != nil {
+		if err := config.Update(func(c *config.Config) error { c.Usage = kd.Usage; return nil }); err != nil {
 			return errResponse(err.Error())
 		}
 		return okResponse(map[string]string{"usage": kd.Usage, "new_contacts": kd.DefaultTrust()})
@@ -1396,6 +1384,7 @@ func cmdStatus(kd *common.KeibiDrop) Response {
 		"fuse":              kd.IsFUSE,
 		"mount_path":        kd.ToMount,
 		"share_path":        kd.SharePath(),
+		"teleport_friend":   kd.TeleportFriend(), // whose files share_path shows, also while they are away
 		"save_path":         kd.ToSave,
 		"writer_epoch":      kd.WriterEpoch(),
 		"bridge":            kd.BridgeInfo(),
@@ -1591,13 +1580,15 @@ USAGE:
   kd save-contact <name>         Save current peer as contact.
   kd set-name <name>             The name friends see next to your safety words.
   kd set-usage <mine|friends|work>  The first-run answer: what new contacts default to.
-  kd invite --link|--code|--qr [--mine]  A one-sided invite: the other person
-                                 opens it and nobody pastes a second code.
-                                 --mine: a device of yours, no prompt (links only).
+  kd invite --link|--code|--qr [--mine] [--note NAME]  A one-sided invite: the
+                                 other person opens it and nobody pastes a second
+                                 code. One is open at a time: a new one closes the
+                                 last ("replaced"). --mine: a device of yours, no
+                                 prompt (links only). --note: who it is for, kept here.
   kd invite-wait                 Print the next answer to an open invite (--timeout). The
                                  daemon waits for answers and connects without it.
-  kd invites                     The invites still waiting, with their links and
-                                 codes; they survive a restart of the daemon.
+  kd invites                     The invite that waits, with its link or code and
+                                 its note; it survives a restart of the daemon.
   kd join [--mine] <link-or-code>  Open an invite and connect. A full code works too.
                                  The inviter is saved as a friend; --mine: it is
                                  a device of yours, whatever the invite asks for.
@@ -1656,7 +1647,7 @@ EVENTS (kd poll-event pops one, non-blocking, "" when empty):
   poll transfer-status or wait-connected instead. Events are opaque strings,
   some in a "prefix:value" shape, e.g. connect_status:..., tokens_added.
 
-ENVIRONMENT (for "kd start"):
+ENVIRONMENT (for "kd start"). A switch is on for any value but 0, false, no and off:
   KD_RELAY                Relay URL        (default: https://keibidroprelay.keibisoft.com)
   KD_INBOUND_PORT         Listen port      (default: 26441)
   KD_OUTBOUND_PORT        Outbound port    (default: 26442)
@@ -1665,10 +1656,10 @@ ENVIRONMENT (for "kd start"):
   KD_SAVE_PATH            Where to save received files
   KD_MOUNT_PATH           FUSE mount point (default on Windows: drive T:, or
                           the next free drive when T: is in use)
-  KD_NO_FUSE              Set to disable FUSE (any value)
+  KD_NO_FUSE              1: no Teleport folder, files are copied instead
   KD_LOG_FILE             Log file path    (default: stderr)
-  KD_INCOGNITO            Force ephemeral mode, no identity saved (any value)
-  KD_PASSPHRASE_PROTECT   Prompt for passphrase to encrypt identity (any value)
+  KD_INCOGNITO            1: a temporary code, no identity saved
+  KD_PASSPHRASE_PROTECT   1: ask for a passphrase that encrypts the identity
                           Do not set this headless: it reads from a TTY.
   KD_SOCKET               Unix socket path (default: a folder only you can open:
                           $XDG_RUNTIME_DIR/keibidrop/kd.sock or $TMPDIR/keibidrop-<uid>/kd.sock
@@ -1874,8 +1865,7 @@ func armAutoConnect(kd *common.KeibiDrop, name string) (string, error) {
 	if _, err := kd.ResolveContact(name); err != nil {
 		return "", err
 	}
-	cfg.AutoConnectPeer = name
-	if err := config.Save(cfg); err != nil {
+	if err := config.Update(func(c *config.Config) error { c.AutoConnectPeer = name; return nil }); err != nil {
 		return "", err
 	}
 	kd.AutoConnectPeer = name

@@ -7,11 +7,14 @@ package common
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/KeibiSoft/KeibiDrop/internal/testkit"
+	"github.com/KeibiSoft/KeibiDrop/pkg/session"
 	"github.com/stretchr/testify/require"
 )
 
@@ -132,4 +135,99 @@ func TestInviteWaiter_NoOpenInviteNoWait(t *testing.T) {
 		t.Fatal("a wait started with no invite open")
 	default:
 	}
+}
+
+// An invite made in the moment a wait starts wakes it: the wake is kept until
+// the wait listens.
+func TestInviteWake_BeforeTheFirstWaitIsKept(t *testing.T) {
+	kd := &KeibiDrop{}
+	kd.wakeInviteAwait()
+	_, _, wake := kd.takeInvitePoll(t.Context(), nil)
+	select {
+	case <-wake:
+	default:
+		t.Fatal("the wake was lost")
+	}
+}
+
+// Closing an invite uses up its one answer on the relay, and the poll of this
+// device can read that answer before the invite is forgotten here. Nobody
+// answered: there is no failure to report and no request to raise.
+func TestInviteAwait_OurOwnClosingIsNoAnswer(t *testing.T) {
+	st, err := inviteStateFrom(inviteRecord{Kind: PeerInputTyped, Secret: "K7F3Q9ZD", ExpiresAt: time.Now().Add(time.Hour)})
+	require.NoError(t, err)
+	kd := &KeibiDrop{
+		logger:      testkit.TestLogger(t),
+		invites:     map[string]*inviteState{st.id: st},
+		invitePolls: map[string]*invitePoll{st.id: {done: true, blob: inviteClosedBlob}},
+	}
+	_, err = kd.InviteAwait(t.Context())
+	require.ErrorIs(t, err, ErrInviteExpired, "no invite is left, and nothing was refused")
+	require.Empty(t, kd.invites)
+}
+
+// The relay takes ten invite requests of one address at once, then one every two
+// seconds. A request over the limit goes again; any other refusal is an answer.
+func TestInviteCall_AsksAgainWhileTheRelayIsBusy(t *testing.T) {
+	testkit.Swap(t, inviteRetryPause, time.Millisecond)
+	for _, tc := range []struct {
+		name     string
+		statuses []int // one per request, the last one for all after it
+		limit    time.Duration
+		requests int32 // 0: more than one
+		wantErr  error
+	}{
+		{"one too many, twice", []int{429, 429, 200}, time.Minute, 3, nil},
+		{"too many connections", []int{503, 200}, time.Minute, 2, nil},
+		{"a closed invite", []int{409, 200}, time.Minute, 1, ErrInviteUsed},
+		{"never let through", []int{429}, 50 * time.Millisecond, 0, ErrRateLimitHit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked atomic.Int32
+			kd := newBareKD(relayedBy(t, func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				require.JSONEq(t, `{"blob":"x"}`, string(body), "each try carries the whole request")
+				n := int(asked.Add(1))
+				w.WriteHeader(tc.statuses[min(n, len(tc.statuses))-1])
+				_, _ = w.Write([]byte("the answer"))
+			}))
+			got, err := kd.inviteCall(t.Context(), tc.limit, http.MethodPost, "invite/answer", "id", map[string]any{"blob": "x"})
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, "the answer", string(got))
+			}
+			if tc.requests == 0 {
+				require.Greater(t, asked.Load(), int32(1))
+			} else {
+				require.Equal(t, tc.requests, asked.Load())
+			}
+		})
+	}
+}
+
+// While the relay refuses the answer, a cancel ends the call at once. It is not
+// an answer that arrives, or a connect that starts, a minute after the cancel.
+func TestInviteAnswer_CancelEndsTheTries(t *testing.T) {
+	testkit.Swap(t, inviteRetryPause, time.Hour)
+	var asked atomic.Int32
+	kd := newBareKD(relayedBy(t, func(w http.ResponseWriter, _ *http.Request) {
+		asked.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	st, err := inviteStateFrom(inviteRecord{Kind: PeerInputTyped, Secret: "K7F3Q9ZD", ExpiresAt: time.Now().Add(time.Hour)})
+	require.NoError(t, err)
+	st.peer.Fingerprint = codeAlice
+	kd.session, err = session.InitSession(testkit.DiscardLogger(), 0, 0)
+	require.NoError(t, err)
+
+	answer := testkit.Go(func() error { return kd.inviteAnswer(st) })
+	testkit.Eventually(t, 5*time.Second, time.Millisecond, func() bool { return asked.Load() == 1 }, "the first try")
+	kd.NotifyDisconnect()
+	require.NoError(t, testkit.Within(5*time.Second, "the cancelled answer", func() error {
+		require.ErrorIs(t, answer(), ErrConnectCancelled)
+		return nil
+	}))
+	require.Equal(t, int32(1), asked.Load())
 }
