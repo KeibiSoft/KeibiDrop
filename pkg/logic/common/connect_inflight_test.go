@@ -210,6 +210,40 @@ func TestJoinBridgeInbound_CancelEndsTheWait(t *testing.T) {
 	require.Less(t, time.Since(start), 2*time.Second, "the cancel must close the leg at once")
 }
 
+// A joiner whose try over the bridge failed left its first leg open. The bridge
+// pairs by room, so the next try met that leg there, and the friend who came
+// found nobody. Both legs are closed when the try is over.
+func TestJoinOverTheBridge_AFailedTryLeavesNoLegOpen(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	came, gone := make(chan struct{}, 4), make(chan struct{}, 4)
+	go func() { // a bridge where nobody else comes
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			came <- struct{}{}
+			go func() { _, _ = io.Copy(io.Discard, c); gone <- struct{}{} }()
+		}
+	}()
+	two := func(c chan struct{}) func() error {
+		return func() error { <-c; <-c; return nil }
+	}
+	_, joiner := rendezvousPair(t)
+	kd, _ := rendezvousKD(t, joiner, ln.Addr().String())
+	relayedBy(t, http.NotFound)(kd)
+	try := testkit.Go(func() error {
+		return kd.runConnect(originUser, func() error { return kd.joinAfterKeyExchange(kd.logger) })
+	})
+	require.NoError(t, testkit.Within(10*time.Second, "both legs at the bridge", two(came)))
+	kd.NotifyDisconnect()
+	require.ErrorIs(t, testkit.Within(5*time.Second, "the cancelled try", try), ErrConnectCancelled)
+	require.NoError(t, testkit.Within(5*time.Second, "both legs closed", two(gone)))
+	require.Nil(t, joiner.OutboundConn())
+}
+
 // The frontends run their process-lifetime loops (presence heartbeat,
 // auto-connect watchdog, throughput sampler, reachability probe) on the
 // context they build the engine from. A disconnect cancels the engine's own

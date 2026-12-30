@@ -346,8 +346,8 @@ func runBoundedConnect(kd *common.KeibiDrop, d time.Duration, connect func() err
 	go func() {
 		err := connect()
 		// One rendezvous round gives up after about 70 s while the peer is not
-		// on the relay. --timeout covers the whole wait, so try again.
-		for errors.Is(err, common.ErrPeerNotOnRelay) && !expired.Load() && time.Until(deadline) > connectAbortGrace {
+		// there. --timeout covers the whole wait, so try again.
+		for common.FriendNotThere(err) && !expired.Load() && time.Until(deadline) > connectAbortGrace {
 			err = connect()
 		}
 		// Release the slot before the answer is read, so the next verb never sees busy.

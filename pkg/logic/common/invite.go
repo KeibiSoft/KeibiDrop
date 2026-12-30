@@ -1249,7 +1249,7 @@ func (kd *KeibiDrop) inviteAnswer(st *inviteState) error {
 		return err
 	}
 	logger.Info("Answered; connecting", "peer", identity.ShortCode(st.peer.Fingerprint))
-	return kd.connectToContactNoKnock(st.peer.Fingerprint)
+	return waitForFriend(func() error { return kd.connectToContactNoKnock(st.peer.Fingerprint) })
 }
 
 // connectToContactNoKnock is ConnectToContact without the knock: the other

@@ -281,7 +281,7 @@ func KD_Connect() C.int {
 	if kd == nil {
 		return -1
 	}
-	if err := kd.Connect(); err != nil {
+	if err := kd.ConnectAndWait(); err != nil {
 		setLastError(err)
 		return -2
 	}
@@ -2062,6 +2062,7 @@ type peerInfo struct {
 	Caps        []string `json:"caps,omitempty"`
 	SafetyWords string   `json:"safety_words"`
 	IsContact   bool     `json:"is_contact"`
+	Label       string   `json:"label,omitempty"` // its name in the contacts here
 	Persistent  bool     `json:"persistent"`
 }
 
@@ -2078,9 +2079,9 @@ func KD_PeerInfo() *C.char {
 	}
 	if kd.AddressBook != nil && fp != "" && fp != "TOFU" {
 		if c := kd.AddressBook.Lookup(fp); c != nil {
-			info.IsContact = true
+			info.IsContact, info.Label = true, c.Label()
 			if info.Name == "" {
-				info.Name = c.Label()
+				info.Name = info.Label
 			}
 		}
 	}

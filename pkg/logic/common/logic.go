@@ -1054,6 +1054,7 @@ func (kd *KeibiDrop) finishConnect(logger *slog.Logger) error {
 	// The saved contact takes the name and kind of this handshake, before the
 	// session reads as running.
 	kd.refreshContactName(logger)
+	kd.dropConnectRequest(kd.session.PeerFingerprint())
 
 	// Before the friend's first message: its files must not meet another
 	// friend's view.
@@ -1109,6 +1110,13 @@ func (kd *KeibiDrop) finishConnect(logger *slog.Logger) error {
 	return nil
 }
 
+// The pauses between a joiner's looks for the friend's room.
+var (
+	relayFastRetryDelay = seam.New(200 * time.Millisecond)
+	relayRetryDelay     = seam.New(1 * time.Second)
+	relaySlowRetryDelay = seam.New(3 * time.Second)
+)
+
 func (kd *KeibiDrop) JoinRoom() error {
 	kd.supersedeLinklessSession()
 	return kd.runConnect(originUser, kd.joinRoom)
@@ -1159,9 +1167,6 @@ func (kd *KeibiDrop) joinRoom() error {
 		// joiner waiting for an absent peer cost the relay one request per second
 		// for the whole minute, once per redial (BUGS 16). Sixty seconds in
 		// total, as before, and four more requests.
-		const relayFastRetryDelay = 200 * time.Millisecond
-		const relayRetryDelay = 1 * time.Second
-		const relaySlowRetryDelay = 3 * time.Second
 		const relayPhase0 = 5  // attempts at relayFastRetryDelay
 		const relayPhase1 = 14 // attempts at relayRetryDelay
 		const relayPhase2 = 15 // attempts at relaySlowRetryDelay
@@ -1198,7 +1203,7 @@ func (kd *KeibiDrop) joinRoom() error {
 					delay = relaySlowRetryDelay
 				}
 				select {
-				case <-time.After(delay):
+				case <-time.After(delay.Load()):
 				case <-ctx.Done():
 					return ctx.Err()
 				case <-kd.connectAbortDone():
@@ -1461,21 +1466,8 @@ func (kd *KeibiDrop) joinAfterKeyExchange(logger *slog.Logger) error {
 		}
 
 		if needBridge {
-			outConn, err := kd.dialBridgeDir("pair1", logger)
-			if err != nil {
-				return fmt.Errorf("bridge dial (outbound): %w", err)
-			}
-			if err := session.PerformOutboundHandshakeOnConn(kd.session, outConn); err != nil {
-				outConn.Close()
-				return fmt.Errorf("bridge outbound handshake: %w", err)
-			}
-
-			inConn, err := kd.dialBridgeDir("pair2", logger)
-			if err != nil {
-				return fmt.Errorf("bridge dial (inbound): %w", err)
-			}
-			if err := kd.joinBridgeInbound(inConn); err != nil {
-				return fmt.Errorf("bridge inbound handshake: %w", err)
+			if err := kd.joinOverBridge(logger); err != nil {
+				return err
 			}
 			kd.ConnectionMode = ModeBridge
 			if kd.OnEvent != nil {
@@ -1486,6 +1478,34 @@ func (kd *KeibiDrop) joinAfterKeyExchange(logger *slog.Logger) error {
 
 connected:
 	return kd.finishConnect(logger)
+}
+
+// joinOverBridge takes both legs over the bridge. After a failure neither stays
+// open: the bridge pairs by room, so the next try met this side's own first leg
+// there, and the friend who came found nobody.
+func (kd *KeibiDrop) joinOverBridge(logger *slog.Logger) (err error) {
+	outConn, err := kd.dialBridgeDir("pair1", logger)
+	if err != nil {
+		return fmt.Errorf("bridge dial (outbound): %w", err)
+	}
+	if err := session.PerformOutboundHandshakeOnConn(kd.session, outConn); err != nil {
+		outConn.Close()
+		return fmt.Errorf("bridge outbound handshake: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			kd.dropOutboundConn()
+			kd.session.ResetOutboundCrypto()
+		}
+	}()
+	inConn, err := kd.dialBridgeDir("pair2", logger)
+	if err != nil {
+		return fmt.Errorf("bridge dial (inbound): %w", err)
+	}
+	if err := kd.joinBridgeInbound(inConn); err != nil {
+		return fmt.Errorf("bridge inbound handshake: %w", err)
+	}
+	return nil
 }
 
 // Connect determines the creator/joiner role automatically using
@@ -1515,8 +1535,12 @@ func (kd *KeibiDrop) connect(o connectOrigin) error {
 	}
 	if ownFP < peerFP {
 		logger.Info("Fingerprint tiebreak: I am creator", "own", ownFP[:8], "peer", peerFP[:8])
-		kd.emitConnectStatus("Waiting for peer to connect...")
-		return kd.runConnect(o, kd.createRoom)
+		return kd.runConnect(o, func() error {
+			// Said once the connect has the slot, so createRoom takes it back.
+			// The words of a refused connect stayed, and the window waited on.
+			kd.emitConnectStatus("Waiting for peer to connect...")
+			return kd.createRoom()
+		})
 	}
 	logger.Info("Fingerprint tiebreak: I am joiner", "own", ownFP[:8], "peer", peerFP[:8])
 	return kd.runConnect(o, kd.joinRoom)
@@ -2280,7 +2304,37 @@ func (kd *KeibiDrop) ConnectToContact(fingerprint string) error {
 	if err := kd.Knock(c.Fingerprint, IntentConnect, nil); err != nil && !errors.Is(err, ErrNotFound) {
 		kd.logger.Info("Knock before the connect failed; connecting anyway", "method", "connect-to-contact", "error", err)
 	}
-	return kd.connectToContactNoKnock(c.Fingerprint)
+	return waitForFriend(func() error { return kd.connectToContactNoKnock(c.Fingerprint) })
+}
+
+// ConnectAndWait is Connect for a window with a Cancel button. It counts as a call,
+// so that a cancel between two looks ends it too.
+func (kd *KeibiDrop) ConnectAndWait() error {
+	fp, _ := kd.GetPeerFingerprint()
+	defer kd.beginCall(fp)()
+	return waitForFriend(kd.Connect)
+}
+
+// waitForFriend runs connect again while nobody is there, for as long as the side
+// that creates waits. Only the two codes decide which side a device is: one person
+// waited ten minutes for the friend's Accept, and the other one was told after a
+// minute to check the code. A cancel ends the call (beginCall), and with it the
+// next try.
+func waitForFriend(connect func() error) error {
+	until := time.Now().Add(Timeout * time.Second)
+	for {
+		err := connect()
+		if !FriendNotThere(err) || !time.Now().Before(until) {
+			return err
+		}
+	}
+}
+
+// FriendNotThere reports whether a connect found nobody: the friend is not on the
+// relay yet, or the room they left there by an earlier session led to no one.
+func FriendNotThere(err error) bool {
+	var wait net.Error
+	return errors.Is(err, ErrPeerNotOnRelay) || (errors.As(err, &wait) && wait.Timeout())
 }
 
 // SaveCurrentPeerAsContact saves the currently connected peer as a named contact.

@@ -54,11 +54,9 @@ func TestBoundedConnect_RetriesWhileThePeerIsNotOnTheRelay(t *testing.T) {
 
 	var calls atomic.Int32
 	notYet := fmt.Errorf("%w after 34 attempts: %w", common.ErrPeerNotOnRelay, common.ErrNotFound)
+	empty := fmt.Errorf("bridge inbound handshake: %w", os.ErrDeadlineExceeded) // a room of an earlier session
 	resp := runBoundedConnect(kd, 30*time.Second, func() error {
-		if calls.Add(1) < 3 {
-			return notYet
-		}
-		return nil
+		return []error{notYet, empty, nil}[calls.Add(1)-1]
 	})
 	require.True(t, resp.OK, resp.Error)
 	require.EqualValues(t, 3, calls.Load())

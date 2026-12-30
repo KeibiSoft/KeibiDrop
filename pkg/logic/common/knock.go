@@ -290,6 +290,10 @@ func (kd *KeibiDrop) handleKnock(fp string, k knockBlob) {
 		logger.Info("Knock from the connected friend; nothing to do")
 		return
 	}
+	if kd.callingFriend(fp) {
+		logger.Info("Knock from the friend this device is calling; both connect, nobody is asked")
+		return
+	}
 	run := func() error {
 		if k.Intent == IntentSend {
 			kd.preAcceptOffer(fp)

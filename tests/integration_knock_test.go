@@ -87,6 +87,39 @@ func TestKnock_FriendPromptsMineAutoAccepts(t *testing.T) {
 	require.Empty(t, bob.kd.Requests())
 }
 
+// TestKnock_BothPressConnect: Bob sees that Alice wants to connect and presses
+// Connect on her in his contacts, not Accept. They connect, Alice is never asked
+// about Bob, and no card for a connection that is there stays on either side.
+func TestKnock_BothPressConnect(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping in short mode")
+	}
+	w := newPairingWorld(t, 120*time.Second)
+	alice := w.device("Alice")
+	bob := w.device("Bob")
+	require.NoError(t, alice.kd.AddressBook.Add("Bob", bob.fp()))
+	require.NoError(t, bob.kd.AddressBook.Add("Alice", alice.fp()))
+	for _, p := range []*pairingPeer{alice, bob} {
+		go p.kd.StartPresenceHeartbeat(w.ctx)
+	}
+	WaitForCondition(t, 10*time.Second, 20*time.Millisecond, func() bool { return w.relay.KnockPolls() >= 2 },
+		"both listen for knocks")
+
+	aliceDone := testkit.Go(func() error { return alice.kd.ConnectToContact(bob.fp()) })
+	bob.waitEvent(t, "connect_request:", 30*time.Second)
+	bobDone := testkit.Go(func() error { return bob.kd.ConnectToContact(alice.fp()) })
+	waitRunning(t, 60*time.Second, alice, bob)
+	require.NoError(t, aliceDone())
+	require.NoError(t, bobDone())
+
+	require.Empty(t, bob.kd.Requests(), "Alice's card stayed on Bob's screen")
+	require.Empty(t, alice.kd.Requests(), "Alice called Bob and was asked about him")
+	for len(alice.events) > 0 {
+		e := <-alice.events
+		require.False(t, strings.HasPrefix(e, "connect_request:"), "Alice was asked: %q", e)
+	}
+}
+
 // TestKnock_StrangerAndBlockedAreDropped: a knock from a code that is not
 // saved cannot even be posted; a blocked contact's knock raises nothing.
 func TestKnock_StrangerAndBlockedAreDropped(t *testing.T) {

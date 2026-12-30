@@ -165,6 +165,16 @@ func (kd *KeibiDrop) takeRequestIf(r *pendingRequest) bool {
 	return false
 }
 
+// dropConnectRequest takes away the card of a friend who asked to connect, once
+// the session with them is up: both had pressed Connect, and the card stayed.
+func (kd *KeibiDrop) dropConnectRequest(fp string) {
+	kd.mu.Lock()
+	defer kd.mu.Unlock()
+	if r := kd.requests[fp]; r != nil && r.run != nil && r.Intent == IntentConnect {
+		delete(kd.requests, fp)
+	}
+}
+
 // takeRequest removes and returns the pending request from fp, or nil.
 func (kd *KeibiDrop) takeRequest(fp string) *pendingRequest {
 	kd.mu.Lock()

@@ -197,7 +197,9 @@ func (kd *KeibiDrop) rtcPeerMayBeBrowser() bool {
 // have, with a client that outlives the relay's 25 s hold (kd.relayClient gives
 // up at 10 s).
 func (kd *KeibiDrop) rtcSignaler(peer string) (*rtc.Signaler, error) {
-	s := kd.session
+	kd.mu.Lock()
+	s := kd.session // the end of a session sets it to nil while a leg starts
+	kd.mu.Unlock()
 	if s == nil || kd.RelayEndoint == nil {
 		return nil, ErrNilPointer
 	}

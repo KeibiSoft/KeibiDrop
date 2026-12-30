@@ -99,6 +99,14 @@ func (kd *KeibiDrop) callBusyLocked(fp string) error {
 	return nil
 }
 
+// callingFriend reports whether this device calls fp and waits for the answer.
+func (kd *KeibiDrop) callingFriend(fp string) bool {
+	kd.mu.Lock()
+	defer kd.mu.Unlock()
+	c := kd.calls[fp]
+	return c != nil && c.busy == nil
+}
+
 // calling reports whether a call waits for an answer.
 func (kd *KeibiDrop) calling() bool {
 	kd.mu.Lock()

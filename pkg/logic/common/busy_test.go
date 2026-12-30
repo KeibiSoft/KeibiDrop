@@ -12,12 +12,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -387,6 +389,103 @@ func TestCancel_BeforeTheConnectStartsNoConnect(t *testing.T) {
 	end()
 	defer bob.beginCall(codeAlice)()
 	require.NoError(t, bob.callBusy(codeAlice), "the next call starts clean")
+}
+
+// The side that joins looked for the friend for one minute, the side that creates
+// waits ten. A friend who accepts after two minutes must find both.
+func TestWaitForFriend_TheSideThatJoinsWaitsToo(t *testing.T) {
+	testkit.Swap(t, relayFastRetryDelay, time.Millisecond)
+	testkit.Swap(t, relayRetryDelay, time.Millisecond)
+	testkit.Swap(t, relaySlowRetryDelay, time.Millisecond)
+	for name, call := range map[string]func(bob *KeibiDrop) error{
+		"a contact": func(bob *KeibiDrop) error { return bob.ConnectToContact(codeAlice) },
+		"an invite": func(bob *KeibiDrop) error {
+			return bob.inviteAnswer(&inviteState{
+				id: "invite-1", key: make([]byte, 32), form: InviteFormLink, trust: identity.TrustFriend,
+				joined: true, peer: inviteBlob{Fingerprint: codeAlice, Name: "Alice"},
+			})
+		},
+		"a long code": func(bob *KeibiDrop) error {
+			bob.session.SetExpectedPeerFingerprint(codeAlice)
+			return bob.ConnectAndWait()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var looks atomic.Int32
+			var ended atomic.Bool
+			bob := busyKD(t, newKnockRelay(t), codeBob, "Alice", codeAlice) // the larger code joins
+			keys, _ := rendezvousPair(t)
+			bob.ctx, bob.session.OwnKeys = t.Context(), keys.OwnKeys
+			relayedBy(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/fetch" {
+					looks.Add(1)
+					http.NotFound(w, r)
+				}
+			})(bob)
+			done := testkit.Go(func() error { defer ended.Store(true); return call(bob) })
+			testkit.Eventually(t, 10*time.Second, time.Millisecond, func() bool { return looks.Load() > 90 || ended.Load() },
+				"looks for the friend in a third minute")
+			if ended.Load() {
+				t.Fatalf("the call gave up after %d looks: %v", looks.Load(), done())
+			}
+			bob.NotifyDisconnect()
+			require.ErrorIs(t, testkit.Within(5*time.Second, "the cancelled call", done), ErrConnectCancelled)
+		})
+	}
+}
+
+// The relay keeps a friend's room for ten minutes. The next connect in that time
+// found the room and nobody in it, and that ended the wait after a minute too.
+func TestWaitForFriend_TriesAgainOnlyWhileNobodyIsThere(t *testing.T) {
+	_, joiner := rendezvousPair(t)
+	leg, silent := net.Pipe() // a bridge leg nobody joins
+	defer leg.Close()
+	defer silent.Close()
+	empty := session.PerformInboundHandshakeWait(joiner, leg, 20*time.Millisecond)
+	require.Error(t, empty)
+
+	answers := []error{
+		fmt.Errorf("%w after 34 attempts", ErrPeerNotOnRelay),
+		fmt.Errorf("bridge inbound handshake: %w", empty),
+		nil,
+	}
+	tries := 0
+	require.NoError(t, waitForFriend(func() error { tries++; return answers[tries-1] }))
+	require.Equal(t, len(answers), tries)
+
+	for _, final := range []error{ErrConnectCancelled, ErrFriendBusy, ErrFingerprintMismatch, ErrServerAtCapacity} {
+		tries = 0
+		require.ErrorIs(t, waitForFriend(func() error { tries++; return final }), final)
+		require.Equal(t, 1, tries, "%v", final)
+	}
+}
+
+// Both people pressed Connect on each other. Each device calls the other, so the
+// connection comes up and there is nothing to ask.
+func TestKnock_FromTheFriendThisDeviceCallsAsksNobody(t *testing.T) {
+	bob := busyKD(t, newKnockRelay(t), codeBob, "Alice", codeAlice)
+	end := bob.beginCall(codeAlice)
+	knock := knockBlob{Intent: IntentConnect, SentAt: time.Now().Unix()}
+	bob.handleKnock(codeAlice, knock)
+	require.Empty(t, bob.Requests())
+	end()
+	bob.handleKnock(codeAlice, knock)
+	require.Len(t, bob.Requests(), 1, "a friend this device does not call asks")
+}
+
+// A connect that is refused before it starts leaves no waiting words. The side
+// that creates the room said them before it had the slot, nothing took them back,
+// and the window went on waiting for the friend.
+func TestCancel_ARefusedConnectLeavesNoWaitingWords(t *testing.T) {
+	for _, pair := range [][2]string{{codeAlice, codeBob}, {codeBob, codeAlice}} { // one creates, one joins
+		kd := busyKD(t, newKnockRelay(t), pair[0], "Friend", pair[1])
+		defer kd.beginCall(pair[1])()
+		kd.session.SetExpectedPeerFingerprint(pair[1])
+		kd.cancelCalls()
+
+		require.ErrorIs(t, kd.Connect(), ErrConnectCancelled)
+		require.Equal(t, StateIdle, kd.SessionState().State)
+	}
 }
 
 // A connect parked in Accept, which no cancel reaches, ends when the busy word
