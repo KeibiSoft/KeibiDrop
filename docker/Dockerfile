@@ -12,7 +12,7 @@
 
 # Base images by digest (the multi-arch index), so a rebuild of the same tag
 # starts from the same bytes. Dependabot moves the tag and the digest together.
-FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS build
+FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS build
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libfuse-dev \
